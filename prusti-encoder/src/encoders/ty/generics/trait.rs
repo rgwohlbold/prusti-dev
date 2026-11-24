@@ -1,7 +1,7 @@
 use prusti_rustc_interface::{middle::ty, span::def_id::DefId};
 use rustc_hash::FxHashMap;
 use task_encoder::{EncodeFullResult, OutputRefAny, TaskEncoder, TaskEncoderDependencies};
-use vir::{CastType, FunctionIdn, ViperIdent, vir_format_identifier};
+use vir::{FunctionIdn, ViperIdent, vir_format_identifier};
 
 use crate::encoders::{
     TyUsePureEnc,
@@ -114,7 +114,7 @@ impl TaskEncoder for TraitEnc {
                 *task_key,
                 TraitEncOutputRef {
                     trait_name,
-                    assoc_types: assoc_types.clone(),
+                    assoc_types,
                     assoc_consts,
                     impl_fun,
                 },
@@ -183,7 +183,7 @@ impl TaskEncoder for TraitEnc {
             let trait_domain = vcx.mk_domain(
                 vir_format_identifier!(vcx, "trait_{trait_name}"),
                 &[],
-                vcx.alloc_slice(&dom_axioms),
+                &[],
                 vcx.alloc_slice(&dom_funcs),
                 None,
             );
