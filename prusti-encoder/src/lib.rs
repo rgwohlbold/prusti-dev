@@ -96,6 +96,8 @@ pub fn test_entrypoint<'tcx>(
         program.simplify();
     }
 
+    crate::encoders::indirect_permission_ir::run(&program, &crate::encoders::ipir_records());
+
     if std::env::var("LOCAL_TESTING").is_ok() {
         std::fs::write("local-testing/simple.vpr", program.code()).unwrap();
     }

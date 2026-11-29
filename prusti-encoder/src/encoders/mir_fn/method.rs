@@ -6,6 +6,12 @@ use task_encoder::{
 };
 use vir::MethodIdn;
 
+use crate::encoders::indirect_permission_ir::{
+    ir::{one_of as ipir_one_of, place_entry as ipir_place_entry, place_of as ipir_place_of},
+    record as ipir_record,
+};
+use rustc_hash::FxHashMap;
+
 use crate::encoders::{
     FunctionCallEnc, Impure, ImpureEncVisitor, MirLocalDefEnc, MirLocalDefEncTask, MirSpecEnc,
     WandEnc, WandEncTask,
@@ -126,9 +132,24 @@ pub(super) struct MethodEncOutputRef<'vir> {
 
 impl<'vir> OutputRefAny for MethodEncOutputRef<'vir> {}
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct MethodEncOutput<'vir> {
     method: vir::Method<'vir>,
+    /// What the encoder recorded of the method in the
+    /// IndirectPermissionIR, if it records.
+    ipir: Option<std::rc::Rc<ipir_record::Method<'vir>>>,
+}
+
+/// The records of the IndirectPermissionIR of the methods encoded (see
+/// [`ipir_record`]).
+pub fn ipir_records<'vir>() -> Vec<std::rc::Rc<ipir_record::Method<'vir>>> {
+    // Collecting the outputs again adds the failures of the other methods
+    // as errors, which `emit_outputs` has added to the real program already.
+    let mut scratch = task_encoder::Program::default();
+    MethodEnc::all_outputs_local(&mut scratch)
+        .into_iter()
+        .filter_map(|output| output.ipir)
+        .collect()
 }
 
 impl TaskEncoder for MethodEnc {
@@ -231,8 +252,13 @@ impl TaskEncoder for MethodEnc {
             posts.push(arg_defs[mir::RETURN_PLACE].impure_pred);
 
             // ..
-            pres.extend(wands.indirect_pres(vcx, &arg_defs, deps));
-            posts.extend(wands.indirect_posts(vcx, &arg_defs, deps));
+            // The indirect predicates of the contract, with the locals and
+            // positions they are of, which name their nodes in the
+            // IndirectPermissionIR.
+            let indirect_pres = wands.indirect_pres_at(vcx, &arg_defs, deps);
+            let indirect_posts = wands.indirect_posts_at(vcx, &arg_defs, deps);
+            pres.extend(indirect_pres.iter().map(|(_, _, pre)| *pre));
+            posts.extend(indirect_posts.iter().map(|(_, _, post)| *post));
             posts.extend(wands.wand_posts(vcx, &arg_defs, deps));
 
             // The method of a pure function `f` gets the postcondition
@@ -281,6 +307,10 @@ impl TaskEncoder for MethodEnc {
             // Trusted functions, call stubs, external functions and trait
             // functions without a default implementation have no body to
             // encode; only their contract is emitted.
+            // The record of the IndirectPermissionIR, with the blocks it is
+            // of, and the nodes of the contract's indirect predicates.
+            let mut ipir_blocks = None;
+            let mut ipir_contract: Option<FxHashMap<usize, Vec<String>>> = None;
             let blocks = if let Some(body_with_facts) =
                 crate::encoders::impure_body_with_facts(def_id)
             {
@@ -376,6 +406,10 @@ impl TaskEncoder for MethodEnc {
                     phase_renames: Default::default(),
                     undone_coercions: Default::default(),
                     encoded_blocks,
+                    ipir: ipir_record::enabled().then(Default::default),
+                    ipir_unproduced_children: None,
+                    ipir_return_places: None,
+                    ipir_known_discr: None,
                 };
                 // if we encountered an error/cycle during encoding, we don't
                 // emit a method body; encoding errors additionally surface as
@@ -403,6 +437,39 @@ impl TaskEncoder for MethodEnc {
                         ));
 
                         visitor.deps.check_cycle()?;
+
+                        // The nodes of the indirect predicates of the
+                        // contract, which the IR names them by.
+                        if visitor.ipir.is_some() {
+                            let mut contract_nodes = FxHashMap::default();
+                            for (local, positions, expr) in &indirect_pres {
+                                let nodes = visitor.ipir_contract_nodes(*local, positions)?;
+                                contract_nodes.insert(*expr as *const _ as usize, nodes);
+                            }
+                            // At a return, the PCG has the parameters' and the
+                            // result's nodes under the labels it gave them: a
+                            // postcondition's predicate is of a node of its
+                            // place.
+                            for (local, positions, expr) in &indirect_posts {
+                                let at_return = visitor
+                                    .ipir_return_places
+                                    .as_ref()
+                                    .and_then(|places| places.get(local.as_usize()).cloned().flatten());
+                                let nodes = visitor
+                                    .ipir_contract_nodes(*local, positions)?
+                                    .into_iter()
+                                    .map(|node| {
+                                        let place = at_return
+                                            .clone()
+                                            .unwrap_or_else(|| ipir_place_of(&node).to_string());
+                                        ipir_one_of(&[ipir_place_entry(&place)])
+                                    })
+                                    .collect();
+                                contract_nodes.insert(*expr as *const _ as usize, nodes);
+                            }
+                            ipir_contract = Some(contract_nodes);
+                        }
+                        ipir_blocks = visitor.ipir.take().map(|recorder| (recorder, visitor.encoded_blocks.clone()));
 
                         Some(visitor.encoded_blocks)
                     }
@@ -435,19 +502,30 @@ impl TaskEncoder for MethodEnc {
             // derive false.
             posts.extend(tie);
 
-            Ok((
-                MethodEncOutput {
-                    method: vcx.mk_method(
-                        method_ref,
-                        (&args, generics.ty_decls(), generics.const_decls()),
-                        &[],
-                        vcx.alloc_slice(&pres),
-                        vcx.alloc_slice(&posts),
-                        blocks.map(|blocks| vcx.alloc_slice(&blocks)),
-                    ),
-                },
-                (),
-            ))
+            let method = vcx.mk_method(
+                method_ref,
+                (&args, generics.ty_decls(), generics.const_decls()),
+                &[],
+                vcx.alloc_slice(&pres),
+                vcx.alloc_slice(&posts),
+                blocks.map(|blocks| vcx.alloc_slice(&blocks)),
+            );
+            let ipir = ipir_blocks.map(|(recorder, blocks)| {
+                let contract_nodes = ipir_contract.unwrap_or_default();
+                let with_nodes = |parts: &[vir::ExprBool<'vir>]| {
+                    parts
+                        .iter()
+                        .map(|e| (*e, contract_nodes.get(&(*e as *const _ as usize)).cloned()))
+                        .collect()
+                };
+                std::rc::Rc::new(recorder.method(
+                    method.name.to_string(),
+                    with_nodes(&pres),
+                    with_nodes(&posts),
+                    &blocks,
+                ))
+            });
+            Ok((MethodEncOutput { method, ipir }, ()))
         })
     }
 

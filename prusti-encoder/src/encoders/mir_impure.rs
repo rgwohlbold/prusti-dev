@@ -68,6 +68,14 @@ use crate::encoders::{
 };
 
 use super::WandEncOutput;
+use super::indirect_permission_ir::{
+    finish::text as ipir_text,
+    ir::{
+        is_indirect as ipir_is_indirect, one_of as ipir_one_of, place_entry as ipir_place_entry,
+        place_of as ipir_place_of, without_position as ipir_without_position,
+    },
+    record::{Op as IpirOp, Recorder as IpirRecorder, Sides as IpirSides},
+};
 
 #[derive(Clone, Copy)]
 struct FromToVar<'vir> {
@@ -258,10 +266,52 @@ where
     pub undone_coercions: FxHashSet<mir::Local>,
 
     pub encoded_blocks: Vec<vir::CfgBlock<'vir>>, // TODO: use IndexVec ?
+
+    /// The operations of the IndirectPermissionIR written next to the
+    /// statements, if the IR is recorded (see `indirect_permission_ir`).
+    pub ipir: Option<IpirRecorder<'vir>>,
+    /// While the nodes of an assigned place that no edge brings contents
+    /// into are folded, the places of the assigned value's operands, which
+    /// the folds' bodies consist of (see `fold_unproduced_nodes`).
+    pub ipir_unproduced_children: Option<Vec<String>>,
+    /// The names of the places of the locals at the return, by local, for
+    /// the postcondition's predicates.
+    pub ipir_return_places: Option<Vec<Option<String>>>,
+    /// While the nodes of an assigned enum value are folded, its place and
+    /// the discriminant of the variant it was constructed in.
+    pub ipir_known_discr: Option<(Place<'vir>, vir::ExprDyn<'vir>)>,
 }
 
 /// A lifetime-projection node of a local place.
 pub(crate) type NodeLp<'vir> = LifetimeProjection<'vir, MaybeLabelledPlace<'vir>>;
+
+/// The places of the operands of `rvalue`.
+fn rvalue_operand_places<'vir>(rvalue: &mir::Rvalue<'vir>, out: &mut Vec<mir::Place<'vir>>) {
+    use mir::visit::Visitor;
+    struct Operands<'a, 'vir>(&'a mut Vec<mir::Place<'vir>>);
+    impl<'vir> Visitor<'vir> for Operands<'_, 'vir> {
+        fn visit_operand(&mut self, operand: &mir::Operand<'vir>, _: mir::Location) {
+            if let Some(place) = operand.place() {
+                self.0.push(place);
+            }
+        }
+    }
+    Operands(out).visit_rvalue(rvalue, mir::Location::START);
+}
+
+/// The name of the method a call's statements (see
+/// `MethodCallEncOutput::call`) call, besides the casts of its arguments and
+/// result: the call with the most arguments.
+fn call_method_name<'vir>(stmts: &[vir::Stmt<'vir>]) -> &'vir str {
+    stmts
+        .iter()
+        .filter_map(|stmt| match stmt.kind {
+            vir::StmtKindGenData::MethodCall(call) => Some(call),
+            _ => None,
+        })
+        .max_by_key(|call| call.args.len())
+        .map_or("", |call| call.method)
+}
 
 /// The operand and the cast of a `&mut` unsizing coercion.
 type Coercion<'vir> = (MaybeLabelledPlace<'vir>, MirBuiltinUseCastOutput<'vir>);
@@ -420,6 +470,20 @@ pub(crate) enum Part {
     Rest,
 }
 
+impl Part {
+    /// The name of the part in the IndirectPermissionIR (see
+    /// `indirect_permission_ir::ir::Stmt::Fold`).
+    fn ipir_name(self) -> String {
+        match self {
+            Part::Field(field) => format!("field {}", field.as_usize()),
+            Part::Variant => "variant".to_string(),
+            Part::Referent => "referent".to_string(),
+            Part::Index(_) => "element".to_string(),
+            Part::Rest => "rest".to_string(),
+        }
+    }
+}
+
 /// The index of an array element in a place.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArrayIndex {
@@ -487,7 +551,7 @@ fn maintained_by_loop(node: NodeLp<'_>) -> bool {
 }
 
 /// The node of a lifetime projection of a local place.
-fn local_node<'vir>(
+pub(crate) fn local_node<'vir>(
     projection: LifetimeProjection<'vir, PcgLifetimeProjectionBase<'vir>>,
 ) -> Option<NodeLp<'vir>> {
     match projection.base() {
@@ -639,10 +703,221 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     }
 
     // TODO: make `pub(super)`
+    #[track_caller]
     pub(crate) fn stmt(&mut self, stmt: vir::Stmt<'vir>) {
+        // The IR operations of a statement whose operations were not written
+        // by the code that built it: what it does, without nodes. A fold or an
+        // unfold of an indirect predicate without a node says where it was
+        // emitted, for finding what the IR does not name yet.
+        if let Some(recorder) = &mut self.ipir
+            && !recorder.has(stmt)
+        {
+            let mut ops = recorder.ops_of(stmt);
+            if ops.iter().any(|op| {
+                matches!(
+                    op,
+                    IpirOp::Fold { node: None, .. } | IpirOp::Unfold { node: None, .. }
+                )
+            }) {
+                let at = std::panic::Location::caller();
+                ops.insert(
+                    0,
+                    IpirOp::Note(format!("unnamed, emitted at {}:{}", at.file(), at.line())),
+                );
+            }
+            recorder.write(stmt, ops);
+        }
         self.current_stmts.as_mut().unwrap().push(stmt);
     }
 
+    /// Emits `stmt` with the IR operations `ops`.
+    pub(crate) fn stmt_ipir(&mut self, stmt: vir::Stmt<'vir>, ops: impl FnOnce() -> Vec<IpirOp<'vir>>) {
+        if let Some(recorder) = &mut self.ipir {
+            recorder.write(stmt, ops());
+        }
+        self.current_stmts.as_mut().unwrap().push(stmt);
+    }
+
+    /// Emits a fold of `pred`, the predicate of `node`, from the predicates
+    /// of the nodes `children`.
+    fn fold_ipir(
+        &mut self,
+        pred: vir::PredicateApp<'vir>,
+        node: String,
+        (children, parts): (Vec<String>, Vec<String>),
+        discr: Option<vir::ExprDyn<'vir>>,
+    ) {
+        self.stmt_ipir(self.vcx.mk_fold_stmt(pred), || {
+            vec![IpirOp::Fold {
+                app: pred,
+                node: Some(node),
+                children,
+                parts,
+                discr,
+            }]
+        });
+    }
+
+    /// Writes the IR operations of the casts `casts`, each a call that casts
+    /// the predicate of a node, if known, or else of one of the `children`
+    /// of the fold or unfold they are part of; returns the statements.
+    fn casts_ipir(
+        &mut self,
+        casts: Vec<(vir::Stmt<'vir>, Option<String>)>,
+        children: &[String],
+    ) -> Vec<vir::Stmt<'vir>> {
+        if let Some(recorder) = &mut self.ipir {
+            let of_children = (!children.is_empty()).then(|| ipir_one_of(children));
+            for (stmt, node) in &casts {
+                if let vir::StmtKindGenData::MethodCall(call) = stmt.kind {
+                    recorder.write(
+                        stmt,
+                        vec![IpirOp::Call {
+                            call,
+                            node: node.clone().or_else(|| of_children.clone()),
+                            places: Vec::new(),
+                        }],
+                    );
+                }
+            }
+        }
+        casts.into_iter().map(|(stmt, _)| stmt).collect()
+    }
+
+    /// The names of the caller's places of a call's callee parameters:
+    /// the destination's, then the arguments' (a moved argument's under
+    /// its label), where they are places.
+    fn ipir_call_places(
+        &self,
+        call_block: mir::BasicBlock,
+        destination: mir::Place<'vir>,
+        args: &[Spanned<mir::Operand<'vir>>],
+    ) -> Vec<Option<String>> {
+        if self.ipir.is_none() {
+            return Vec::new();
+        }
+        // A constant argument has no place: it is named by the call and its
+        // position, which its adjustment, its cast and the call share.
+        std::iter::once(self.ipir_place_name(Place::from(destination), false))
+            .chain(args.iter().enumerate().map(|(i, arg)| match arg.node.place() {
+                Some(place) => self.ipir_place_name(Place::from(place), true),
+                None => Some(format!(
+                    "constant argument {} of the call in {call_block:?}",
+                    i + 1
+                )),
+            }))
+            .collect()
+    }
+
+    /// The name of `place` in the PCG's nodes at the current point: of the
+    /// place, or, with `labelled`, of a labelled version of it if the graph
+    /// has one (e.g. an argument moved into a call).
+    pub(crate) fn ipir_place_name(&self, place: Place<'vir>, labelled: bool) -> Option<String> {
+        let ctxt = self.pcg_ctxt();
+        let names_in = |graph: &BorrowsGraph<'vir>, renames: &FxHashMap<NodeLp<'vir>, NodeLp<'vir>>| {
+            graph
+                .frozen_graph()
+                .nodes(ctxt)
+                .iter()
+                .filter_map(|node| match node {
+                    PcgNode::LifetimeProjection(node) => local_node(*node),
+                    PcgNode::Place(_) => None,
+                })
+                .map(|node| renames.get(&node).copied().unwrap_or(node))
+                .filter(|node| node.base().place() == place)
+                .map(|node| ipir_place_of(&self.ipir_node(node, None)).to_string())
+                .collect::<Vec<_>>()
+        };
+        let no_renames = FxHashMap::default();
+        let names = match (&self.phase_start, &self.current_fpcs) {
+            (Some((pcg, _)), _) => names_in(pcg.borrow_pcg().graph(), &self.phase_renames),
+            (None, Some(fpcs)) => fpcs
+                .statements
+                .last()
+                .map(|s| names_in(s.states[EvalStmtPhase::PreMain].borrow_pcg().graph(), &no_renames))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let current = {
+            let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> =
+                ctxt.extract_regions(place.ty(ctxt).ty);
+            lifetimes
+                .into_iter()
+                .find_map(|lifetime| {
+                    LifetimeProjection::new(MaybeLabelledPlace::Current(place), lifetime, None, ctxt)
+                })
+                .map(|node| ipir_place_of(&self.ipir_node(node, None)).to_string())
+        };
+        // The graph's name of the place: with `labelled`, a labelled one if
+        // there is one; otherwise the current one if the graph has it.
+        if labelled
+            && let Some(name) = names.iter().find(|name| Some(*name) != current.as_ref())
+        {
+            return Some(name.clone());
+        }
+        if let Some(current) = &current
+            && names.contains(current)
+        {
+            return Some(current.clone());
+        }
+        // A place the graph does not have, or of a type without lifetimes,
+        // which has no nodes: its own name.
+        names
+            .first()
+            .cloned()
+            .or(current)
+            .or_else(|| Some(MaybeLabelledPlace::Current(place).to_short_string(ctxt)))
+    }
+
+    /// Writes the IR operations of a call's adjustments, each of the callee
+    /// parameter whose predicates it adjusts (see [`Self::ipir_call_places`]),
+    /// and returns the statements.
+    fn adjustments_ipir(
+        &mut self,
+        adjustments: Vec<(vir::Stmt<'vir>, mir::Local)>,
+        places: &[Option<String>],
+    ) -> Vec<vir::Stmt<'vir>> {
+        if let Some(recorder) = &mut self.ipir {
+            for (stmt, local) in &adjustments {
+                if let vir::StmtKindGenData::MethodCall(call) = stmt.kind {
+                    let node = places
+                        .get(local.as_usize())
+                        .cloned()
+                        .flatten()
+                        .map(|place| ipir_one_of(&[ipir_place_entry(&place)]));
+                    recorder.write(
+                        stmt,
+                        vec![IpirOp::Call {
+                            call,
+                            node,
+                            places: Vec::new(),
+                        }],
+                    );
+                }
+            }
+        }
+        adjustments.into_iter().map(|(stmt, _)| stmt).collect()
+    }
+
+    /// Emits an unfold of `pred`, the predicate of `node`, into the
+    /// predicates of the nodes `children`.
+    fn unfold_ipir(
+        &mut self,
+        pred: vir::PredicateApp<'vir>,
+        node: String,
+        (children, parts): (Vec<String>, Vec<String>),
+    ) {
+        self.stmt_ipir(self.vcx.mk_unfold_stmt(pred), || {
+            vec![IpirOp::Unfold {
+                app: pred,
+                node: Some(node),
+                children,
+                parts,
+            }]
+        });
+    }
+
+    #[track_caller]
     fn stmts(&mut self, stmts: impl IntoIterator<Item = vir::Stmt<'vir>>) {
         for stmt in stmts {
             self.stmt(stmt);
@@ -651,6 +926,125 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 
     fn comment(&mut self, msg: &'vir str) {
         self.stmt(self.vcx.mk_comment_stmt(msg));
+    }
+
+    /// The name of `node`, and of its predicate at `position`, in the
+    /// IndirectPermissionIR.
+    fn ipir_node(&self, node: NodeLp<'vir>, position: Option<LifetimePosition>) -> String {
+        let name = node.to_short_string(self.pcg_ctxt());
+        match position {
+            Some(p) => format!("{name}#{}", p.index()),
+            None => name,
+        }
+    }
+
+    /// The nodes of the predicates of a part of the method's contract, which
+    /// are of `local`, at the `positions`, in order.
+    pub(crate) fn ipir_contract_nodes(
+        &mut self,
+        local: mir::Local,
+        positions: &[LifetimePosition],
+    ) -> EncodeResult<'vir, Vec<String>, E> {
+        let names = self.ipir_position_nodes(Place::from(mir::Place::from(local)))?;
+        Ok(positions
+            .iter()
+            .map(|p| {
+                names
+                    .get(p)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{local:?}#{}", p.index()))
+            })
+            .collect())
+    }
+
+    /// The names of the predicates of the current place `place`, by their
+    /// positions in its type: of the node of the lifetime at the position.
+    fn ipir_position_nodes(
+        &mut self,
+        place: Place<'vir>,
+    ) -> EncodeResult<'vir, FxHashMap<LifetimePosition, String>, E> {
+        let ctxt = self.pcg_ctxt();
+        let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> =
+            ctxt.extract_regions(place.ty(ctxt).ty);
+        let mut names = FxHashMap::default();
+        for lifetime in lifetimes {
+            let Some(node) =
+                LifetimeProjection::new(MaybeLabelledPlace::Current(place), lifetime, None, ctxt)
+            else {
+                continue;
+            };
+            let (_, _, positions) = self.node_positions(node)?;
+            for p in positions {
+                names.insert(p, self.ipir_node(node, Some(p)));
+            }
+        }
+        Ok(names)
+    }
+
+    /// The transfer of the contents of a flow edge's sources to its targets
+    /// (or back, for a removed edge), for an edge that emits no operation:
+    /// none for a future edge, another kind of edge, or one without
+    /// lifetime projections with predicates on both sides.
+    fn ipir_transfer(&self, edge: &BorrowPcgEdge<'vir>, action: EdgeAction) -> Option<IpirOp<'vir>> {
+        if self.ipir.is_none() {
+            return None;
+        }
+        // Only a flow edge moves contents without an operation: the encoder
+        // folds and unfolds an expansion where it moves contents, and leaves
+        // one alone on purpose otherwise (e.g. the expansion of an earlier
+        // version, which only forgets it).
+        // Of the flow edges, only an assignment's moves contents: a borrow's
+        // outlives edges are moved by the borrow's fold, the initial borrows
+        // are given by the contract, and a future edge's node takes its
+        // contents when it becomes current.
+        let BorrowPcgEdgeKind::BorrowFlow(flow) = edge.kind() else {
+            return None;
+        };
+        if !matches!(flow.kind(), BorrowFlowEdgeKind::Assignment(_)) {
+            return None;
+        }
+        let ctxt = self.pcg_ctxt();
+        let sources = edge
+            .blocked_nodes(ctxt)
+            .filter_map(|node| match node {
+                PcgNode::LifetimeProjection(lp) => local_node(lp),
+                PcgNode::Place(_) => None,
+            })
+            .filter(|node| self.has_own_predicates(*node))
+            .map(|node| self.ipir_node(node, None))
+            .collect::<Vec<_>>();
+        let targets = edge
+            .blocked_by_nodes(ctxt)
+            .filter_map(|node| match node {
+                PcgNode::LifetimeProjection(lp) => Some(lp),
+                PcgNode::Place(_) => None,
+            })
+            .filter(|node| self.has_own_predicates(*node))
+            .map(|node| self.ipir_node(node, None))
+            .collect::<Vec<_>>();
+        if sources.is_empty() || targets.is_empty() {
+            return None;
+        }
+        Some(if action.is_add() {
+            IpirOp::Transfer {
+                from: sources,
+                to: targets,
+            }
+        } else {
+            IpirOp::Transfer {
+                from: targets,
+                to: sources,
+            }
+        })
+    }
+
+    /// Writes an IR operation that no VIR statement does (a node renamed,
+    /// an edge ignored), next to a comment (only when the IR is recorded).
+    fn ipir_event(&mut self, op: IpirOp<'vir>) {
+        if self.ipir.is_some() {
+            let stmt = self.vcx.mk_comment_stmt("(IndirectPermissionIR)");
+            self.stmt_ipir(stmt, || vec![op]);
+        }
     }
 
     fn ty_use_impure(&mut self, ty: ty::Ty<'vir>) -> TyUseImpure<'vir> {
@@ -943,8 +1337,140 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 data.fold_frame(place_ty.variant_index, ref_p, index),
             ),
         };
-        self.stmts(stmts);
+        self.ref_folds_ipir(base, place_ty.ty, stmts)?;
         Ok(Some(frame))
+    }
+
+    /// Emits the statements `stmts` of a place `base` of type `ty`: a `&mut`
+    /// place's folds and unfolds of the predicate of the reference's own
+    /// lifetime, whose body is the referent's, are of the reference's own
+    /// node, from and into the referent's nodes.
+    fn ref_folds_ipir(
+        &mut self,
+        base: MaybeLabelledPlace<'vir>,
+        ty: ty::Ty<'vir>,
+        stmts: Vec<vir::Stmt<'vir>>,
+    ) -> EncodeResult<'vir, (), E> {
+        self.ref_folds_ipir_held(base, ty, stmts, None)
+    }
+
+    /// As `ref_folds_ipir`; the predicate may be held by `holder` (an entry
+    /// of a set, see `Instance::node`) instead.
+    fn ref_folds_ipir_held(
+        &mut self,
+        base: MaybeLabelledPlace<'vir>,
+        ty: ty::Ty<'vir>,
+        stmts: Vec<vir::Stmt<'vir>>,
+        holder: Option<String>,
+    ) -> EncodeResult<'vir, (), E> {
+        if self.ipir.is_none() || !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut)) {
+            self.stmts(stmts);
+            return Ok(());
+        }
+        let own = LifetimePosition::new(0);
+        let node = self.ipir_place_node(base, own)?;
+        let node = match (node, holder) {
+            (Some(node), Some(holder)) => {
+                Some(ipir_one_of(&[ipir_without_position(&node).to_string(), holder]))
+            }
+            (node, _) => node,
+        };
+        let referent = base.place().project_deref(self.pcg_ctxt());
+        let children = self.ipir_place_nodes(MaybeLabelledPlace::Current(referent))?;
+        for stmt in stmts {
+            let parts = vec![Part::Referent.ipir_name(); children.len()];
+            let op = match stmt.kind {
+                vir::StmtKindGenData::Fold(app) if ipir_is_indirect(app.target) => Some(IpirOp::Fold {
+                    app,
+                    node: node.clone(),
+                    children: children.clone(),
+                    parts,
+                    discr: None,
+                }),
+                vir::StmtKindGenData::Unfold(app) if ipir_is_indirect(app.target) => {
+                    Some(IpirOp::Unfold {
+                        app,
+                        node: node.clone(),
+                        children: children.clone(),
+                        parts,
+                    })
+                }
+                _ => None,
+            };
+            match op {
+                Some(op) => self.stmt_ipir(stmt, || vec![op]),
+                None => self.stmt(stmt),
+            }
+        }
+        Ok(())
+    }
+
+    /// The PCG's current lifetime-projection nodes of `place`: the nodes of
+    /// the PCG state at the start of the phase, under the names the phase's
+    /// actions renamed them to, or the place's unlabelled nodes.
+    fn ipir_current_nodes(&mut self, place: MaybeLabelledPlace<'vir>) -> Vec<NodeLp<'vir>> {
+        let ctxt = self.pcg_ctxt();
+        let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> =
+            ctxt.extract_regions(place.place().ty(ctxt).ty);
+        let in_graph = self
+            .phase_start
+            .as_ref()
+            .map(|(pcg, _)| {
+                pcg.borrow_pcg()
+                    .graph()
+                    .frozen_graph()
+                    .nodes(ctxt)
+                    .iter()
+                    .filter_map(|node| match node {
+                        PcgNode::LifetimeProjection(node) => local_node(*node),
+                        PcgNode::Place(_) => None,
+                    })
+                    .map(|node| self.phase_renames.get(&node).copied().unwrap_or(node))
+                    .filter(|node| {
+                        node.base() == place && node.label() != Some(LifetimeProjectionLabel::Future)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        lifetimes
+            .into_iter()
+            .filter_map(|lifetime| LifetimeProjection::new(place, lifetime, None, ctxt))
+            .map(|node| {
+                let same = in_graph
+                    .iter()
+                    .filter(|n| n.region_idx() == node.region_idx())
+                    .collect::<Vec<_>>();
+                match same[..] {
+                    [current] => *current,
+                    _ => node,
+                }
+            })
+            .collect()
+    }
+
+    /// The name of the predicate of `place` at `position`: of the PCG's
+    /// current node of the lifetime at the position.
+    fn ipir_place_node(
+        &mut self,
+        place: MaybeLabelledPlace<'vir>,
+        position: LifetimePosition,
+    ) -> EncodeResult<'vir, Option<String>, E> {
+        for node in self.ipir_current_nodes(place) {
+            let (_, _, positions) = self.node_positions(node)?;
+            if positions.contains(&position) {
+                return Ok(Some(self.ipir_node(node, Some(position))));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The names of the PCG's current nodes of `place`.
+    fn ipir_place_nodes(&mut self, place: MaybeLabelledPlace<'vir>) -> EncodeResult<'vir, Vec<String>, E> {
+        Ok(self
+            .ipir_current_nodes(place)
+            .into_iter()
+            .map(|node| self.ipir_node(node, None))
+            .collect())
     }
 
     fn branch_choices_cond(&mut self, choices: &BranchChoices) -> vir::ExprBool<'vir> {
@@ -1015,6 +1541,25 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 .all(|stmt| matches!(stmt.kind, vir::StmtKindData::Comment(_)))
             || cond_conjuncts.is_empty()
         {
+            // Comments are emitted without the edge's condition; what the IR
+            // records next to them (e.g. a transfer) holds under it.
+            if !cond_conjuncts.is_empty()
+                && let Some(recorder) = &mut self.ipir
+            {
+                for stmt in &stmts {
+                    let ops = recorder.ops(stmt);
+                    if ops.iter().any(|op| !matches!(op, IpirOp::Note(_))) {
+                        recorder.write(
+                            stmt,
+                            vec![IpirOp::If {
+                                cond,
+                                then: ops,
+                                els: Vec::new(),
+                            }],
+                        );
+                    }
+                }
+            }
             self.stmts(stmts);
             return Ok(());
         }
@@ -2285,7 +2830,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         to_generic: bool,
     ) -> EncodeResult<'vir, (), E> {
         let data = self.ty_use_impure(ty);
-        let mut children_keys: Vec<(Part, Vec<(LifetimePosition, vir::ExprSnap<'vir>)>)> =
+        let child_names = children
+            .iter()
+            .map(|child| self.ipir_node(child.node, None))
+            .collect::<Vec<_>>();
+        // The keys of each part's predicates, with the nodes they are of.
+        let mut children_keys: Vec<(Part, Vec<(LifetimePosition, vir::ExprSnap<'vir>, String)>)> =
             Vec::new();
         for child in children.iter().filter(|child| child.part != Part::Rest) {
             let keys = if to_generic {
@@ -2294,6 +2844,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             } else {
                 self.node_keys(child.node, state)?
             };
+            let keys = keys
+                .into_iter()
+                .map(|(q, key)| (q, key, self.ipir_node(child.node, Some(q))))
+                .collect::<Vec<_>>();
             // Several nodes of one part can be children, e.g. those of an
             // aggregate's operand whose lifetimes are all equal.
             match children_keys
@@ -2310,7 +2864,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 .find(|(child_part, _)| *child_part == part)
                 .map(|(_, keys)| keys.clone())
         };
-        let order = |mut casts: Vec<vir::Stmt<'vir>>| {
+        let order = |mut casts: Vec<(vir::Stmt<'vir>, Option<String>)>| {
             // Enclosed positions are cast to generic first, while the
             // enclosing ones are still concrete.
             if to_generic {
@@ -2330,14 +2884,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             let in_referent = nodes.referent_positions();
             let casts = referent_keys
                 .into_iter()
-                .filter(|&(q, _)| {
+                .filter(|&(q, _, _)| {
                     in_referent
                         .get(q.index())
                         .is_some_and(|p| keys.iter().any(|&(own, _)| own == *p))
                 })
-                .map(|(q, key)| referent.cast_at(key, q, to_generic))
+                .map(|(q, key, node)| (referent.cast_at(key, q, to_generic), Some(node)))
                 .collect();
-            self.stmts(order(casts));
+            let casts = self.casts_ipir(order(casts), &child_names);
+            self.stmts(casts);
             return Ok(());
         }
         // An array's element type is a type parameter whose positions are all
@@ -2354,7 +2909,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             let mut casts = Vec::new();
             for (index, child) in self.array_elements(ty, children)? {
                 let element_keys = match child.and_then(|child| child_keys(child.part)) {
-                    Some(keys) => keys,
+                    Some(keys) => keys
+                        .into_iter()
+                        .map(|(q, key, node)| (q, key, Some(node)))
+                        .collect::<Vec<_>>(),
                     None => {
                         let value = self.value_in(base.base(), state)?;
                         let element_value = self
@@ -2363,17 +2921,18 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                             .index(value.downcast_ty(), index);
                         (0..keys.len())
                             .map(LifetimePosition::new)
-                            .map(|q| (q, element_nodes.key_of_value(q, element_value)))
+                            .map(|q| (q, element_nodes.key_of_value(q, element_value), None))
                             .collect()
                     }
                 };
                 casts.extend(order(
                     element_keys
                         .into_iter()
-                        .map(|(q, key)| indirect.cast_at(key, q, to_generic))
+                        .map(|(q, key, node)| (indirect.cast_at(key, q, to_generic), node))
                         .collect(),
                 ));
             }
+            let casts = self.casts_ipir(casts, &child_names);
             self.stmts(casts);
             return Ok(());
         }
@@ -2449,11 +3008,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     // the others belong to other nodes of the value.
                     Some(keys) => keys
                         .into_iter()
-                        .filter(|&(q, _)| {
+                        .filter(|&(q, _, _)| {
                             arg_positions
                                 .get(q.index())
                                 .is_some_and(|a| keys_of_base.contains(a))
                         })
+                        .map(|(q, key, node)| (q, key, Some(node)))
                         .collect(),
                     None => {
                         let field_ty = if boxed_value {
@@ -2472,7 +3032,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                             .filter_map(|&(p, _)| {
                                 let q = arg_positions.iter().position(|&a| a == p)?;
                                 let q = LifetimePosition::new(q);
-                                Some((q, field_nodes.key_of_value(q, field_value)))
+                                Some((q, field_nodes.key_of_value(q, field_value), None))
                             })
                             .collect()
                     }
@@ -2480,14 +3040,35 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 casts.extend(order(
                     field_keys
                         .into_iter()
-                        .map(|(q, key)| indirect.cast_at(key, q, to_generic))
+                        .map(|(q, key, node)| (indirect.cast_at(key, q, to_generic), node))
                         .collect(),
                 ));
             }
+            let casts = self.casts_ipir(casts, &child_names);
             match is_variant {
                 Some(is_variant) if !casts.is_empty() => {
-                    let casts = self.vcx.alloc_slice(&casts);
-                    self.stmt(self.vcx.mk_if_stmt(is_variant, casts, &[]));
+                    // For a value known to be in a variant (just assigned),
+                    // the IR has the casts of that variant only.
+                    let known = self
+                        .ipir_known_discr
+                        .filter(|(dest, _)| base.base() == MaybeLabelledPlace::Current(*dest))
+                        .and_then(|(_, discr)| {
+                            let variant = variant?;
+                            let of_variant = pure.get_enumlike()?.variants.get(variant.as_usize())?;
+                            Some(ipir_text(discr) == ipir_text(of_variant.data.discr.as_dyn()))
+                        });
+                    let stmt = self.vcx.mk_if_stmt(is_variant, self.vcx.alloc_slice(&casts), &[]);
+                    match (known, &self.ipir) {
+                        (Some(in_variant), Some(recorder)) => {
+                            let ops = if in_variant {
+                                casts.iter().flat_map(|cast| recorder.ops(cast)).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            self.stmt_ipir(stmt, || ops);
+                        }
+                        _ => self.stmt(stmt),
+                    }
                 }
                 _ => self.stmts(casts),
             }
@@ -2501,6 +3082,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// of generic fields and referents are cast to concrete after the unfold
     /// and to generic before the fold. The keys are read where `keys_state`
     /// says.
+    #[track_caller]
     fn fold_or_unfold_node(
         &mut self,
         base: NodeLp<'vir>,
@@ -2513,6 +3095,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// As `fold_or_unfold_node`; for the result `base` of an undone
     /// `coercion`, with the operand's predicates, keyed by `uncast`. Only
     /// the positions of `base` that `which` selects take part.
+    #[track_caller]
     fn fold_or_unfold_node_as(
         &mut self,
         base: NodeLp<'vir>,
@@ -2532,6 +3115,23 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         }
         let place = base.base();
         if !self.has_own_predicates(base) {
+            // The node of an enum's variant holds the enum's predicates,
+            // which an edge to its fields passes on to them, and back.
+            if self.ipir.is_some()
+                && matches!(place.place().projection.last(), Some(mir::ProjectionElem::Downcast(..)))
+                && !children.is_empty()
+            {
+                let base_name = vec![self.ipir_node(base, None)];
+                let child_names = children
+                    .iter()
+                    .map(|child| self.ipir_node(child.node, None))
+                    .collect::<Vec<_>>();
+                let (from, to) = match fold_or_unfold {
+                    FoldOrUnfold::Unfold => (base_name, child_names),
+                    FoldOrUnfold::Fold => (child_names, base_name),
+                };
+                self.ipir_event(IpirOp::Transfer { from, to });
+            }
             return Ok(());
         }
         let unfold = matches!(fold_or_unfold, FoldOrUnfold::Unfold);
@@ -2567,31 +3167,86 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
         };
         let elements = self.array_elements(ty, children)?;
-        let element_predicates = self.element_predicates(ty, &nodes, &keys, &elements);
+        let element_predicates = self.element_predicates(ty, &nodes, &keys, &elements)
+            .into_iter()
+            .collect::<Vec<_>>();
+        // The node of each predicate, for the IR: an element's is its
+        // child's, or the array's own element's if no child names it.
+        // An element's predicate is the array's, at an element: of the
+        // array's node, at the position, marked `[]` (the predicates of
+        // several elements are told apart by their keys).
+        let mut element_nodes = Vec::new();
+        for _ in &elements {
+            for &(p, _) in &keys {
+                element_nodes.push(format!("{}[]", self.ipir_node(base, Some(p))));
+            }
+        }
+        let element_predicates = element_predicates
+            .into_iter()
+            .zip(element_nodes)
+            .collect::<Vec<_>>();
         // The rest's predicates hold the parts the other children do not.
         let mut rest_predicates = Vec::new();
         for &child in children.iter().filter(|child| child.part == Part::Rest) {
             let (rest_state, _) = self.keys_state(child.node)?;
             let rest_keys = self.place_keys(child.node.base(), &nodes, &positions, &rest_state)?;
-            rest_predicates.extend(
-                rest_keys
-                    .into_iter()
-                    .map(|(p, key)| nodes.predicate_with_key(p, key)),
-            );
+            for (p, key) in rest_keys {
+                let pred = nodes.predicate_with_key(p, key);
+                rest_predicates.push((pred, self.ipir_node(child.node, Some(p))));
+            }
         }
         let predicates = keys
             .iter()
-            .map(|&(p, key)| nodes.predicate_with_key(p, key))
+            .map(|&(p, key)| (nodes.predicate_with_key(p, key), self.ipir_node(base, Some(p))))
             .collect::<Vec<_>>();
+        // A fold of `base`'s predicates takes its children's, an unfold
+        // gives them: the nodes the bodies consist of. The rest's are folded
+        // and unfolded from and into parts the IR does not name.
+        let (child_nodes, child_parts) = if children.is_empty()
+            && let Some(entries) = &self.ipir_unproduced_children
+        {
+            (entries.clone(), Vec::new())
+        } else {
+            (
+                children
+                    .iter()
+                    .map(|child| self.ipir_node(child.node, None))
+                    .collect::<Vec<_>>(),
+                children.iter().map(|child| child.part.ipir_name()).collect(),
+            )
+        };
+        let with_parts = (child_nodes.clone(), child_parts);
+        // The variant of a value just assigned decides its body's guards.
+        let discr = self
+            .ipir_known_discr
+            .filter(|(dest, _)| base.base() == MaybeLabelledPlace::Current(*dest))
+            .map(|(_, discr)| discr);
+        // A fold or unfold without children says who emitted it, for
+        // finding what the IR does not name yet.
+        if child_nodes.is_empty() && self.ipir.is_some() {
+            let at = std::panic::Location::caller();
+            self.ipir_event(IpirOp::Note(format!(
+                "no children, from {}:{}",
+                at.file(),
+                at.line()
+            )));
+        }
+        // An array's own predicates consist of its elements' predicates,
+        // which are the array's node's; the elements' consist of the
+        // children's.
+        let own_children = if element_predicates.is_empty() {
+            with_parts.clone()
+        } else {
+            (vec![self.ipir_node(base, None)], Vec::new())
+        };
         if unfold {
             // Innermost first: the keys read the enclosing predicates.
-            let unfolds = predicates
-                .into_iter()
-                .rev()
-                .chain(element_predicates)
-                .map(|pred| self.vcx.mk_unfold_stmt(pred))
-                .collect::<Vec<_>>();
-            self.stmts(unfolds);
+            for (pred, node) in predicates.into_iter().rev() {
+                self.unfold_ipir(pred, node, own_children.clone());
+            }
+            for (pred, node) in element_predicates {
+                self.unfold_ipir(pred, node, with_parts.clone());
+            }
             self.cast_children(ty, base, &state, &keys, &nodes, children, false)?;
             // The children's predicates are keyed by their parts of `base`'s
             // keys.
@@ -2604,18 +3259,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     },
                 );
             }
-            let folds = rest_predicates
-                .into_iter()
-                .map(|pred| self.vcx.mk_fold_stmt(pred))
-                .collect::<Vec<_>>();
-            self.stmts(folds);
+            for (pred, node) in rest_predicates {
+                self.fold_ipir(pred, node, Default::default(), None);
+            }
         } else {
-            let unfolds = rest_predicates
-                .into_iter()
-                .rev()
-                .map(|pred| self.vcx.mk_unfold_stmt(pred))
-                .collect::<Vec<_>>();
-            self.stmts(unfolds);
+            for (pred, node) in rest_predicates.into_iter().rev() {
+                self.unfold_ipir(pred, node, Default::default());
+            }
             self.cast_children(ty, base, &state, &keys, &nodes, children, true)?;
             self.indirect_predicate_state.current.created_at.insert(
                 base,
@@ -2624,12 +3274,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     after_point: true,
                 },
             );
-            let folds = element_predicates
-                .into_iter()
-                .chain(predicates)
-                .map(|pred| self.vcx.mk_fold_stmt(pred))
-                .collect::<Vec<_>>();
-            self.stmts(folds);
+            for (pred, node) in element_predicates {
+                self.fold_ipir(pred, node, with_parts.clone(), discr);
+            }
+            for (pred, node) in predicates {
+                self.fold_ipir(pred, node, own_children.clone(), discr);
+            }
         }
         Ok(())
     }
@@ -2827,7 +3477,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     let value = self.vcx.maybe_apply_label(value, Some(point.label));
                     let ty = assigned.place().ty(self.pcg_ctxt()).ty;
                     let unfold = self.ty_use_impure(ty).expect_mutref().unfold_value(value);
-                    self.stmts(unfold);
+                    // The reference's predicate is held by a part of the
+                    // aggregate it was moved into.
+                    let holder = aggregated_into(pcg.borrow_pcg().graph(), assigned).and_then(
+                        |(target, _)| self.ipir_place_name(target, true).map(|t| format!("{t}.**↓*")),
+                    );
+                    self.ref_folds_ipir_held(assigned, ty, unfold, holder)?;
                 } else {
                     self.unfold(assigned, label)?;
                 }
@@ -3081,12 +3736,32 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                             wands.after_apply(vcx, self.deps, &arg_snaps, label_pre, call_ctx)?;
                         let call_wands =
                             wands.call_wands(&wand_args, label_pre, label_post, call_ctx, self)?;
+                        // The wands take the result's predicates and give back
+                        // the arguments'.
+                        let places = self.ipir_call_places(call.location().block, *destination, args);
+                        let before = self.adjustments_ipir(before, &places);
+                        let after = self.adjustments_ipir(after, &places);
+                        let entries = |places: &[Option<String>]| {
+                            let entries = places
+                                .iter()
+                                .flatten()
+                                .map(|place| ipir_place_entry(place))
+                                .collect::<Vec<_>>();
+                            (!entries.is_empty()).then(|| ipir_one_of(&entries))
+                        };
+                        let sides = IpirSides {
+                            lhs: entries(&places[..1]),
+                            rhs: entries(&places[1..]),
+                        };
                         self.stmts(before);
                         for wand in call_wands {
                             if let Some(footprint) = &mut footprint {
                                 footprint.parts.push(self.vcx.mk_wand_expr(wand));
                             }
-                            self.stmt(self.vcx.mk_apply_stmt(wand));
+                            let sides = sides.clone();
+                            self.stmt_ipir(self.vcx.mk_apply_stmt(wand), || {
+                                vec![IpirOp::Apply { wand, sides }]
+                            });
                         }
                         self.stmts(after);
                     }
@@ -3103,7 +3778,21 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     footprint,
                 )?;
             }
-            other => comment!(self, "(ignoring) {edge_action:?} {other:?}"),
+            other => {
+                comment!(self, "(ignoring) {edge_action:?} {other:?}");
+                // An edge that emits no operation still passes the contents of
+                // its sources on to its targets when added, and back when
+                // removed, unless it is a future edge (whose node takes its
+                // contents when it becomes current).
+                let op = match self.ipir_transfer(edge, edge_action) {
+                    Some(op) => op,
+                    None => IpirOp::Ignored(format!(
+                        "{edge_action:?} {}",
+                        edge.to_short_string(self.pcg_ctxt())
+                    )),
+                };
+                self.ipir_event(op);
+            }
         }
         comment!(
             self,
@@ -3458,12 +4147,35 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             && let Some(statement) = self.body[location.block]
                 .statements
                 .get(location.statement_index)
-            && let mir::StatementKind::Assign(box (dest, _)) = &statement.kind
+            && let mir::StatementKind::Assign(box (dest, rvalue)) = &statement.kind
         {
-            self.fold_unproduced_nodes(
+            // Their bodies consist of what the operands of the assigned
+            // value bring (e.g. the predicates of a type parameter's field).
+            if self.ipir.is_some() {
+                let mut places = Vec::new();
+                rvalue_operand_places(rvalue, &mut places);
+                let entries = places
+                    .into_iter()
+                    .filter_map(|place| self.ipir_place_name(Place::from(place), true))
+                    .map(|place| ipir_place_entry(&place))
+                    .collect::<Vec<_>>();
+                self.ipir_unproduced_children = Some(entries);
+                // An enum value assigned by its variant's constructor.
+                if let mir::Rvalue::Aggregate(box mir::AggregateKind::Adt(_, variant, ..), _) = rvalue
+                    && let Some(enumlike) =
+                        self.ty_use_pure(dest.ty(self.local_decls, self.vcx.tcx()).ty).get_enumlike()
+                    && let Some(data) = enumlike.variants.get(variant.as_usize())
+                {
+                    self.ipir_known_discr = Some((Place::from(*dest), data.data.discr.as_dyn()));
+                }
+            }
+            let folded = self.fold_unproduced_nodes(
                 Place::from(*dest),
                 cfpcs.states[EvalStmtPhase::PostMain].borrow_pcg().graph(),
-            )
+            );
+            self.ipir_unproduced_children = None;
+            self.ipir_known_discr = None;
+            folded
         } else {
             Ok(())
         };
@@ -3501,6 +4213,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         };
         self.move_created_at(renamed);
         self.record_renames(renamed);
+        for replacement in renamed {
+            if let (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) =
+                (replacement.from(), replacement.to())
+                && let (Some(from), Some(to)) = (local_node(from), local_node(to))
+            {
+                let (from, to) = (self.ipir_node(from, None), self.ipir_node(to, None));
+                self.ipir_event(IpirOp::Rename { from, to });
+            }
+        }
         self.fold_from_parts(renamed)?;
         for replacement in renamed {
             if let (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) =
@@ -3547,6 +4268,16 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             //},
             other => {
                 comment!(self, "(ignoring) {other:?}");
+                // The renames of a label or a restore are handled above.
+                if !matches!(
+                    other,
+                    BorrowPcgActionKind::LabelPlace(_)
+                        | BorrowPcgActionKind::LabelLifetimeProjection(_)
+                        | BorrowPcgActionKind::Restore(_)
+                ) {
+                    let text = format!("{other:?}");
+                    self.ipir_event(IpirOp::Ignored(text));
+                }
                 Ok(())
             }
         }
@@ -4761,7 +5492,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     let method_assign_app =
                         dest_ty_out.apply_method_assign(self.vcx, proj_enc, rval_enc.expr);
                     self.stmt(method_assign_app);
-                    self.stmts(rval_enc.post_fold_stmts(proj_enc));
+                    let post_folds = rval_enc.post_fold_stmts(proj_enc);
+                    self.ref_folds_ipir(
+                        MaybeLabelledPlace::Current(Place::from(*dest)),
+                        dest_ty.ty,
+                        post_folds,
+                    )?;
                 }
 
                 // no-ops
@@ -4916,6 +5652,16 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         after_effect: false,
                     },
                 ));
+                // The names of the places at the return, which the
+                // postcondition's predicates are of.
+                if self.ipir.is_some() {
+                    let places = (0..self.local_decls.len())
+                        .map(|local| {
+                            self.ipir_place_name(Place::from(mir::Place::from(mir::Local::from_usize(local))), true)
+                        })
+                        .collect();
+                    self.ipir_return_places = Some(places);
+                }
                 // The arguments are given back once the result's wands hold
                 // what goes back to the caller through the result.
                 let result = self
@@ -5011,11 +5757,52 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                                 .collect::<EncodeResult<'vir, Vec<_>, E>>()?;
                             let call_ctx = self.gargs(caller_substs);
                             let before = wands.before_call(vcx, self.deps, &arg_snaps, call_ctx)?;
+                            let places = self.ipir_call_places(location.block, *destination, args);
+                            let before = self.adjustments_ipir(before, &places);
                             self.stmts(before);
                             Some((wands, arg_snaps, call_ctx))
                         };
 
+                        let operands = std::iter::once(dest)
+                            .chain(method_in.iter().copied())
+                            .map(|e| e as *const _ as *const ())
+                            .collect::<Vec<_>>();
                         let call = func_out.call(method_in, dest);
+                        // The callee's parameters are of the caller's places;
+                        // a cast of an argument to or from the callee's
+                        // generic form, of the argument's.
+                        if self.ipir.is_some() {
+                            let places = self.ipir_call_places(location.block, *destination, args);
+                            let recorder = self.ipir.as_mut().unwrap();
+                            for stmt in &call {
+                                let vir::StmtKindGenData::MethodCall(method_call) = stmt.kind else {
+                                    continue;
+                                };
+                                let cast_of = method_call.args.first().and_then(|arg| {
+                                    let arg = *arg as *const _ as *const ();
+                                    operands.iter().position(|&operand| operand == arg)
+                                });
+                                let op = match cast_of {
+                                    Some(i) if method_call.method != call_method_name(&call) => {
+                                        IpirOp::Call {
+                                            call: method_call,
+                                            node: places
+                                                .get(i)
+                                                .cloned()
+                                                .flatten()
+                                                .map(|place| ipir_one_of(&[ipir_place_entry(&place)])),
+                                            places: Vec::new(),
+                                        }
+                                    }
+                                    _ => IpirOp::Call {
+                                        call: method_call,
+                                        node: None,
+                                        places: places.clone(),
+                                    },
+                                };
+                                recorder.write(stmt, vec![op]);
+                            }
+                        }
 
                         let label_pre = self.new_label("pre");
                         vcx.handle_error(
@@ -5047,6 +5834,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                                 self.encode_place_with_snap(Place::from(*destination))?;
                             let after =
                                 wands.after_call(vcx, self.deps, &arg_snaps, result, call_ctx)?;
+                            let places = self.ipir_call_places(location.block, *destination, args);
+                            let after = self.adjustments_ipir(after, &places);
                             self.stmts(after);
                         }
                         // The callee gives back the predicates of the

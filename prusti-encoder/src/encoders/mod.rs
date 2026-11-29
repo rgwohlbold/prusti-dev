@@ -10,6 +10,7 @@ pub(super) mod ty;
 mod r#const;
 // TODO: move `mir_impure` to this dir:
 pub mod impure;
+pub mod indirect_permission_ir;
 /// Encoders for Rust functions (pure and impure)
 pub mod mir_fn;
 pub mod custom;
@@ -25,7 +26,7 @@ pub use builtin::{
 pub use r#const::ConstEnc;
 pub use impure::fn_wand::{WandEnc, WandEncOutput, WandEncTask};
 pub use local_def::*;
-pub use mir_fn::{FunctionCallEnc, MethodCallEnc, encode_all_in_crate};
+pub use mir_fn::{FunctionCallEnc, MethodCallEnc, encode_all_in_crate, ipir_records};
 pub use mir_impure::ImpureEncVisitor;
 pub use mir_pure::{MirPureEnc, MirPureEncTask, PureKind};
 pub(crate) use mir_shared::EncodeResult;

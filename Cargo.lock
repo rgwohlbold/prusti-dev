@@ -2191,6 +2191,8 @@ dependencies = [
  "prusti-rustc-interface",
  "prusti-utils",
  "rustc-hash",
+ "serde",
+ "serde_json",
  "task-encoder",
  "tracing 0.1.0",
  "viper",
