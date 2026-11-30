@@ -556,7 +556,7 @@ fn maintained_by_loop(node: NodeLp<'_>) -> bool {
 /// The node of a lifetime projection of a local place.
 /// Whether the encoder plans the operations of each PCG point from the PCG's
 /// graphs before and after the point by default (see `planner_enabled`).
-const PLANNER_BY_DEFAULT: bool = false;
+const PLANNER_BY_DEFAULT: bool = true;
 
 /// Whether the encoder plans the operations of each PCG point from the PCG's
 /// graphs before and after the point (see `planned_actions`), instead of
