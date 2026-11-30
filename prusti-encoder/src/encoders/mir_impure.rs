@@ -2157,12 +2157,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         Ok(match self.place_read_in(place, pcg, at)? {
             // The predicates of the place's nodes that an action created after
             // `at` are not held at `at`.
-            PlaceRead::Held(snap)
-                if let MaybeLabelledPlace::Current(current) = place
-                    && !self.view_parts_in(current, pcg).is_empty() =>
-            {
-                self.view_value(current, snap, pcg)?
-            }
             PlaceRead::Held(snap) => {
                 let ty = place.place().ty(self.pcg_ctxt()).ty;
                 let decomposition = RustTyDecomposition::from_ty(ty, self.def_id);
@@ -2175,6 +2169,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         .is_empty()
                 {
                     snap
+                } else if let MaybeLabelledPlace::Current(current) = place
+                    && !self.view_parts_in(current, pcg).is_empty()
+                {
+                    self.view_value(current, snap, pcg)?
                 } else {
                     let created_since = self
                         .indirect_predicate_state
@@ -2231,9 +2229,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 
     /// The value of the current `place`, which the PCG state `pcg` holds whole
     /// with the snapshot `snap`, where a view of its lifetime projection may be
-    /// expanded (see `view_parts_in`): the fields have the snapshots read out
-    /// of `snap`, and those that are parts of the view also what they refer
-    /// to, read through their own predicates; an enum is its variant's value.
+    /// expanded (see `view_parts_in`): the fields, and a box's referent, have
+    /// the snapshots read out of `snap`, and those that are parts of the view
+    /// also what they refer to, read through their own predicates; an enum is
+    /// its variant's value.
     fn view_value(
         &mut self,
         place: Place<'vir>,
@@ -2264,6 +2263,22 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     vec![self.current_span()],
                 )),
             };
+        }
+        // A box holds its referent in its snapshot, as a struct holds a field.
+        if ty.ty.is_box() {
+            let deref = place.project_deref(ctxt);
+            if !parts.contains(&deref) {
+                return Err(EncodeFullError::unsupported(
+                    format!("INTERNAL ERROR: no referent in the view of `{place:?}`"),
+                    vec![self.current_span()],
+                ));
+            }
+            let pure = self.ty_use_pure(ty.ty).expect_structlike();
+            let referent = pure.box_value_access(snap.downcast_ty());
+            let referent = self.view_value(deref, referent, pcg)?;
+            return Ok(pure
+                .with_box_value(snap.downcast_ty(), referent)
+                .upcast_ty());
         }
         let fields = place.expand_field(None, ctxt).map_err(|_| {
             EncodeFullError::unsupported(
@@ -2569,7 +2584,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     other => unreachable!("fields of generic type in {other:?}"),
                 };
                 let arg_positions = nodes.arg_positions(arg);
-                let field_keys: Vec<_> = match child_keys(Part::Field(field_idx)) {
+                // The boxed value is the child that dereferences the box.
+                let part = if boxed_value {
+                    Part::Referent
+                } else {
+                    Part::Field(field_idx)
+                };
+                let field_keys: Vec<_> = match child_keys(part) {
                     // Only the field's positions that are `base`'s are cast;
                     // the others belong to other nodes of the value.
                     Some(keys) => keys
