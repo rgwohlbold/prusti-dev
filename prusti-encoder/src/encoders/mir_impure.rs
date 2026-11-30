@@ -613,11 +613,12 @@ fn redirected_edges<'vir>(actions: &[&PcgAction<'vir>]) -> Redirected<'vir> {
 }
 
 /// The current place that `place` was moved into as the operand of an
-/// aggregate, with the operand's index, by the aggregate edges of `graph`.
+/// aggregate, with the assigned variant if it is an enum and the operand's
+/// index, by the aggregate edges of `graph`.
 fn aggregated_into<'vir>(
     graph: &BorrowsGraph<'vir>,
     place: MaybeLabelledPlace<'vir>,
-) -> Option<(Place<'vir>, usize)> {
+) -> Option<(Place<'vir>, Option<abi::VariantIdx>, usize)> {
     graph.edges().find_map(|edge| match edge.kind() {
         BorrowPcgEdgeKind::Aggregate(aggregate) => {
             let MaybeLabelledPlace::Current(target) = aggregate.target().base() else {
@@ -626,7 +627,11 @@ fn aggregated_into<'vir>(
             aggregate
                 .sources_with_operand_indices()
                 .find_map(|(source, index)| {
-                    (local_node(source)?.base() == place).then_some((target, index?))
+                    (local_node(source)?.base() == place).then_some((
+                        target,
+                        aggregate.variant(),
+                        index?,
+                    ))
                 })
         }
         _ => None,
@@ -1857,11 +1862,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             // which may have changed it since, once the aggregate joins it:
             // from the phase after the one that adds the aggregate edge.
             MaybeLabelledPlace::Labelled(_)
-                if let Some((target, index)) = aggregated_into(graph, place)
+                if let Some((target, variant, index)) = aggregated_into(graph, place)
                     && self.phase_start.as_ref().is_some_and(|(start, _)| {
-                        aggregated_into(start.borrow_pcg().graph(), place) == Some((target, index))
+                        aggregated_into(start.borrow_pcg().graph(), place)
+                            == Some((target, variant, index))
                     })
-                    && let Some(value) = self.operand_value_in(target, index, pcg, at)? =>
+                    && let Some(value) = self.operand_value_in(target, variant, index, pcg, at)? =>
             {
                 return Ok(PlaceRead::Value(value));
             }
@@ -2195,17 +2201,19 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     }
 
     /// The value of the operand `index` of the aggregate `target` in the PCG
-    /// state `pcg`: an element of an array or a field of a struct or tuple.
-    /// `None` for an enum, whose operands are the fields of a variant.
+    /// state `pcg`: an element of an array, a field of a struct or tuple, or
+    /// for an enum a field of the assigned variant `variant`. `None` for an
+    /// enum whose variant is not known.
     fn operand_value_in(
         &mut self,
         target: Place<'vir>,
+        variant: Option<abi::VariantIdx>,
         index: usize,
         pcg: &Pcg<'_, 'vir>,
         at: Option<SnapshotLocation>,
     ) -> EncodeResult<'vir, Option<vir::ExprSnap<'vir>>, E> {
         let ty = target.ty(self.pcg_ctxt());
-        if ty.ty.is_enum() {
+        if ty.ty.is_enum() && variant.is_none() {
             return Ok(None);
         }
         let value = self.place_value_in(target.into(), pcg, at)?.downcast_ty();
@@ -2214,7 +2222,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             let index = self.usize_const_snap(index as u64);
             pure.expect_array().index(value, index)
         } else {
-            pure.expect_variant_opt(ty.variant_index).fields[index]
+            pure.expect_variant_opt(variant.or(ty.variant_index)).fields[index]
                 .read(value)
                 .upcast_ty()
         }))
