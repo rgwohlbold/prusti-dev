@@ -823,6 +823,15 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
                     to: to.clone(),
                 }),
                 record::Op::Ignored(text) => out.push(Stmt::Ignored(text.clone())),
+                record::Op::Point {
+                    name,
+                    before,
+                    after,
+                } => out.push(Stmt::Point {
+                    name: name.clone(),
+                    before: before.clone(),
+                    after: after.clone(),
+                }),
                 record::Op::Transfer { from, to } => out.push(Stmt::Transfer {
                     from: from.clone(),
                     to: to.clone(),

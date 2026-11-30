@@ -75,6 +75,7 @@ use super::indirect_permission_ir::{
         place_of as ipir_place_of, without_position as ipir_without_position,
     },
     record::{Op as IpirOp, Recorder as IpirRecorder, Sides as IpirSides},
+    ir::Leaves as IpirLeaves,
 };
 
 #[derive(Clone, Copy)]
@@ -1040,6 +1041,62 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 
     /// Writes an IR operation that no VIR statement does (a node renamed,
     /// an edge ignored), next to a comment (only when the IR is recorded).
+    /// The nodes of `graph` with own predicates, the unblocked and the
+    /// blocked ones, and the places of `pcg` with a capability, for the
+    /// classification of the IR's findings.
+    fn ipir_leaves(&self, graph: &BorrowsGraph<'vir>, pcg: &Pcg<'_, 'vir>) -> IpirLeaves {
+        let ctxt = self.pcg_ctxt();
+        let mut blocked: FxHashMap<NodeLp<'vir>, Vec<String>> = FxHashMap::default();
+        for edge in graph.edges() {
+            for node in edge.blocked_nodes(ctxt) {
+                if let PcgNode::LifetimeProjection(node) = node
+                    && let Some(node) = local_node(node)
+                {
+                    blocked
+                        .entry(node)
+                        .or_default()
+                        .push(edge.to_short_string(ctxt));
+                }
+            }
+        }
+        let mut leaves = Vec::new();
+        for node in graph.frozen_graph().nodes(ctxt).iter() {
+            if let PcgNode::LifetimeProjection(node) = node
+                && let Some(node) = local_node(*node)
+                && !blocked.contains_key(&node)
+                && self.has_own_predicates(node)
+            {
+                leaves.push(self.ipir_node(node, None));
+            }
+        }
+        let blocked = blocked
+            .into_iter()
+            .filter(|&(node, _)| self.has_own_predicates(node))
+            .map(|(node, mut edges)| {
+                edges.sort();
+                (self.ipir_node(node, None), edges)
+            })
+            .collect();
+        let mut places = [
+            CapabilityKind::Exclusive,
+            CapabilityKind::Read,
+            CapabilityKind::ShallowExclusive,
+        ]
+        .into_iter()
+        .flat_map(|c| pcg.places_with_capability(c))
+        .map(|place| MaybeLabelledPlace::Current(place).to_short_string(ctxt))
+        .collect::<Vec<_>>();
+        for v in [&mut leaves, &mut places] {
+            v.sort();
+            v.dedup();
+        }
+        IpirLeaves {
+            leaves,
+            blocked,
+            places,
+        }
+    }
+
     fn ipir_event(&mut self, op: IpirOp<'vir>) {
         if self.ipir.is_some() {
             let stmt = self.vcx.mk_comment_stmt("(IndirectPermissionIR)");
@@ -4141,6 +4198,16 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             after_effect: matches!(phase, EvalStmtPhase::PostOperands | EvalStmtPhase::PostMain),
         };
         self.phase_start = Some((Self::phase_start_state(cfpcs, phase).clone(), point));
+        if self.ipir.is_some() {
+            let start = Self::phase_start_state(cfpcs, phase);
+            let before = self.ipir_leaves(start.borrow_pcg().graph(), start);
+            let after = self.ipir_leaves(cfpcs.states[phase].borrow_pcg().graph(), &cfpcs.states[phase]);
+            self.ipir_event(IpirOp::Point {
+                name: format!("{location:?} {phase}"),
+                before,
+                after,
+            });
+        }
         // The predicates an assignment creates without an edge are folded
         // after its effect.
         let unproduced = if phase == EvalStmtPhase::PostMain
@@ -4423,6 +4490,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             after_effect: false,
         };
         self.phase_start = Some((post_main.clone(), point));
+        if self.ipir.is_some() {
+            let before = self.ipir_leaves(post_main.borrow_pcg().graph(), post_main);
+            let after = self.ipir_leaves(succ.entry_graph(), post_main);
+            self.ipir_event(IpirOp::Point {
+                name: format!("{:?} -> {:?}", self.current_block.unwrap(), succ.block()),
+                before,
+                after,
+            });
+        }
         let edge_to_loop = self.loop_head_of(succ.block()).is_some();
         self.indirect_predicate_state.enter_edge();
         let result = self.pcg_actions(post_main, succ.actions(), edge_to_loop);

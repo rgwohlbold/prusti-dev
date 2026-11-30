@@ -24,6 +24,68 @@ pub struct Finding {
     /// For a missing predicate: the predicates held with the same predicate
     /// name, types and selector, for reading.
     pub held: Vec<String>,
+    /// For a missing predicate: what kind of bug it is (see [`Class`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<Class>,
+}
+
+/// What kind of bug a missing predicate is, by the PCG's graph at the
+/// point of the operation and the operations after it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Class {
+    /// `a ...`: an operation later at the same PCG point produces it (the
+    /// order is wrong); `b ...`: the PCG has its node as a leaf, but no
+    /// operation produced it, or one took it before; `c ...`: the PCG's
+    /// graph does not have the node as a leaf (it is blocked, expanded or
+    /// not there); otherwise, not classified.
+    pub kind: String,
+    pub detail: String,
+}
+
+/// What a path has done with the predicates of each node, for the
+/// classification: the last operation that took a predicate of a node.
+/// Not part of a path's identity.
+#[derive(Clone, Debug, Default)]
+struct Trace {
+    lost: BTreeMap<String, String>,
+    /// The last PCG point on the path (see [`Checker::points`]).
+    point: Option<usize>,
+    /// The renames since that point: the name each node had before.
+    renamed_from: BTreeMap<String, String>,
+}
+
+impl PartialEq for Trace {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Trace {}
+
+impl std::hash::Hash for Trace {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
+/// The node `node` of a labelled place (`P before L↓r`) with the place's
+/// current name (`P↓r`).
+fn unlabelled_place(node: &str) -> Option<String> {
+    let (place, rest) = node.split_once('↓')?;
+    let cut = [" before ", " after ", " loop "]
+        .iter()
+        .filter_map(|l| place.find(l))
+        .min()?;
+    Some(format!("{}↓{rest}", &place[..cut]))
+}
+
+/// The node names (without positions) or place entries of a tag.
+fn tag_entries(tag: &str) -> Vec<String> {
+    match body_children(tag) {
+        Some(entries) => entries
+            .into_iter()
+            .map(|e| without_position(e).to_string())
+            .collect(),
+        None => vec![without_position(tag).to_string()],
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -113,6 +175,7 @@ struct Path {
     /// Inside a package, the outer state, which the package's script
     /// takes from once its own state lacks a resource.
     outer: Held,
+    trace: Trace,
 }
 
 impl Path {
@@ -194,6 +257,10 @@ pub struct Checker<'a> {
     /// The notes of the encoding before the current operation.
     context: Vec<String>,
     block: String,
+    /// The PCG points the paths passed, by number.
+    points: Vec<&'a Stmt>,
+    /// The statements after the current one, of each enclosing list.
+    rest: Vec<&'a [Stmt]>,
 }
 
 /// How the predicates taken were found.
@@ -247,6 +314,8 @@ pub fn check_report(ir: &IndirectPermissionIR) -> Report {
         seen: HashSet::new(),
         context: Vec::new(),
         block: String::new(),
+        points: Vec::new(),
+        rest: Vec::new(),
     };
     checker.run();
     Report {
@@ -290,17 +359,17 @@ impl<'a> Checker<'a> {
         self.intern(instance)
     }
 
-    fn report(&mut self, kind: FindingKind, operation: String, resource: &Resource) {
+    fn report(&mut self, kind: FindingKind, operation: String, resource: &Resource) -> bool {
         let resource_text = self.show(resource);
-        self.report_text(kind, operation, resource_text);
+        self.report_text(kind, operation, resource_text)
     }
 
-    fn report_text(&mut self, kind: FindingKind, operation: String, resource_text: String) {
+    fn report_text(&mut self, kind: FindingKind, operation: String, resource_text: String) -> bool {
         if !self
             .seen
             .insert((kind, operation.clone(), resource_text.clone()))
         {
-            return;
+            return false;
         }
         self.findings.push(Finding {
             kind,
@@ -309,7 +378,9 @@ impl<'a> Checker<'a> {
             resource: resource_text,
             context: self.context.clone(),
             held: Vec::new(),
+            class: None,
         });
+        true
     }
 
     /// Takes `r` from the path; reports it as missing otherwise. Inside a
@@ -327,6 +398,13 @@ impl<'a> Checker<'a> {
                 Found::Match(found) => {
                     let held = if outer { &mut path.outer } else { &mut path.held };
                     held.take(&found);
+                    if let Resource::Pred(i) = found
+                        && let Some(node) = &self.instances[i].node
+                    {
+                        for e in tag_entries(node) {
+                            path.trace.lost.insert(e, operation.to_string());
+                        }
+                    }
                     return true;
                 }
                 Found::Missing(held) => {
@@ -336,13 +414,212 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        self.report(FindingKind::PermissionError, operation.to_string(), r);
-        if let Some(last) = self.findings.last_mut()
-            && last.held.is_empty()
-        {
+        if self.report(FindingKind::PermissionError, operation.to_string(), r) {
+            let class = self.classify(path, r, children);
+            let last = self.findings.last_mut().unwrap();
             last.held = candidates;
+            last.class = Some(class);
         }
         false
+    }
+
+    /// What kind of bug the missing `r` is (see [`Class`]).
+    fn classify(&self, path: &Path, r: &Resource, children: &[String]) -> Class {
+        let class = |kind: &str, detail: String| Class {
+            kind: kind.to_string(),
+            detail,
+        };
+        let Resource::Pred(i) = r else {
+            return class("wand", String::new());
+        };
+        // A predicate of a fold's body is of the fold's children.
+        let tag = match &self.instances[*i].node {
+            Some(node) => node.clone(),
+            None if !children.is_empty() => one_of(children),
+            None => return class("no node", String::new()),
+        };
+        if let Some(producer) = self.produced_later(&tag) {
+            return class("a: produced later at the same point", producer);
+        }
+        let Some(Stmt::Point {
+            name,
+            before,
+            after,
+        }) = path.trace.point.map(|p| self.points[p])
+        else {
+            return class("no point", String::new());
+        };
+        let entries = tag_entries(&tag);
+        let lost = || {
+            entries
+                .iter()
+                .find_map(|e| {
+                    path.trace
+                        .lost
+                        .iter()
+                        .find(|(n, _)| *n == e || covers(e, n))
+                        .map(|(n, op)| format!("{n} taken by: {op}"))
+                })
+                .unwrap_or_else(|| "never held on this path".to_string())
+        };
+        let at = |e: &str, when: &str| format!("{e} ({when} {name}); {}", lost());
+        // Held under the place's current name: the PCG labelled the place
+        // without a rename the encoder records.
+        for e in &entries {
+            if let Some(current) = unlabelled_place(e)
+                && let Some(held) = path.held.0.keys().find_map(|r| match r {
+                    Resource::Pred(j) => self.instances[*j]
+                        .node
+                        .as_deref()
+                        .filter(|n| tag_entries(n).iter().any(|h| covers(h, &current)))
+                        .map(str::to_string),
+                    Resource::Wand(_) => None,
+                })
+            {
+                return class(
+                    "naming: held under the place's unlabelled name",
+                    format!("{e} held as {held}"),
+                );
+            }
+        }
+        if entries.iter().any(|e| e.contains("FUTURE")) {
+            return class("c: future node", format!("at {name}"));
+        }
+        // The node's state before the point (under its name then, before
+        // the renames of the point) and after it.
+        enum State<'s> {
+            Leaf,
+            Blocked(&'s [String]),
+            Absent,
+        }
+        let state = |leaves: &'a Leaves, e: &str| -> State<'a> {
+            if leaves.leaves.iter().any(|n| covers(e, n)) {
+                return State::Leaf;
+            }
+            match leaves.blocked.iter().find(|(n, _)| covers(e, n)) {
+                Some((_, edges)) => State::Blocked(edges),
+                // A current node of a place with a capability that the
+                // graph does not have.
+                None if e.split_once('↓').is_some_and(|(place, region)| {
+                    !region.contains(' ') && leaves.places.iter().any(|p| p == place)
+                }) =>
+                {
+                    State::Leaf
+                }
+                None => State::Absent,
+            }
+        };
+        for e in &entries {
+            let mut original = path.trace.renamed_from.get(e).unwrap_or(e).clone();
+            // A place the PCG labels at the point without a rename the
+            // encoder records: its node had the place's current name.
+            if matches!(state(before, &original), State::Absent)
+                && let Some(current) = unlabelled_place(&original)
+                && !matches!(state(before, &current), State::Absent)
+            {
+                original = current;
+            }
+            let original = &original;
+            let renamed = if original != e {
+                format!(" (renamed from {original})")
+            } else {
+                String::new()
+            };
+            let (kind, detail) = match (state(before, original), state(after, e)) {
+                (State::Absent, State::Absent) => continue,
+                (State::Leaf, _) => ("b: leaf before the point", at(e, "before")),
+                (State::Absent, State::Leaf) => ("b: new leaf at the point", at(e, "after")),
+                (State::Blocked(_), State::Leaf) => ("b: unblocked at the point", at(e, "at")),
+                (State::Blocked(_), State::Absent) => (
+                    "b: unblocked at the point, then dropped from the graph",
+                    at(e, "at"),
+                ),
+                (State::Blocked(x), State::Blocked(y)) if x != y => (
+                    "b: blocked by other edges after the point (a leaf in between)",
+                    format!("{}; before: {}; after: {}", at(e, "at"), x.join(" ; "), y.join(" ; ")),
+                ),
+                (State::Blocked(x), State::Blocked(_)) => (
+                    "c: blocked throughout the point",
+                    format!("{e} (at {name}) by {}", x.join(" ; ")),
+                ),
+                (State::Absent, State::Blocked(y)) => (
+                    "c: added to the graph blocked at the point",
+                    format!("{e} (at {name}) by {}", y.join(" ; ")),
+                ),
+            };
+            return class(kind, format!("{detail}{renamed}"));
+        }
+        // Not in the graph: a leaf if its place is held.
+        let places = entries.iter().map(|e| place_of(e).to_string()).collect::<Vec<_>>();
+        let held_places = before.places.iter().chain(&after.places).collect::<Vec<_>>();
+        if let Some(p) = places.iter().find(|p| held_places.contains(p)) {
+            return class("b: leaf (place held, node not in the graph)", at(p, "at"));
+        }
+        if let Some(p) = places
+            .iter()
+            .find(|p| held_places.iter().any(|h| *h != *p && h.contains(p.as_str())))
+        {
+            return class("c: place expanded, node not in the graph", format!("{p} (at {name})"));
+        }
+        if places.iter().any(|p| p.contains(" before ") || p.contains(" after ") || p.contains(" loop ")) {
+            return class("c: labelled node not in the graph", format!("{} (at {name})", entries.join(" | ")));
+        }
+        class(
+            "c: not in the graph, place without capability",
+            format!("{} (at {name})", entries.join(" | ")),
+        )
+    }
+
+    /// An operation after the current one, at the same PCG point, that
+    /// produces a predicate of the tag `tag`, as text.
+    fn produced_later(&self, tag: &str) -> Option<String> {
+        for rest in self.rest.iter().rev() {
+            match self.producer(rest, tag) {
+                Ok(Some(op)) => return Some(op),
+                Ok(None) => {}
+                Err(()) => return None,
+            }
+        }
+        None
+    }
+
+    /// The first statement of `stmts` that produces a predicate of `tag`;
+    /// `Err` at the end of the point first.
+    fn producer(&self, stmts: &[Stmt], tag: &str) -> Result<Option<String>, ()> {
+        let of = |node: Option<&str>| node.is_some_and(|n| related(tag, n));
+        let entry = |n: &String| related(tag, &one_of(std::slice::from_ref(n)));
+        let in_guarded = |g: &[Guarded]| {
+            g.iter().flat_map(|g| &g.resources).any(|r| match r {
+                Resource::Pred(i) => of(self.instances[*i].node.as_deref()),
+                Resource::Wand(_) => false,
+            })
+        };
+        for stmt in stmts {
+            let found = match stmt {
+                Stmt::Point { .. } => return Err(()),
+                Stmt::Note(n) if n.starts_with("label ") && n.ends_with("_effect") => return Err(()),
+                Stmt::Fold { inst, .. } => of(self.instances[*inst].node.as_deref()),
+                Stmt::Unfold { children, .. } => children.iter().any(entry),
+                Stmt::Rename { to, .. } => entry(to),
+                Stmt::Transfer { to, .. } => to.iter().any(entry),
+                Stmt::Inhale(g) => in_guarded(g),
+                Stmt::Call { post, .. } => in_guarded(post),
+                Stmt::Apply(w) => in_guarded(&self.ir.wands[*w].rhs),
+                Stmt::If { then, els, .. } => {
+                    for b in [then, els] {
+                        if let Some(op) = self.producer(b, tag)? {
+                            return Ok(Some(op));
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            };
+            if found {
+                return Ok(Some(self.ir.show_stmt(stmt)));
+            }
+        }
+        Ok(None)
     }
 
     /// The resource of `held` that `r` names. A predicate is found by its
@@ -675,17 +952,19 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn stmts(&mut self, stmts: &[Stmt], mut paths: Vec<Path>) -> Vec<Path> {
-        for stmt in stmts {
+    fn stmts(&mut self, stmts: &'a [Stmt], mut paths: Vec<Path>) -> Vec<Path> {
+        for (k, stmt) in stmts.iter().enumerate() {
             if paths.is_empty() {
                 break;
             }
+            self.rest.push(&stmts[k + 1..]);
             paths = self.stmt(stmt, paths);
+            self.rest.pop();
         }
         paths
     }
 
-    fn stmt(&mut self, stmt: &Stmt, paths: Vec<Path>) -> Vec<Path> {
+    fn stmt(&mut self, stmt: &'a Stmt, paths: Vec<Path>) -> Vec<Path> {
         let ir = self.ir;
         match stmt {
             Stmt::Note(note) => {
@@ -787,11 +1066,31 @@ impl<'a> Checker<'a> {
                 }
                 out
             }
+            Stmt::Point { .. } => {
+                self.points.push(stmt);
+                let point = self.points.len() - 1;
+                paths
+                    .into_iter()
+                    .map(|mut path| {
+                        path.trace.point = Some(point);
+                        path.trace.renamed_from.clear();
+                        path
+                    })
+                    .collect()
+            }
             Stmt::Rename { from, to } => paths
                 .into_iter()
                 .map(|mut path| {
                     let mut held = std::mem::take(&mut path.held);
+                    let old = held.clone();
                     self.rename(&mut held, from, to);
+                    if held != old {
+                        path.trace
+                            .lost
+                            .insert(from.clone(), format!("rename {from} -> {to}"));
+                    }
+                    let original = path.trace.renamed_from.get(from).unwrap_or(from).clone();
+                    path.trace.renamed_from.insert(to.clone(), original);
                     path.held = held;
                     let mut outer = std::mem::take(&mut path.outer);
                     self.rename(&mut outer, from, to);
@@ -803,7 +1102,16 @@ impl<'a> Checker<'a> {
                 .into_iter()
                 .map(|mut path| {
                     let mut held = std::mem::take(&mut path.held);
+                    let old = held.clone();
                     self.transfer(&mut held, from, to);
+                    if held != old {
+                        for f in from {
+                            path.trace.lost.insert(
+                                f.clone(),
+                                format!("transfer {} -> {}", from.join(", "), to.join(", ")),
+                            );
+                        }
+                    }
                     path.held = held;
                     path
                 })
@@ -885,6 +1193,7 @@ impl<'a> Checker<'a> {
             known: BTreeMap::new(),
             loops: Vec::new(),
             outer: Held::default(),
+            trace: Trace::default(),
         };
         let mut entry = vec![entry];
         entry = self.give_all(entry, &ir.pre, "precondition");

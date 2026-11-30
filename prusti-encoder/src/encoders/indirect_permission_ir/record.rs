@@ -93,6 +93,12 @@ pub enum Op<'vir> {
     },
     /// A PCG edge or action the encoder ignores.
     Ignored(String),
+    /// The start of a PCG point (see [`super::ir::Stmt::Point`]).
+    Point {
+        name: String,
+        before: super::ir::Leaves,
+        after: super::ir::Leaves,
+    },
 }
 
 /// The tags of the predicates of a wand's sides, where known.

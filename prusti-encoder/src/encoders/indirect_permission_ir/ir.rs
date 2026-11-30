@@ -310,6 +310,14 @@ pub enum Stmt {
     Transfer { from: Vec<String>, to: Vec<String> },
     /// A PCG edge or action that the encoder ignores.
     Ignored(String),
+    /// The start of the operations of a PCG point (a phase of a statement,
+    /// or a control-flow edge): the PCG's graph before and after its
+    /// actions. Only read by the classification of findings.
+    Point {
+        name: String,
+        before: Leaves,
+        after: Leaves,
+    },
     Inhale(Vec<Guarded>),
     Exhale(Vec<Guarded>),
     /// A package of `wand` that runs `script`.
@@ -335,6 +343,21 @@ pub enum Stmt {
     /// A comment of the encoding, e.g. the PCG event that caused the
     /// operations after it.
     Note(String),
+}
+
+/// The lifetime-projection nodes of a PCG state that have own predicates,
+/// by their names (as in [`Instance::node`], without a position).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Leaves {
+    /// The nodes of the graph that no edge blocks.
+    pub leaves: Vec<String>,
+    /// The nodes of the graph that an edge blocks, with the edges that
+    /// block them.
+    pub blocked: std::collections::BTreeMap<String, Vec<String>>,
+    /// The places with a capability (exclusive, read or shallow
+    /// exclusive): the nodes of such a place that the graph does not have
+    /// are leaves too.
+    pub places: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -436,6 +459,7 @@ impl IndirectPermissionIR {
                 }
                 Stmt::Rename { from, to } => out.push_str(&format!("{pad}rename {from} -> {to}\n")),
                 Stmt::Ignored(text) => out.push_str(&format!("{pad}ignored {text}\n")),
+                Stmt::Point { name, .. } => out.push_str(&format!("{pad}point {name}\n")),
                 Stmt::Transfer { from, to } => out.push_str(&format!(
                     "{pad}transfer {} -> {}\n",
                     from.join(", "),
@@ -471,6 +495,14 @@ impl IndirectPermissionIR {
                 Stmt::Note(text) => out.push_str(&format!("{pad}// {text}\n")),
             }
         }
+    }
+
+    /// A readable text of one statement, on one line.
+    pub fn show_stmt(&self, stmt: &Stmt) -> String {
+        let mut out = String::new();
+        self.show_stmts(std::slice::from_ref(stmt), 0, &mut out);
+        let line = out.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        line.chars().take(400).collect()
     }
 
     /// A readable text of the IR.
