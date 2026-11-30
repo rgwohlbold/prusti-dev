@@ -1,16 +1,12 @@
 use crate::encoders::{
     EncodeResult, ImpureEncVisitor, MirLocalDefEncOutput, MirSpecEnc, Pure,
-    indirect_permission_ir::{
-        ir::{one_of as ipir_one_of, place_entry as ipir_place_entry},
-        record::{Op as IpirOp, Sides as IpirSides},
-    },
     mir_fn::{RustSignature, report_dep_error},
     pure::spec::{EncodedPledge, MirSpecEncMode, PledgeArgs, PledgeExpr},
     ty::{
         RustTyDecomposition,
         generics::{
             GArgs, GArgsCastEnc, GArgsTyEnc, GParams, GenericParamsEnc,
-            lifetime_position::{LifetimePosition, LifetimePositionEnc},
+            lifetime_position::LifetimePositionEnc,
             merge_split::{MergeSplitEnc, MergeTarget},
         },
         indirect_nodes::NodePredicates,
@@ -127,43 +123,10 @@ impl<'vir, E: TaskEncoder> ImpureEncVisitor<'vir, '_, E> {
                     package_script.push(vcx.mk_exhale_stmt(expiry_postcondition.expr(args)));
                 });
             }
-            let package = self
-                .vcx
-                .mk_package_stmt(wand, self.vcx.alloc_slice(&package_script));
-            // The wand takes the result's predicates and gives back the
-            // arguments'.
-            let sides = self.ipir.is_some().then(|| {
-                let place_entry = |this: &Self, local: mir::Local| {
-                    this.ipir_place_name(mir::Place::from(local).into(), true)
-                        .map(|place| ipir_place_entry(&place))
-                };
-                let lhs = place_entry(self, mir::RETURN_PLACE).map(|e| ipir_one_of(&[e]));
-                let rhs = self
-                    .local_defs
-                    .args()
-                    .enumerate()
-                    .filter_map(|(i, _)| place_entry(self, mir::Local::from_usize(i + 1)))
-                    .collect::<Vec<_>>();
-                IpirSides {
-                    lhs,
-                    rhs: (!rhs.is_empty()).then(|| ipir_one_of(&rhs)),
-                }
-            });
-            if let (Some(sides), Some(recorder)) = (sides, &mut self.ipir) {
-                let script = package_script
-                    .iter()
-                    .flat_map(|s| recorder.ops(s))
-                    .collect();
-                recorder.write(
-                    package,
-                    vec![IpirOp::Package {
-                        wand,
-                        script,
-                        sides,
-                    }],
-                );
-            }
-            wand_packages.push(package);
+            wand_packages.push(
+                self.vcx
+                    .mk_package_stmt(wand, self.vcx.alloc_slice(&package_script)),
+            );
         }
         Ok(wand_packages)
     }
@@ -345,17 +308,19 @@ impl<'vir> WandEncOutput<'vir> {
         deps: &mut TaskEncoderDependencies<'vir, E>,
         arguments: &[vir::ExprSnap<'vir>],
         call_ctx: GArgs<'vir>,
-    ) -> Result<Vec<(vir::Stmt<'vir>, mir::Local)>, EncodeFullError<'vir, E>> {
+    ) -> Result<Vec<vir::Stmt<'vir>>, EncodeFullError<'vir, E>> {
         let mut stmts = Vec::new();
         for g in self.inputs() {
             // The callee's argument locals start after the return place.
             let arg = arguments[g.mir_local().as_usize() - 1];
-            let local = g.mir_local();
-            stmts.extend(
-                self.call_adjustments(vcx, deps, g.into(), arg, call_ctx, CallSide::Before(None))?
-                    .into_iter()
-                    .map(|stmt| (stmt, local)),
-            );
+            stmts.extend(self.call_adjustments(
+                vcx,
+                deps,
+                g.into(),
+                arg,
+                call_ctx,
+                CallSide::Before(None),
+            )?);
         }
         Ok(stmts)
     }
@@ -372,7 +337,7 @@ impl<'vir> WandEncOutput<'vir> {
         arguments: &[vir::ExprSnap<'vir>],
         result: vir::ExprSnap<'vir>,
         call_ctx: GArgs<'vir>,
-    ) -> Result<Vec<(vir::Stmt<'vir>, mir::Local)>, EncodeFullError<'vir, E>> {
+    ) -> Result<Vec<vir::Stmt<'vir>>, EncodeFullError<'vir, E>> {
         let blocked = self.blocked_inputs();
         let inputs = self
             .inputs()
@@ -384,12 +349,14 @@ impl<'vir> WandEncOutput<'vir> {
             .map(|g| (g, result));
         let mut stmts = Vec::new();
         for (g, snap) in inputs.chain(outputs).collect::<Vec<_>>() {
-            let local = g.mir_local();
-            stmts.extend(
-                self.call_adjustments(vcx, deps, g, snap, call_ctx, CallSide::After(None))?
-                    .into_iter()
-                    .map(|stmt| (stmt, local)),
-            );
+            stmts.extend(self.call_adjustments(
+                vcx,
+                deps,
+                g,
+                snap,
+                call_ctx,
+                CallSide::After(None),
+            )?);
         }
         Ok(stmts)
     }
@@ -406,26 +373,21 @@ impl<'vir> WandEncOutput<'vir> {
         result: vir::ExprSnap<'vir>,
         label_post: &'vir str,
         call_ctx: GArgs<'vir>,
-    ) -> Result<Vec<(vir::Stmt<'vir>, mir::Local)>, EncodeFullError<'vir, E>> {
+    ) -> Result<Vec<vir::Stmt<'vir>>, EncodeFullError<'vir, E>> {
         let mut stmts = Vec::new();
         for g in self
             .outputs()
             .filter(|g| g.mir_local() == mir::RETURN_PLACE)
             .collect::<Vec<_>>()
         {
-            let local = g.mir_local();
-            stmts.extend(
-                self.call_adjustments(
-                    vcx,
-                    deps,
-                    g,
-                    result,
-                    call_ctx,
-                    CallSide::Before(Some(label_post)),
-                )?
-                .into_iter()
-                .map(|stmt| (stmt, local)),
-            );
+            stmts.extend(self.call_adjustments(
+                vcx,
+                deps,
+                g,
+                result,
+                call_ctx,
+                CallSide::Before(Some(label_post)),
+            )?);
         }
         Ok(stmts)
     }
@@ -441,23 +403,18 @@ impl<'vir> WandEncOutput<'vir> {
         arguments: &[vir::ExprSnap<'vir>],
         label_pre: &'vir str,
         call_ctx: GArgs<'vir>,
-    ) -> Result<Vec<(vir::Stmt<'vir>, mir::Local)>, EncodeFullError<'vir, E>> {
+    ) -> Result<Vec<vir::Stmt<'vir>>, EncodeFullError<'vir, E>> {
         let mut stmts = Vec::new();
         for g in self.blocked_inputs() {
             let arg = arguments[g.mir_local().as_usize() - 1];
-            let local = g.mir_local();
-            stmts.extend(
-                self.call_adjustments(
-                    vcx,
-                    deps,
-                    g.into(),
-                    arg,
-                    call_ctx,
-                    CallSide::After(Some(label_pre)),
-                )?
-                .into_iter()
-                .map(|stmt| (stmt, local)),
-            );
+            stmts.extend(self.call_adjustments(
+                vcx,
+                deps,
+                g.into(),
+                arg,
+                call_ctx,
+                CallSide::After(Some(label_pre)),
+            )?);
         }
         Ok(stmts)
     }
@@ -544,46 +501,16 @@ impl<'vir> WandEncOutput<'vir> {
         local_defs: &'a MirLocalDefEncOutput<'vir>,
         deps: &'a mut TaskEncoderDependencies<'vir, E>,
     ) -> impl Iterator<Item = vir::ExprBool<'vir>> + 'a {
-        self.indirect_pres_at(vcx, local_defs, deps)
-            .into_iter()
-            .map(|(_, _, pre)| pre)
-    }
-
-    /// The positions of the predicates of the node `g` of the function's
-    /// shape: its local, and the positions in the local's type, in the
-    /// order of the predicates the contract has of it.
-    fn positions_of<E: TaskEncoder>(
-        &self,
-        vcx: &'vir vir::VirCtxt<'vir>,
-        deps: &mut TaskEncoderDependencies<'vir, E>,
-        g: FunctionShapeNode<Generalized>,
-    ) -> Option<(mir::Local, Vec<LifetimePosition>)> {
-        let (nodes, lifetime) = self.node(vcx, deps, g)?;
-        Some((g.mir_local(), nodes.positions_of(lifetime)))
-    }
-
-    /// As `indirect_pres`, each with the local and the positions of its
-    /// predicates (see `positions_of`).
-    pub fn indirect_pres_at<E: TaskEncoder>(
-        &self,
-        vcx: &'vir vir::VirCtxt<'vir>,
-        local_defs: &MirLocalDefEncOutput<'vir>,
-        deps: &mut TaskEncoderDependencies<'vir, E>,
-    ) -> Vec<(mir::Local, Vec<LifetimePosition>, vir::ExprBool<'vir>)> {
-        self.inputs()
-            .filter_map(|g| {
-                let pre = self.encode_predicates_for_function_shape_node(
-                    vcx,
-                    deps,
-                    g,
-                    None,
-                    |i| local_defs[i].impure_snap,
-                    None,
-                )?;
-                let (local, positions) = self.positions_of(vcx, deps, g.into())?;
-                Some((local, positions, pre))
-            })
-            .collect()
+        self.inputs().filter_map(|g| {
+            self.encode_predicates_for_function_shape_node(
+                vcx,
+                deps,
+                g,
+                None,
+                |i| local_defs[i].impure_snap,
+                None,
+            )
+        })
     }
 
     pub fn indirect_posts<'a, E: TaskEncoder>(
@@ -592,54 +519,39 @@ impl<'vir> WandEncOutput<'vir> {
         local_defs: &'a MirLocalDefEncOutput<'vir>,
         deps: &'a mut TaskEncoderDependencies<'vir, E>,
     ) -> impl Iterator<Item = vir::ExprBool<'vir>> + 'a {
-        self.indirect_posts_at(vcx, local_defs, deps)
-            .into_iter()
-            .map(|(_, _, post)| post)
-    }
-
-    /// As `indirect_posts`, each with the local and the positions of its
-    /// predicates (see `positions_of`).
-    pub fn indirect_posts_at<E: TaskEncoder>(
-        &self,
-        vcx: &'vir vir::VirCtxt<'vir>,
-        local_defs: &MirLocalDefEncOutput<'vir>,
-        deps: &mut TaskEncoderDependencies<'vir, E>,
-    ) -> Vec<(mir::Local, Vec<LifetimePosition>, vir::ExprBool<'vir>)> {
         // The encoded predicates for the input lifetime projections that are
         // not blocked by any of the result lifetime projections. These will be
         // encoded as part of the postcondition of the function (in contrast,
         // the predicates for the blocked inputs will appear on the right-hand
         // side of a magic wand in the postcondition).
-        let blocked = self.blocked_inputs();
-        let mut posts = Vec::new();
-        for lp in self.inputs().filter(|i| !blocked.contains(i)) {
-            // Unblocked inputs are given back in the post-state.
-            if let Some(post) = self.encode_predicates_for_function_shape_node(
-                vcx,
-                deps,
-                lp,
-                None,
-                |i| vcx.mk_old_expr(local_defs[i].impure_snap),
-                None,
-            ) && let Some((local, positions)) = self.positions_of(vcx, deps, lp.into())
-            {
-                posts.push((local, positions, post));
-            }
-        }
-        for g in self.outputs() {
-            if let Some(post) = self.encode_predicates_for_function_shape_node(
+        let unblocked_input_posts = self
+            .inputs()
+            .filter(|i| !self.blocked_inputs().contains(i))
+            .filter_map(|lp| {
+                // Unblocked inputs are given back in the post-state.
+                self.encode_predicates_for_function_shape_node(
+                    vcx,
+                    deps,
+                    lp,
+                    None,
+                    |i| vcx.mk_old_expr(local_defs[i].impure_snap),
+                    None,
+                )
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
+
+        let output_posts = self.outputs().filter_map(|g| {
+            self.encode_predicates_for_function_shape_node(
                 vcx,
                 deps,
                 g,
                 None,
                 |i| local_defs[i].impure_snap,
                 None,
-            ) && let Some((local, positions)) = self.positions_of(vcx, deps, g)
-            {
-                posts.push((local, positions, post));
-            }
-        }
-        posts
+            )
+        });
+        unblocked_input_posts.chain(output_posts)
     }
 
     pub fn wand_posts<'a, E: TaskEncoder>(

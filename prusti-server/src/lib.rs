@@ -221,7 +221,6 @@ fn handle_result(
             *overall_result = VerificationResult::Failure;
         }
         viper::VerificationResultKind::Failure(errors) => {
-            log_raw_errors(&errors);
             errors
                 .into_iter()
                 .flat_map(|error| {
@@ -273,32 +272,6 @@ fn handle_result(
             .emit(env_diagnostic);
             *overall_result = VerificationResult::Failure;
         }
-    }
-}
-
-/// With `INDIRECT_PERMISSION_IR=<dir>` (see the encoder's
-/// `indirect_permission_ir`), appends the verifier's errors as they are to
-/// `<dir>/viper.txt`, one per line, to compare them with the findings of the
-/// IR's check.
-fn log_raw_errors(errors: &[viper::VerificationError]) {
-    use std::io::Write;
-    let Ok(dir) = std::env::var("INDIRECT_PERMISSION_IR") else {
-        return;
-    };
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(std::path::Path::new(&dir).join("viper.txt"))
-    else {
-        return;
-    };
-    for error in errors {
-        let _ = writeln!(
-            file,
-            "{}\t{}",
-            error.full_id,
-            error.message.replace('\n', " ")
-        );
     }
 }
 
