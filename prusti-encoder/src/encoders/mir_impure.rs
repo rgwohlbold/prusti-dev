@@ -2150,12 +2150,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         Ok(match self.place_read_in(place, pcg, at)? {
             // The predicates of the place's nodes that an action created after
             // `at` are not held at `at`.
-            PlaceRead::Held(snap)
-                if let MaybeLabelledPlace::Current(current) = place
-                    && !self.view_parts_in(current, pcg).is_empty() =>
-            {
-                self.view_value(current, snap, pcg)?
-            }
             PlaceRead::Held(snap) => {
                 let ty = place.place().ty(self.pcg_ctxt()).ty;
                 let decomposition = RustTyDecomposition::from_ty(ty, self.def_id);
@@ -2168,6 +2162,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         .is_empty()
                 {
                     snap
+                } else if let MaybeLabelledPlace::Current(current) = place
+                    && !self.view_parts_in(current, pcg).is_empty()
+                {
+                    self.view_value(current, snap, pcg)?
                 } else {
                     let created_since = self
                         .indirect_predicate_state
