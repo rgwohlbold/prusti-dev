@@ -265,6 +265,18 @@ where
     /// The new names of the nodes the actions encoded so far in the phase
     /// renamed, by their names in `phase_start`'s graph.
     pub phase_renames: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
+    /// The edges whose removal in the phase redirects them rather than ends
+    /// them: a borrow the phase also adds assigned to another reference (the
+    /// one the borrow's reference is moved into), and the assignment edge
+    /// between the two references.
+    pub phase_redirected: FxHashSet<BorrowPcgEdgeKind<'vir>>,
+    /// The aggregate edges the phase adds in place of ones whose removal
+    /// redirects them, without the redirected sources: what they say, the
+    /// removed edge's addition did.
+    pub phase_replacements: FxHashSet<BorrowPcgEdgeKind<'vir>>,
+    /// The nodes of holders of borrows that the phase unfolded toward a
+    /// borrow's reference (see `unfold_holder`).
+    pub phase_unfolded_holders: FxHashSet<NodeLp<'vir>>,
     /// The results of the `&mut` unsizing coercions undone so far.
     pub undone_coercions: FxHashSet<mir::Local>,
 
@@ -581,6 +593,108 @@ pub(crate) fn local_node<'vir>(
         PlaceOrConst::Place(MaybeRemotePlace::Local(place)) => Some(projection.with_base(place)),
         _ => None,
     }
+}
+
+/// Whether `prefix` is `place` or a place `place` is a part of.
+fn is_place_prefix<'tcx>(prefix: Place<'tcx>, place: Place<'tcx>) -> bool {
+    prefix.local == place.local && place.projection.starts_with(prefix.projection)
+}
+
+/// Whether a lifetime projection of `graph` is of `place`.
+fn names_node<'vir>(
+    graph: &BorrowsGraph<'vir>,
+    place: MaybeLabelledPlace<'vir>,
+    ctxt: CompilerCtxt<'_, 'vir>,
+) -> bool {
+    graph.frozen_graph().nodes(ctxt).iter().any(|node| {
+        matches!(node, PcgNode::LifetimeProjection(node)
+            if local_node(*node).is_some_and(|node| node.base() == place))
+    })
+}
+
+/// The edges whose removal by `actions` redirects them, and the edges that
+/// `actions` add in place of some of them (see `phase_redirected`).
+type Redirected<'vir> = (
+    FxHashSet<BorrowPcgEdgeKind<'vir>>,
+    FxHashSet<BorrowPcgEdgeKind<'vir>>,
+);
+
+/// The edges whose removal by `actions` redirects them, and the aggregate
+/// edges they add in place of removed ones (see `phase_redirected`).
+fn redirected_edges<'vir>(actions: &[&PcgAction<'vir>]) -> Redirected<'vir> {
+    let edges = |remove: bool| {
+        actions.iter().filter_map(move |action| match action {
+            PcgAction::Borrow(action) => match action.kind() {
+                BorrowPcgActionKind::RemoveEdge(edge) if remove => Some(edge.kind()),
+                BorrowPcgActionKind::AddEdge { edge } if !remove => Some(edge.kind()),
+                _ => None,
+            },
+            PcgAction::Owned(_) => None,
+        })
+    };
+    let borrows = |remove: bool| {
+        edges(remove).filter_map(|kind| match kind {
+            BorrowPcgEdgeKind::Borrow(borrow) => Some(borrow),
+            _ => None,
+        })
+    };
+    let base_of = |lp| local_node(lp).map(|lp: NodeLp<'vir>| lp.base());
+    let mut removed_edges = FxHashSet::default();
+    for removed in borrows(true) {
+        let Some(added) = borrows(false).find(|added| {
+            added.blocked_place() == removed.blocked_place()
+                && added.region() == removed.region()
+                && (added.assigned_ref(), added.holder())
+                    != (removed.assigned_ref(), removed.holder())
+        }) else {
+            continue;
+        };
+        removed_edges.insert(BorrowPcgEdgeKind::Borrow(removed.clone()));
+        let (from, to) = (removed.blocking_place(), added.blocking_place());
+        // The value moved: the place that blocked the borrow, or a part of
+        // it that contains the borrow's reference.
+        let moved_from = |lp| {
+            base_of(lp).is_some_and(|base: MaybeLabelledPlace<'vir>| {
+                base == from
+                    || (is_place_prefix(from.place(), base.place())
+                        && is_place_prefix(base.place(), removed.assigned_ref().place()))
+            })
+        };
+        for kind in edges(true) {
+            let passes_on = match kind {
+                BorrowPcgEdgeKind::BorrowFlow(flow) => {
+                    matches!(flow.kind(), BorrowFlowEdgeKind::Assignment(_))
+                        && moved_from(flow.long())
+                        && flow.short().base() == to
+                }
+                BorrowPcgEdgeKind::Aggregate(aggregate) => {
+                    aggregate.target().base() == to
+                        && aggregate.sources().iter().any(|source| moved_from(*source))
+                }
+                _ => false,
+            };
+            if passes_on {
+                removed_edges.insert(kind.clone());
+            }
+        }
+    }
+    // An aggregate edge added in place of a removed one, without the sources
+    // whose borrows were redirected.
+    let added_edges = edges(false)
+        .filter(|kind| {
+            let BorrowPcgEdgeKind::Aggregate(added) = kind else {
+                return false;
+            };
+            removed_edges.iter().any(|removed| {
+                matches!(removed, BorrowPcgEdgeKind::Aggregate(removed)
+                    if removed.target() == added.target()
+                        && removed.sources().len() > added.sources().len()
+                        && added.sources().iter().all(|s| removed.sources().contains(s)))
+            })
+        })
+        .cloned()
+        .collect();
+    (removed_edges, added_edges)
 }
 
 /// The current place that `place` was moved into as the operand of an
@@ -2475,13 +2589,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let current = match place {
             MaybeLabelledPlace::Current(current) => current,
             // Where no node is named by the labelled place yet, the PCG
-            // labels it later and the place is current in `pcg`.
+            // labels it later and the place is current in `pcg`. The nodes of
+            // an aggregate's operand whose borrows the phase redirected are
+            // removed by the phase, though the place was labelled before.
             MaybeLabelledPlace::Labelled(labelled)
                 if at.is_some()
-                    && !graph.frozen_graph().nodes(ctxt).iter().any(|node| {
-                        matches!(node, PcgNode::LifetimeProjection(node)
-                            if local_node(*node).is_some_and(|node| node.base() == place))
-                    }) =>
+                    && !names_node(graph, place, ctxt)
+                    && !self.redirected_from(place) =>
             {
                 return self.place_read_in(labelled.place().into(), pcg, at);
             }
@@ -3571,6 +3685,84 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .collect()
     }
 
+    /// Unfolds the node `holder` of the place that holds the reference
+    /// `assigned` (a part of the place) toward it, one part at a time, down
+    /// to the node of the reference's own lifetime, whose predicates the
+    /// holder's held. The nodes on the way that the phase already unfolded
+    /// for another borrow they hold are not unfolded again, nor those that
+    /// the graph at the start of the phase expands into parts: the parts
+    /// hold their contents.
+    fn unfold_holder(
+        &mut self,
+        holder: NodeLp<'vir>,
+        assigned: MaybeLabelledPlace<'vir>,
+    ) -> EncodeResult<'vir, (), E> {
+        let ctxt = self.pcg_ctxt();
+        let ty::Ref(region, _, _) = assigned.place().ty(ctxt).ty.kind() else {
+            return Ok(());
+        };
+        let lifetime: GeneralizedLifetime<'vir> = (*region).into();
+        let place = assigned.place();
+        let mut node = holder;
+        for len in holder.base().place().projection.len() + 1..=place.projection.len() {
+            let part = MaybeLabelledPlace::new(
+                Place::new(place.local, &place.projection[..len]),
+                pcg::pcg::MaybeHasLocation::location(&assigned),
+            );
+            let Some(part) = LifetimeProjection::new(part, lifetime, holder.label(), ctxt) else {
+                return Ok(());
+            };
+            let Some(child) = Child::of_place(node, part) else {
+                return Ok(());
+            };
+            if self.phase_unfolded_holders.insert(node) && !self.expanded_at_phase_start(node) {
+                self.fold_or_unfold_node(node, &[child], FoldOrUnfold::Unfold)?;
+            }
+            node = part;
+        }
+        // The reference's own predicates are named by its place alone (see
+        // `unfold`).
+        if node.label().is_some()
+            && let Some(unlabelled) = LifetimeProjection::new(node.base(), lifetime, None, ctxt)
+        {
+            let (from, to) = (self.ipir_node(node, None), self.ipir_node(unlabelled, None));
+            self.ipir_event(IpirOp::Rename { from, to });
+        }
+        Ok(())
+    }
+
+    /// Whether `place` is the operand of an aggregate whose edge out of it
+    /// the phase removes to redirect its borrows (see `phase_redirected`).
+    fn redirected_from(&self, place: MaybeLabelledPlace<'vir>) -> bool {
+        let of_place = |lp| local_node(lp).is_some_and(|lp: NodeLp<'vir>| lp.base() == place);
+        self.phase_redirected.iter().any(|kind| match kind {
+            BorrowPcgEdgeKind::Aggregate(aggregate) => {
+                aggregate.sources().iter().any(|source| of_place(*source))
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether the PCG state at the start of the phase expands `node` (or the
+    /// node an earlier action of the phase renamed to it) into parts.
+    fn expanded_at_phase_start(&self, node: NodeLp<'vir>) -> bool {
+        let Some((pcg, _)) = self.phase_start.as_ref() else {
+            return false;
+        };
+        pcg.borrow_pcg()
+            .graph()
+            .edges()
+            .any(|edge| match edge.kind() {
+                BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) => match expansion.base() {
+                    PcgNode::LifetimeProjection(base) => {
+                        base == node || self.phase_renames.get(&base) == Some(&node)
+                    }
+                    PcgNode::Place(_) => false,
+                },
+                _ => false,
+            })
+    }
+
     /// Gives `lender` back what `holder`, a node of a place that is not a
     /// `&mut`, holds of it, if `holder` got it by an aggregate edge in the PCG
     /// state at the start of the phase: the aggregate's parts passed their
@@ -3683,9 +3875,54 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 // folded into the Rvalue `&mut y` that is stored in `x`. This
                 // reverses that effect
                 let assigned = borrow.assigned_ref();
+                let holder_node = borrow.holder().and_then(|_| {
+                    edge.blocked_by_nodes(self.pcg_ctxt())
+                        .find_map(|node| match node {
+                            PcgNode::LifetimeProjection(node) => Some(node),
+                            PcgNode::Place(_) => None,
+                        })
+                });
+                if let Some(holder_node) = holder_node {
+                    // The reference is a part of its holder's place: its
+                    // predicate is held inside the holder's, and its value is
+                    // a part of the holder's (see `place_read_in`).
+                    self.unfold_holder(holder_node, assigned)?;
+                    // A labelled reference is read as the current place it
+                    // was in the state at its label, e.g. before the holder
+                    // was moved.
+                    let point = match pcg::pcg::MaybeHasLocation::location(&assigned) {
+                        Some(at) => Some(ReadPoint {
+                            at,
+                            label: self.get_location_label(at),
+                            after_effect: false,
+                        }),
+                        None => self.phase_start.as_ref().map(|(_, point)| *point),
+                    };
+                    let state = point.and_then(|point| self.state_at_point(point));
+                    let read = match (point, state) {
+                        (Some(point), Some(pcg)) if footprint.is_none() => {
+                            let current = MaybeLabelledPlace::Current(assigned.place());
+                            match self.place_read_in(current, &pcg, Some(point.at))? {
+                                PlaceRead::Value(value) => {
+                                    Some(self.vcx.maybe_apply_label(value, Some(point.label)))
+                                }
+                                PlaceRead::Held(_) => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    match read {
+                        Some(value) => {
+                            let ty = assigned.place().ty(self.pcg_ctxt()).ty;
+                            let unfold = self.ty_use_impure(ty).expect_mutref().unfold_value(value);
+                            self.ref_folds_ipir_held(assigned, ty, unfold, None)?;
+                        }
+                        None => self.unfold(assigned, label)?,
+                    }
+                }
                 // A reference moved into an aggregate has the value of its
                 // operand of the aggregate (see `place_read_in`).
-                if footprint.is_none()
+                else if footprint.is_none()
                     && let MaybeLabelledPlace::Labelled(_) = assigned
                     && let Some((pcg, point)) = self.phase_start.clone()
                     && aggregated_into(pcg.borrow_pcg().graph(), assigned).is_some()
@@ -4245,6 +4482,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     ) -> EncodeResult<'vir, (), E> {
         self.phase_renames.clear();
         let actions = actions.iter().collect::<Vec<_>>();
+        (self.phase_redirected, self.phase_replacements) = redirected_edges(&actions);
+        self.phase_unfolded_holders.clear();
         if planner_enabled() {
             return self.planned_actions(pcg, &actions, edge_to_loop, before, after, after_effect);
         }
@@ -4523,6 +4762,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             //MakePlaceOld(Place<'tcx>),
             //SetLatest(Place<'tcx>, Location),
             //AddRegionProjectionMember(RegionProjectionMember<'tcx>, PathConditions),
+            BorrowPcgActionKind::RemoveEdge(edge)
+                if self.phase_redirected.contains(edge.kind()) =>
+            {
+                let text = format!("redirected {}", edge.to_short_string(self.pcg_ctxt()));
+                self.ipir_event(IpirOp::Ignored(text));
+                Ok(())
+            }
             BorrowPcgActionKind::RemoveEdge(edge) => self.pcs_handle_edge(
                 pcg.borrow_pcg(),
                 edge,
@@ -4531,6 +4777,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 &mut to_skip,
                 None,
             ),
+            BorrowPcgActionKind::AddEdge { edge }
+                if self.phase_replacements.contains(edge.kind()) =>
+            {
+                let text = format!("replacement {}", edge.to_short_string(self.pcg_ctxt()));
+                self.ipir_event(IpirOp::Ignored(text));
+                Ok(())
+            }
             BorrowPcgActionKind::AddEdge { edge } => self.pcs_handle_edge(
                 pcg.borrow_pcg(),
                 edge,
