@@ -229,7 +229,7 @@ impl<'vir> Recorder<'vir> {
             },
             vir::StmtKindGenData::LocalDecl(decl, Some(init)) => vec![Op::Assign {
                 var: decl.name,
-                value: *init,
+                value: init,
             }],
             vir::StmtKindGenData::Comment(c)
                 if !c.starts_with("(ignoring)") && !c.starts_with("ignored") =>

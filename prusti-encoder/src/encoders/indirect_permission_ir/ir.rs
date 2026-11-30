@@ -6,7 +6,7 @@
 //! The IR is plain data: it can be written to a file and read back, and
 //! checked without the encoder (see [`super::check`]).
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -31,12 +31,12 @@ pub struct IndirectPermissionIR {
     pub instances: Vec<Instance>,
     /// The body of each instance the method folds or unfolds, instantiated
     /// for the instance's arguments, by instance.
-    pub bodies: HashMap<InstanceId, Body>,
+    pub bodies: FxHashMap<InstanceId, Body>,
     /// For each body, the part of the key (and so of the place) each of its
     /// predicates is of, in order, where the body's definition says: `field
     /// i`, `variant` or `referent`.
     #[serde(default)]
-    pub body_parts: HashMap<InstanceId, Vec<Option<String>>>,
+    pub body_parts: FxHashMap<InstanceId, Vec<Option<String>>>,
     pub wands: Vec<Wand>,
     /// The method's precondition and postcondition, restricted to indirect
     /// predicates and wands.
@@ -54,9 +54,10 @@ pub struct Instance {
     pub args: Vec<String>,
     /// Which predicate this is, as the encoder recorded it, if it did: the
     /// PCG node whose predicate it is (its name, and `#` and the position of
-    /// the predicate in the node's type), or a set it is one of,
-    /// `∈ e1 | e2 | ..`, whose entries are nodes or places (`P↓*`: one of
-    /// the nodes of the place `P`). E.g. a predicate an unfold produced as
+    /// the predicate in the node's type), or a set it is one of (the
+    /// element sign, then `e1 | e2 | ..`), whose entries are nodes or places
+    /// (the place `P`, the arrow and `*`: one of the nodes of the place `P`).
+    /// E.g. a predicate an unfold produced as
     /// part of a body is of one of the unfolded node's children, one that a
     /// call gives back is of a node of the argument's place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,17 +69,19 @@ impl Instance {
     /// array element's predicate (`p_X_elem_ind(index, value, ..)`) the
     /// first two.
     fn key_len(&self) -> usize {
-        if self.predicate.ends_with("_elem_ind") { 2 } else { 1 }
-    }
-
-    /// The instance's key: its first argument (with an element's value).
-    pub fn key(&self) -> &str {
-        self.args.get(self.key_len() - 1).map_or("", String::as_str)
+        if self.predicate.ends_with("_elem_ind") {
+            2
+        } else {
+            1
+        }
     }
 
     /// The instance without its key, which identifies it up to the key.
     pub fn shape(&self) -> (&str, &[String]) {
-        (&self.predicate, self.args.get(self.key_len()..).unwrap_or(&[]))
+        (
+            &self.predicate,
+            self.args.get(self.key_len()..).unwrap_or(&[]),
+        )
     }
 }
 
@@ -89,20 +92,16 @@ pub fn args_compatible(a: &str, b: &str) -> bool {
     a == b || a.contains("_assoc_type_") || b.contains("_assoc_type_")
 }
 
+/// The shapes of the instances on each side of a wand (see
+/// [`IndirectPermissionIR::wand_shape`]).
+pub type WandShape<'a> = (Vec<(&'a str, &'a [String])>, Vec<(&'a str, &'a [String])>);
+
 /// Whether two shapes, see [`Instance::shape`], may be the same.
 pub fn shapes_compatible(a: (&str, &[String]), b: (&str, &[String])) -> bool {
-    a.0 == b.0
-        && a.1.len() == b.1.len()
-        && a.1.iter().zip(b.1).all(|(x, y)| args_compatible(x, y))
+    a.0 == b.0 && a.1.len() == b.1.len() && a.1.iter().zip(b.1).all(|(x, y)| args_compatible(x, y))
 }
 
 impl Instance {
-    /// The node without the position: the PCG node.
-    pub fn pcg_node(&self) -> Option<&str> {
-        let node = self.node.as_deref()?;
-        Some(node.rsplit_once('#').map_or(node, |(n, _)| n))
-    }
-
     pub fn same_text(&self, other: &Instance) -> bool {
         self.predicate == other.predicate && self.args == other.args
     }
@@ -111,7 +110,8 @@ impl Instance {
 /// The entries of a set that a predicate is one of, if `node` names one
 /// (see [`Instance::node`]).
 pub fn body_children(node: &str) -> Option<Vec<&str>> {
-    node.strip_prefix("∈ ").map(|rest| rest.split(" | ").collect())
+    node.strip_prefix("∈ ")
+        .map(|rest| rest.split(" | ").collect())
 }
 
 /// The tag of a predicate that is one of the `entries`.
@@ -124,7 +124,7 @@ pub fn place_entry(place: &str) -> String {
     format!("{place}↓*")
 }
 
-/// The place of a node, or of a place entry: its name before `↓`.
+/// The place of a node, or of a place entry: its name before the arrow.
 pub fn place_of(node: &str) -> &str {
     node.split('↓').next().unwrap_or(node)
 }
@@ -144,8 +144,9 @@ pub fn covers(entry: &str, node: &str) -> bool {
     if entry == node {
         return true;
     }
-    // `P.**↓*`: one of the nodes of `P` or of the places in it (e.g. the
-    // part of an aggregate that holds what was moved into it).
+    // The place `P.**`, the arrow and `*`: one of the nodes of `P` or of the
+    // places in it (e.g. the part of an aggregate that holds what was moved
+    // into it).
     if let Some(place) = entry.strip_suffix(".**↓*") {
         let of_node = place_of(node);
         return of_node == place
@@ -249,6 +250,7 @@ pub struct Guarded {
 }
 
 impl Guarded {
+    #[cfg(test)]
     pub fn always(resources: Vec<Resource>) -> Self {
         Guarded {
             guard: Cond::True,
@@ -303,11 +305,17 @@ pub enum Stmt {
     },
     /// The PCG renamed the node `from` to `to`: the predicates of `from` are
     /// `to`'s.
-    Rename { from: String, to: String },
+    Rename {
+        from: String,
+        to: String,
+    },
     /// A PCG edge without an operation passes the predicates of the nodes
     /// `from` to the nodes `to`: a predicate of one of `from` is one of
     /// `to`'s.
-    Transfer { from: Vec<String>, to: Vec<String> },
+    Transfer {
+        from: Vec<String>,
+        to: Vec<String>,
+    },
     /// A PCG edge or action that the encoder ignores.
     Ignored(String),
     /// The start of the operations of a PCG point (a phase of a statement,
@@ -339,7 +347,10 @@ pub enum Stmt {
     },
     /// An assignment of a boolean local that the check follows (a path
     /// flag).
-    Assign { var: String, value: Cond },
+    Assign {
+        var: String,
+        value: Cond,
+    },
     /// A comment of the encoding, e.g. the PCG event that caused the
     /// operations after it.
     Note(String),
@@ -358,6 +369,22 @@ pub struct Leaves {
     /// exclusive): the nodes of such a place that the graph does not have
     /// are leaves too.
     pub places: Vec<String>,
+    /// The edges of the graph.
+    #[serde(default)]
+    pub edges: Vec<Edge>,
+}
+
+/// An edge of a PCG graph (see [`Leaves`]). The nodes are named as in
+/// [`Instance::node`]; a lifetime-projection node without own predicates
+/// starts with `~`, a remote or constant one with `remote:`, a place node
+/// with `place:`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Edge {
+    pub kind: String,
+    pub blocked: Vec<String>,
+    pub blocking: Vec<String>,
+    /// Whether the edge is valid only on some paths.
+    pub conditional: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -394,7 +421,7 @@ impl IndirectPermissionIR {
 
     /// A wand without the keys of its predicates: the shapes of the
     /// instances on each side.
-    pub fn wand_shape(&self, w: WandId) -> (Vec<(&str, &[String])>, Vec<(&str, &[String])>) {
+    pub fn wand_shape(&self, w: WandId) -> WandShape<'_> {
         let side = |gs: &[Guarded]| {
             let mut shapes = gs
                 .iter()
@@ -414,6 +441,7 @@ impl IndirectPermissionIR {
         serde_json::to_string_pretty(self).expect("the IR serializes")
     }
 
+    #[cfg(test)]
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
         serde_json::from_str(json)
     }
@@ -450,7 +478,11 @@ impl IndirectPermissionIR {
         for stmt in stmts {
             match stmt {
                 Stmt::Fold { inst, children, .. } | Stmt::Unfold { inst, children, .. } => {
-                    let op = if matches!(stmt, Stmt::Fold { .. }) { "fold" } else { "unfold" };
+                    let op = if matches!(stmt, Stmt::Fold { .. }) {
+                        "fold"
+                    } else {
+                        "unfold"
+                    };
                     out.push_str(&format!("{pad}{op} {}", self.instances[*inst]));
                     if !children.is_empty() {
                         out.push_str(&format!(" [children {}]", children.join(", ")));
@@ -489,9 +521,7 @@ impl IndirectPermissionIR {
                     }
                     out.push_str(&format!("{pad}}}\n"));
                 }
-                Stmt::Assign { var, value } => {
-                    out.push_str(&format!("{pad}{var} := {value}\n"))
-                }
+                Stmt::Assign { var, value } => out.push_str(&format!("{pad}{var} := {value}\n")),
                 Stmt::Note(text) => out.push_str(&format!("{pad}// {text}\n")),
             }
         }

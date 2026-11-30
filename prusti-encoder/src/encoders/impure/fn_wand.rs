@@ -1,9 +1,9 @@
-use crate::encoders::indirect_permission_ir::{
-    ir::{one_of as ipir_one_of, place_entry as ipir_place_entry},
-    record::{Op as IpirOp, Sides as IpirSides},
-};
 use crate::encoders::{
     EncodeResult, ImpureEncVisitor, MirLocalDefEncOutput, MirSpecEnc, Pure,
+    indirect_permission_ir::{
+        ir::{one_of as ipir_one_of, place_entry as ipir_place_entry},
+        record::{Op as IpirOp, Sides as IpirSides},
+    },
     mir_fn::{RustSignature, report_dep_error},
     pure::spec::{EncodedPledge, MirSpecEncMode, PledgeArgs, PledgeExpr},
     ty::{
@@ -132,7 +132,7 @@ impl<'vir, E: TaskEncoder> ImpureEncVisitor<'vir, '_, E> {
                 .mk_package_stmt(wand, self.vcx.alloc_slice(&package_script));
             // The wand takes the result's predicates and gives back the
             // arguments'.
-            if self.ipir.is_some() {
+            let sides = self.ipir.is_some().then(|| {
                 let place_entry = |this: &Self, local: mir::Local| {
                     this.ipir_place_name(mir::Place::from(local).into(), true)
                         .map(|place| ipir_place_entry(&place))
@@ -144,12 +144,16 @@ impl<'vir, E: TaskEncoder> ImpureEncVisitor<'vir, '_, E> {
                     .enumerate()
                     .filter_map(|(i, _)| place_entry(self, mir::Local::from_usize(i + 1)))
                     .collect::<Vec<_>>();
-                let sides = IpirSides {
+                IpirSides {
                     lhs,
                     rhs: (!rhs.is_empty()).then(|| ipir_one_of(&rhs)),
-                };
-                let recorder = self.ipir.as_mut().unwrap();
-                let script = package_script.iter().flat_map(|s| recorder.ops(s)).collect();
+                }
+            });
+            if let (Some(sides), Some(recorder)) = (sides, &mut self.ipir) {
+                let script = package_script
+                    .iter()
+                    .flat_map(|s| recorder.ops(s))
+                    .collect();
                 recorder.write(
                     package,
                     vec![IpirOp::Package {

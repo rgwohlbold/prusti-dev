@@ -48,7 +48,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         };
         let label = *label.get_or_insert_with(|| self.new_label("outer_package"));
         let proof_block = self.pcs_package_script(borrows_state, rhs, label)?;
-        let stmt = self.vcx.mk_package_stmt(wand, self.vcx.alloc_slice(&proof_block));
+        let stmt = self
+            .vcx
+            .mk_package_stmt(wand, self.vcx.alloc_slice(&proof_block));
         if let Some(recorder) = &self.ipir {
             let script = proof_block.iter().flat_map(|s| recorder.ops(s)).collect();
             self.stmt_ipir(stmt, || {
@@ -72,15 +74,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         }
         let ctxt = self.pcg_ctxt();
         let name = |node: PcgNode<'vir>| match node {
-            PcgNode::LifetimeProjection(lp) => {
-                local_node(lp).map(|lp| lp.to_short_string(ctxt))
-            }
-            PcgNode::Place(place) => Some(ipir_place_entry(&place.to_short_string(ctxt))),
+            PcgNode::LifetimeProjection(lp) => local_node(lp).map(|lp| lp.display_string(ctxt)),
+            PcgNode::Place(place) => Some(ipir_place_entry(&place.display_string(ctxt))),
         };
         let lhs = edge
             .outputs()
             .into_iter()
-            .map(|output| output.expect_lifetime_projection().to_short_string(ctxt))
+            .map(|output| output.expect_lifetime_projection().display_string(ctxt))
             .collect::<Vec<_>>();
         let rhs = edge
             .inputs(ctxt)

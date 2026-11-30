@@ -3,7 +3,9 @@
 //! control-flow graph, as Viper would, and reports the operations that need
 //! a resource that is not held.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -66,8 +68,8 @@ impl std::hash::Hash for Trace {
     fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
 }
 
-/// The node `node` of a labelled place (`P before L↓r`) with the place's
-/// current name (`P↓r`).
+/// The node `node` of a labelled place (the place `P before L` and a region
+/// `r`) with the place's current name (the place `P` and the region `r`).
 fn unlabelled_place(node: &str) -> Option<String> {
     let (place, rest) = node.split_once('↓')?;
     let cut = [" before ", " after ", " loop "]
@@ -216,12 +218,8 @@ impl Path {
         match (self.eval(c), c) {
             (Some(b), _) => (b == value).then_some(self),
             (None, Cond::Not(inner)) => self.assume(inner, !value),
-            (None, Cond::And(cs)) if value => {
-                cs.iter().try_fold(self, |p, c| p.assume(c, true))
-            }
-            (None, Cond::Or(cs)) if !value => {
-                cs.iter().try_fold(self, |p, c| p.assume(c, false))
-            }
+            (None, Cond::And(cs)) if value => cs.iter().try_fold(self, |p, c| p.assume(c, true)),
+            (None, Cond::Or(cs)) if !value => cs.iter().try_fold(self, |p, c| p.assume(c, false)),
             (None, c) => {
                 self.known.insert(c.clone(), value);
                 Some(self)
@@ -248,12 +246,12 @@ pub struct Checker<'a> {
     /// The instances: the IR's, and those the check makes when it gives a
     /// node's name to a predicate (after an unfold, or a rename).
     instances: Vec<Instance>,
-    index: HashMap<Instance, InstanceId>,
+    index: FxHashMap<Instance, InstanceId>,
     /// The instance with a body for each instance text.
-    with_body: HashMap<(String, Vec<String>), InstanceId>,
+    with_body: FxHashMap<(String, Vec<String>), InstanceId>,
     counts: Counts,
     findings: Vec<Finding>,
-    seen: HashSet<(FindingKind, String, String)>,
+    seen: FxHashSet<(FindingKind, String, String)>,
     /// The notes of the encoding before the current operation.
     context: Vec<String>,
     block: String,
@@ -289,13 +287,14 @@ pub struct Report {
 }
 
 /// Checks the method; returns what it found, each finding once.
+#[cfg(test)]
 pub fn check(ir: &IndirectPermissionIR) -> Vec<Finding> {
     check_report(ir).findings
 }
 
 pub fn check_report(ir: &IndirectPermissionIR) -> Report {
-    let mut with_body = HashMap::new();
-    for (&id, _) in &ir.bodies {
+    let mut with_body = FxHashMap::default();
+    for &id in ir.bodies.keys() {
         let i = &ir.instances[id];
         with_body.insert((i.predicate.clone(), i.args.clone()), id);
     }
@@ -311,7 +310,7 @@ pub fn check_report(ir: &IndirectPermissionIR) -> Report {
         with_body,
         counts: Counts::default(),
         findings: Vec::new(),
-        seen: HashSet::new(),
+        seen: FxHashSet::default(),
         context: Vec::new(),
         block: String::new(),
         points: Vec::new(),
@@ -323,8 +322,6 @@ pub fn check_report(ir: &IndirectPermissionIR) -> Report {
         counts: checker.counts,
     }
 }
-
-type WandShape<'a> = (Vec<(&'a str, &'a [String])>, Vec<(&'a str, &'a [String])>);
 
 fn wand_shapes_compatible(a: &WandShape<'_>, b: &WandShape<'_>) -> bool {
     let side = |x: &[(&str, &[String])], y: &[(&str, &[String])]| {
@@ -387,7 +384,13 @@ impl<'a> Checker<'a> {
     /// package, as in Viper, from the package's own state first and from the
     /// outer state then. `children` are the nodes a fold's body consists of,
     /// as the encoder recorded them.
-    fn take(&mut self, path: &mut Path, r: &Resource, operation: &str, children: &[String]) -> bool {
+    fn take(
+        &mut self,
+        path: &mut Path,
+        r: &Resource,
+        operation: &str,
+        children: &[String],
+    ) -> bool {
         if self.trivial(r) {
             return true;
         }
@@ -396,7 +399,11 @@ impl<'a> Checker<'a> {
             let held = if outer { &path.outer } else { &path.held };
             match self.find(held, r, children) {
                 Found::Match(found) => {
-                    let held = if outer { &mut path.outer } else { &mut path.held };
+                    let held = if outer {
+                        &mut path.outer
+                    } else {
+                        &mut path.held
+                    };
                     held.take(&found);
                     if let Resource::Pred(i) = found
                         && let Some(node) = &self.instances[i].node
@@ -536,7 +543,12 @@ impl<'a> Checker<'a> {
                 ),
                 (State::Blocked(x), State::Blocked(y)) if x != y => (
                     "b: blocked by other edges after the point (a leaf in between)",
-                    format!("{}; before: {}; after: {}", at(e, "at"), x.join(" ; "), y.join(" ; ")),
+                    format!(
+                        "{}; before: {}; after: {}",
+                        at(e, "at"),
+                        x.join(" ; "),
+                        y.join(" ; ")
+                    ),
                 ),
                 (State::Blocked(x), State::Blocked(_)) => (
                     "c: blocked throughout the point",
@@ -550,19 +562,36 @@ impl<'a> Checker<'a> {
             return class(kind, format!("{detail}{renamed}"));
         }
         // Not in the graph: a leaf if its place is held.
-        let places = entries.iter().map(|e| place_of(e).to_string()).collect::<Vec<_>>();
-        let held_places = before.places.iter().chain(&after.places).collect::<Vec<_>>();
+        let places = entries
+            .iter()
+            .map(|e| place_of(e).to_string())
+            .collect::<Vec<_>>();
+        let held_places = before
+            .places
+            .iter()
+            .chain(&after.places)
+            .collect::<Vec<_>>();
         if let Some(p) = places.iter().find(|p| held_places.contains(p)) {
             return class("b: leaf (place held, node not in the graph)", at(p, "at"));
         }
-        if let Some(p) = places
-            .iter()
-            .find(|p| held_places.iter().any(|h| *h != *p && h.contains(p.as_str())))
-        {
-            return class("c: place expanded, node not in the graph", format!("{p} (at {name})"));
+        if let Some(p) = places.iter().find(|p| {
+            held_places
+                .iter()
+                .any(|h| *h != *p && h.contains(p.as_str()))
+        }) {
+            return class(
+                "c: place expanded, node not in the graph",
+                format!("{p} (at {name})"),
+            );
         }
-        if places.iter().any(|p| p.contains(" before ") || p.contains(" after ") || p.contains(" loop ")) {
-            return class("c: labelled node not in the graph", format!("{} (at {name})", entries.join(" | ")));
+        if places
+            .iter()
+            .any(|p| p.contains(" before ") || p.contains(" after ") || p.contains(" loop "))
+        {
+            return class(
+                "c: labelled node not in the graph",
+                format!("{} (at {name})", entries.join(" | ")),
+            );
         }
         class(
             "c: not in the graph, place without capability",
@@ -597,7 +626,9 @@ impl<'a> Checker<'a> {
         for stmt in stmts {
             let found = match stmt {
                 Stmt::Point { .. } => return Err(()),
-                Stmt::Note(n) if n.starts_with("label ") && n.ends_with("_effect") => return Err(()),
+                Stmt::Note(n) if n.starts_with("label ") && n.ends_with("_effect") => {
+                    return Err(());
+                }
                 Stmt::Fold { inst, .. } => of(self.instances[*inst].node.as_deref()),
                 Stmt::Unfold { children, .. } => children.iter().any(entry),
                 Stmt::Rename { to, .. } => entry(to),
@@ -770,13 +801,10 @@ impl<'a> Checker<'a> {
                         if let Some(cs) = body_children(node) {
                             // A place entry follows the node's place, when
                             // the rename relabels the place.
-                            let (from_place, to_place) = (
-                                place_entry(place_of(from)),
-                                place_entry(place_of(to)),
-                            );
-                            let renames = |c: &str| {
-                                c == from || (c == from_place && from_place != to_place)
-                            };
+                            let (from_place, to_place) =
+                                (place_entry(place_of(from)), place_entry(place_of(to)));
+                            let renames =
+                                |c: &str| c == from || (c == from_place && from_place != to_place);
                             cs.iter().any(|c| renames(c)).then(|| {
                                 let cs = cs
                                     .iter()
@@ -859,13 +887,13 @@ impl<'a> Checker<'a> {
             let mut next = Vec::new();
             for path in paths {
                 let (yes, no) = path.split(&g.guard);
-                if let Some(mut path) = yes {
-                    if g.resources.iter().zip(&numbers).all(|(r, &n)| {
+                if let Some(mut path) = yes
+                    && g.resources.iter().zip(&numbers).all(|(r, &n)| {
                         let of = children.get(n).map_or(&[][..], Vec::as_slice);
                         self.take(&mut path, r, operation, of)
-                    }) {
-                        next.push(path);
-                    }
+                    })
+                {
+                    next.push(path);
                 }
                 next.extend(no);
             }
@@ -1201,7 +1229,7 @@ impl<'a> Checker<'a> {
         // Paths that reach a block with the same resources and loops are
         // explored once: they differ only in the flags they know, which the
         // encoding sets on the edges just before it tests them.
-        let mut visited: HashSet<(BlockId, Held, Vec<BlockId>)> = HashSet::new();
+        let mut visited: FxHashSet<(BlockId, Held, Vec<BlockId>)> = FxHashSet::default();
         let mut visits = 0;
         while let Some((b, path)) = todo.pop() {
             if !visited.insert((b, path.held.clone(), path.loops.clone())) {
@@ -1275,7 +1303,7 @@ impl<'a> Checker<'a> {
 }
 
 fn dedup(paths: Vec<Path>) -> Vec<Path> {
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     paths
         .into_iter()
         .filter(|p| seen.insert(p.clone()))
@@ -1283,8 +1311,8 @@ fn dedup(paths: Vec<Path>) -> Vec<Path> {
 }
 
 /// The findings by kind, for a summary.
-pub fn count(findings: &[Finding]) -> HashMap<FindingKind, usize> {
-    let mut counts = HashMap::new();
+pub fn count(findings: &[Finding]) -> FxHashMap<FindingKind, usize> {
+    let mut counts = FxHashMap::default();
     for f in findings {
         *counts.entry(f.kind).or_default() += 1;
     }
@@ -1347,7 +1375,9 @@ mod tests {
     }
 
     fn held(rs: &[InstanceId]) -> Vec<Guarded> {
-        vec![Guarded::always(rs.iter().map(|r| Resource::Pred(*r)).collect())]
+        vec![Guarded::always(
+            rs.iter().map(|r| Resource::Pred(*r)).collect(),
+        )]
     }
 
     #[test]

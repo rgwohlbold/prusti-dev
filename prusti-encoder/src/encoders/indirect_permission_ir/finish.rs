@@ -5,7 +5,7 @@
 //! the keys are printed in a canonical form, so that the IR needs no type
 //! information to be checked.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use vir::{CastType, ExprDyn, Foldable, Folder};
 
@@ -30,10 +30,9 @@ pub fn text<T: std::fmt::Debug>(e: T) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-
 /// Replaces locals by expressions.
 struct Subst<'a, 'vir> {
-    map: &'a HashMap<&'vir str, ExprDyn<'vir>>,
+    map: &'a FxHashMap<&'vir str, ExprDyn<'vir>>,
 }
 
 impl<'vir> Folder<'vir, (), !> for Subst<'_, 'vir> {
@@ -75,30 +74,31 @@ impl<'vir> Folder<'vir, (), !> for OldNorm<'vir, '_> {
     }
 }
 
-pub struct Finisher<'p, 'vir, 'tcx> {    vcx: &'vir vir::VirCtxt<'tcx>,
-    predicates: HashMap<&'vir str, vir::Predicate<'vir>>,
-    methods: HashMap<&'vir str, vir::Method<'vir>>,
+pub struct Finisher<'p, 'vir, 'tcx> {
+    vcx: &'vir vir::VirCtxt<'tcx>,
+    predicates: FxHashMap<&'vir str, vir::Predicate<'vir>>,
+    methods: FxHashMap<&'vir str, vir::Method<'vir>>,
     simplify: &'p vir::simplify::SimplifyCtx<'vir>,
     selectors: Selectors<'vir>,
     /// The values assigned to the encoding's temporaries (`_tmpN`) in the
     /// method being finished. Each is assigned once, before it is read, so
     /// a key that names one is written with its value instead, the way the
     /// other keys at that point are written.
-    temps: std::cell::RefCell<HashMap<&'vir str, ExprDyn<'vir>>>,
+    temps: std::cell::RefCell<FxHashMap<&'vir str, ExprDyn<'vir>>>,
     /// The part of a value that each destructor of the program's data types
     /// reads, by the destructor's name (see `body_parts`).
-    parts: HashMap<&'vir str, String>,
+    parts: FxHashMap<&'vir str, String>,
 }
 
 /// What the finishing knows about the selectors of indirect predicates: the
 /// constructors of their ADTs, and the functions on them that it unfolds.
 struct Selectors<'vir> {
     /// Constructor name to the names of its fields (destructors).
-    constructors: HashMap<&'vir str, Vec<&'vir str>>,
+    constructors: FxHashMap<&'vir str, Vec<&'vir str>>,
     /// Destructor name to its constructor's name and field index.
-    destructors: HashMap<&'vir str, (&'vir str, usize)>,
+    destructors: FxHashMap<&'vir str, (&'vir str, usize)>,
     /// The functions on selectors with a body (e.g. `make_generic_sel_X`).
-    functions: HashMap<&'vir str, vir::Function<'vir>>,
+    functions: FxHashMap<&'vir str, vir::Function<'vir>>,
 }
 
 /// A selector term whose outermost constructor is known.
@@ -160,7 +160,7 @@ impl<'vir> SelEval<'_, 'vir, '_> {
             .iter()
             .zip(app.args.iter())
             .map(|(decl, arg)| (decl.name, *arg))
-            .collect::<HashMap<_, _>>();
+            .collect::<FxHashMap<_, _>>();
         Some(body.fold_with(&mut Subst { map: &map }).unwrap_or(body))
     }
 
@@ -175,7 +175,7 @@ impl<'vir> SelEval<'_, 'vir, '_> {
         }
         let mut all = Some(true);
         for (x, y) in ta.args.iter().zip(tb.args.iter()) {
-            match self.equal(*x, *y) {
+            match self.equal(x, y) {
                 Some(false) => return Some(false),
                 None => all = None,
                 Some(true) => {}
@@ -263,8 +263,8 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
         program: &task_encoder::Program<'vir>,
         simplify: &'p vir::simplify::SimplifyCtx<'vir>,
     ) -> Self {
-        let mut constructors = HashMap::new();
-        let mut destructors = HashMap::new();
+        let mut constructors = FxHashMap::default();
+        let mut destructors = FxHashMap::default();
         let mut selector_types = Vec::new();
         for adt in program.adts() {
             if !adt.name.ends_with("_lft_index") {
@@ -283,7 +283,8 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
             .iter()
             .filter(|f| {
                 f.expr.is_some()
-                    && (f.name.starts_with("make_generic_sel_") || f.name.starts_with("make_concrete_sel_"))
+                    && (f.name.starts_with("make_generic_sel_")
+                        || f.name.starts_with("make_concrete_sel_"))
             })
             .map(|f| (f.name, *f))
             .collect();
@@ -325,7 +326,11 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
         .unwrap_or(e)
     }
 
-    fn substituted(&self, e: ExprDyn<'vir>, map: &HashMap<&'vir str, ExprDyn<'vir>>) -> ExprDyn<'vir> {
+    fn substituted(
+        &self,
+        e: ExprDyn<'vir>,
+        map: &FxHashMap<&'vir str, ExprDyn<'vir>>,
+    ) -> ExprDyn<'vir> {
         if map.is_empty() {
             return e;
         }
@@ -378,7 +383,7 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
     ) -> InstanceId {
         let instance = Instance {
             predicate: app.target.to_string(),
-            args: app.args.iter().map(|a| text(self.simplified(*a))).collect(),
+            args: app.args.iter().map(|a| text(self.simplified(a))).collect(),
             node,
         };
         let existing = ir.instances.iter().position(|i| *i == instance);
@@ -427,7 +432,7 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
             .zip(app.args.iter())
             .skip(1)
             .map(|(decl, arg)| (decl.name, *arg))
-            .collect::<HashMap<_, _>>();
+            .collect::<FxHashMap<_, _>>();
         let definition = self.simplified(self.substituted(expr.as_dyn(), &map));
         let mut keyed = Vec::new();
         self.keyed_predicates(definition, key.name, &mut keyed);
@@ -445,7 +450,12 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
 
     /// The indirect predicates of `e`, in the order `collect` finds them,
     /// with the part of the local `key` that keys each.
-    fn keyed_predicates(&self, e: ExprDyn<'vir>, key: &str, out: &mut Vec<(&'vir str, Option<String>)>) {
+    fn keyed_predicates(
+        &self,
+        e: ExprDyn<'vir>,
+        key: &str,
+        out: &mut Vec<(&'vir str, Option<String>)>,
+    ) {
         match e.kind {
             vir::ExprKindGenData::BinOp(op) if op.kind == vir::BinOpKind::And => {
                 self.keyed_predicates(op.lhs, key, out);
@@ -466,7 +476,7 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
             },
             vir::ExprKindGenData::Let(l) => self.keyed_predicates(l.expr, key, out),
             vir::ExprKindGenData::PredicateApp(app) if is_indirect(app.target) => {
-                let part = app.args.first().and_then(|k| self.part_of(*k, key));
+                let part = app.args.first().and_then(|k| self.part_of(k, key));
                 out.push((app.target, part));
             }
             _ => {}
@@ -478,7 +488,7 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
     fn part_of(&self, e: ExprDyn<'vir>, key: &str) -> Option<String> {
         struct Find<'a, 'vir> {
             key: &'a str,
-            parts: &'a HashMap<&'vir str, String>,
+            parts: &'a FxHashMap<&'vir str, String>,
             found: Option<String>,
         }
         impl<'vir> Folder<'vir, (), !> for Find<'_, 'vir> {
@@ -518,9 +528,9 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
             .iter()
             .zip(app.args.iter())
             .map(|(decl, arg)| (decl.name, *arg))
-            .collect::<HashMap<_, _>>();
+            .collect::<FxHashMap<_, _>>();
         let body = self.simplified(self.substituted(expr.as_dyn(), &map));
-        Body::Resources(self.resources(ir, body, &HashMap::new()))
+        Body::Resources(self.resources(ir, body, &FxHashMap::default()))
     }
 
     /// The body of `app` for a value in the variant with the discriminant
@@ -555,9 +565,9 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
             .iter()
             .zip(app.args.iter())
             .map(|(decl, arg)| (decl.name, *arg))
-            .collect::<HashMap<_, _>>();
+            .collect::<FxHashMap<_, _>>();
         let body = self.simplified(self.substituted(decided, &map));
-        self.resources(ir, body, &HashMap::new())
+        self.resources(ir, body, &FxHashMap::default())
     }
 
     /// The indirect resources that `e` asserts, with the conditions under
@@ -566,7 +576,7 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
         &self,
         ir: &mut IndirectPermissionIR,
         e: ExprDyn<'vir>,
-        map: &HashMap<&'vir str, ExprDyn<'vir>>,
+        map: &FxHashMap<&'vir str, ExprDyn<'vir>>,
     ) -> Vec<Guarded> {
         let e = self.simplified(self.substituted(e, map));
         let mut out = Vec::new();
@@ -609,7 +619,7 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
                 }
             }
             vir::ExprKindGenData::Let(l) => {
-                let map = HashMap::from([(l.name, l.val)]);
+                let map = FxHashMap::from_iter([(l.name, l.val)]);
                 let body = self.simplified(self.substituted(l.expr, &map));
                 self.collect(ir, body, guard, out);
             }
@@ -638,7 +648,7 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
         w: &vir::WandGen<'vir, (), !>,
         sides: &record::Sides,
     ) -> WandId {
-        let none = HashMap::new();
+        let none = FxHashMap::default();
         let side = |ir: &mut IndirectPermissionIR, e: ExprDyn<'vir>, tag: &Option<String>| {
             let resources = self.resources(ir, e, &none);
             match tag {
@@ -656,7 +666,7 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
     }
 
     fn wand(&self, ir: &mut IndirectPermissionIR, w: vir::WandGen<'vir, (), !>) -> WandId {
-        let none = HashMap::new();
+        let none = FxHashMap::default();
         let lhs = self.resources(ir, w.lhs.as_dyn(), &none);
         let rhs = self.resources(ir, w.rhs.as_dyn(), &none);
         ir.intern_wand(Wand {
@@ -666,7 +676,6 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
         })
     }
 
-
     /// The IR of the method the encoder recorded.
     pub fn method(&self, method: &record::Method<'vir>) -> IndirectPermissionIR {
         self.temps.borrow_mut().clear();
@@ -674,18 +683,20 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
             method: method.name.clone(),
             ..Default::default()
         };
-        let none = HashMap::new();
-        let contract = |ir: &mut IndirectPermissionIR, parts: &[(vir::ExprBool<'vir>, Option<Vec<String>>)]| {
-            let mut out = Vec::new();
-            for (e, nodes) in parts {
-                let resources = self.resources(ir, e.as_dyn(), &none);
-                out.extend(with_nodes(ir, resources, nodes.clone()));
-            }
-            out
-        };
+        let none = FxHashMap::default();
+        let contract =
+            |ir: &mut IndirectPermissionIR,
+             parts: &[(vir::ExprBool<'vir>, Option<Vec<String>>)]| {
+                let mut out = Vec::new();
+                for (e, nodes) in parts {
+                    let resources = self.resources(ir, e.as_dyn(), &none);
+                    out.extend(with_nodes(ir, resources, nodes.clone()));
+                }
+                out
+            };
         ir.pre = contract(&mut ir, &method.pres);
         ir.post = contract(&mut ir, &method.posts);
-        let index: HashMap<&str, BlockId> = method
+        let index: FxHashMap<&str, BlockId> = method
             .blocks
             .iter()
             .enumerate()
@@ -709,7 +720,7 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
                     let targets = targets
                         .iter()
                         .map(|(target, label, ops)| {
-                            let cond = self.compare(*value, *target);
+                            let cond = self.compare(value, target);
                             let stmts = self.ops(&mut ir, ops);
                             (cond, index[label.as_str()], stmts)
                         })
@@ -735,7 +746,7 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
     }
 
     fn ops(&self, ir: &mut IndirectPermissionIR, ops: &[record::Op<'vir>]) -> Vec<Stmt> {
-        let none = HashMap::new();
+        let none = FxHashMap::default();
         let mut out = Vec::new();
         for op in ops {
             match op {
@@ -807,13 +818,14 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
                     }
                 }
                 record::Op::Assign { var, value } => {
-                    if var.starts_with("_tmp") && !matches!(value.ty().kind(), vir::TypeKind::Bool) {
-                        let value = self.simplified(*value);
+                    if var.starts_with("_tmp") && !matches!(value.ty().kind(), vir::TypeKind::Bool)
+                    {
+                        let value = self.simplified(value);
                         self.temps.borrow_mut().insert(var, value);
-                    } else if is_flag_value(*value) {
+                    } else if is_flag_value(value) {
                         out.push(Stmt::Assign {
                             var: var.to_string(),
-                            value: self.cond(*value),
+                            value: self.cond(value),
                         });
                     }
                 }
@@ -849,7 +861,7 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
         call: &vir::MethodCall<'vir>,
         places: &[Option<String>],
     ) -> Option<Stmt> {
-        let none = HashMap::new();
+        let none = FxHashMap::default();
         let callee = self.methods.get(call.method)?;
         // A conjunct of the contract that is about one parameter only (its
         // keys read no other) is of a node of that parameter's caller place.
@@ -874,13 +886,13 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
                 _ => None,
             }
         };
-        let tagged = |ir: &mut IndirectPermissionIR, e: ExprDyn<'vir>, resources: Vec<Guarded>| {
-            match tag(e) {
+        let tagged =
+            |ir: &mut IndirectPermissionIR, e: ExprDyn<'vir>, resources: Vec<Guarded>| match tag(e)
+            {
                 Some(tag) => of_node(ir, resources, &tag),
                 None => resources,
-            }
-        };
-        let mut map: HashMap<&'vir str, ExprDyn<'vir>> = callee
+            };
+        let mut map: FxHashMap<&'vir str, ExprDyn<'vir>> = callee
             .args
             .iter()
             .zip(call.args.iter())
@@ -888,8 +900,11 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
             .collect();
         let mut pre = Vec::new();
         for e in callee.pres {
-            let resources =
-                self.resources(ir, self.simplified(self.substituted(e.as_dyn(), &map)), &none);
+            let resources = self.resources(
+                ir,
+                self.simplified(self.substituted(e.as_dyn(), &map)),
+                &none,
+            );
             pre.extend(tagged(ir, e.as_dyn(), resources));
         }
         for (decl, target) in callee.rets.iter().zip(call.targets.iter()) {
@@ -902,8 +917,11 @@ impl<'p, 'vir, 'tcx> Finisher<'p, 'vir, 'tcx> {
         }
         let mut post = Vec::new();
         for e in callee.posts {
-            let resources =
-                self.resources(ir, self.simplified(self.substituted(e.as_dyn(), &map)), &none);
+            let resources = self.resources(
+                ir,
+                self.simplified(self.substituted(e.as_dyn(), &map)),
+                &none,
+            );
             post.extend(tagged(ir, e.as_dyn(), resources));
         }
         (!pre.is_empty() || !post.is_empty()).then(|| Stmt::Call {
@@ -941,7 +959,10 @@ impl<'vir> Folder<'vir, (), !> for DiscrTest<'_, 'vir, '_> {
                 None
             };
             if let Some(other) = other
-                && matches!(other.kind, vir::ExprKindGenData::FuncApp(_) | vir::ExprKindGenData::Const(_))
+                && matches!(
+                    other.kind,
+                    vir::ExprKindGenData::FuncApp(_) | vir::ExprKindGenData::Const(_)
+                )
             {
                 let equal = text(other) == self.discr;
                 return Some(self.vcx.mk_const_expr(vir::ConstData::Bool(equal)).as_dyn());
@@ -954,8 +975,8 @@ impl<'vir> Folder<'vir, (), !> for DiscrTest<'_, 'vir, '_> {
 /// The part of a value that each destructor of the program's data types
 /// reads: a reference's referent, the variant of a type with several
 /// constructors, or else the field at the destructor's index.
-fn destructor_parts<'vir>(program: &task_encoder::Program<'vir>) -> HashMap<&'vir str, String> {
-    let mut parts = HashMap::new();
+fn destructor_parts<'vir>(program: &task_encoder::Program<'vir>) -> FxHashMap<&'vir str, String> {
+    let mut parts = FxHashMap::default();
     for adt in program.adts() {
         let reference = adt.name.starts_with("s_Ref_mutable");
         let variants = adt.constructors.len() > 1;
@@ -1046,7 +1067,9 @@ fn is_flag_value(e: ExprDyn<'_>) -> bool {
     match e.kind {
         vir::ExprKindGenData::Const(vir::ConstData::Bool(_)) => true,
         vir::ExprKindGenData::Local(_) => matches!(e.ty().kind(), vir::TypeKind::Bool),
-        vir::ExprKindGenData::UnOp(op) => op.kind == vir::UnOpKind::Not && is_flag_value(op.expr.as_dyn()),
+        vir::ExprKindGenData::UnOp(op) => {
+            op.kind == vir::UnOpKind::Not && is_flag_value(op.expr.as_dyn())
+        }
         vir::ExprKindGenData::BinOp(op) => {
             matches!(op.kind, vir::BinOpKind::And | vir::BinOpKind::Or)
                 && is_flag_value(op.lhs)

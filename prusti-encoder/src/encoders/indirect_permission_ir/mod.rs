@@ -28,7 +28,10 @@ use std::io::Write;
 
 /// Finishes, checks and writes the IR of every method the encoder recorded,
 /// if enabled.
-pub fn run<'vir>(program: &task_encoder::Program<'vir>, records: &[std::rc::Rc<record::Method<'vir>>]) {
+pub fn run<'vir>(
+    program: &task_encoder::Program<'vir>,
+    records: &[std::rc::Rc<record::Method<'vir>>],
+) {
     let Ok(dir) = std::env::var("INDIRECT_PERMISSION_IR") else {
         return;
     };
@@ -50,7 +53,13 @@ pub fn run<'vir>(program: &task_encoder::Program<'vir>, records: &[std::rc::Rc<r
             let file_name: String = ir
                 .method
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
                 .collect();
             let _ = std::fs::write(dir.join(format!("{file_name}.json")), ir.to_json());
             let _ = std::fs::write(dir.join(format!("{file_name}.txt")), ir.show());

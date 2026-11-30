@@ -451,10 +451,10 @@ impl TaskEncoder for MethodEnc {
                             // postcondition's predicate is of a node of its
                             // place.
                             for (local, positions, expr) in &indirect_posts {
-                                let at_return = visitor
-                                    .ipir_return_places
-                                    .as_ref()
-                                    .and_then(|places| places.get(local.as_usize()).cloned().flatten());
+                                let at_return =
+                                    visitor.ipir_return_places.as_ref().and_then(|places| {
+                                        places.get(local.as_usize()).cloned().flatten()
+                                    });
                                 let nodes = visitor
                                     .ipir_contract_nodes(*local, positions)?
                                     .into_iter()
@@ -469,7 +469,10 @@ impl TaskEncoder for MethodEnc {
                             }
                             ipir_contract = Some(contract_nodes);
                         }
-                        ipir_blocks = visitor.ipir.take().map(|recorder| (recorder, visitor.encoded_blocks.clone()));
+                        ipir_blocks = visitor
+                            .ipir
+                            .take()
+                            .map(|recorder| (recorder, visitor.encoded_blocks.clone()));
 
                         Some(visitor.encoded_blocks)
                     }
