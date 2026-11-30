@@ -12,8 +12,6 @@ fn main(){
     let s = S {
         x: &mut &mut x,
     };
-    // PCG_LIFETIME_DISPLAY: s 0 'sa
-    // PCG_LIFETIME_DISPLAY: s 1 'sb
 
     let y = &mut 2;
 

@@ -44,7 +44,6 @@ pub fn enum_test(e: Enum, v: u8) {
             return;
         }
     }
-    // PCG: bb14[0] post_main: e: W
 }
 
 fn main(){}

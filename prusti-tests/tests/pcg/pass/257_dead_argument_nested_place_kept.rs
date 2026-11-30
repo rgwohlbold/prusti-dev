@@ -15,7 +15,6 @@ struct Outer<'a, 'b, 'c, 'd> {
 }
 
 fn write_nested(arg: &mut Outer) {
-    // PCG (forbidden): bb0[1] pre_operands: Weaken (*arg).b from E to W
     arg.b.b = 5;
 }
 

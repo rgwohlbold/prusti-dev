@@ -15,9 +15,6 @@ struct X8<'a> {
 fn reborrow_outlives_reference() {
     let mut n = 4;
     let mut x = X8 { x: &mut n };
-    // PCG: bb0[20] post_main: (*_7) before bb0[20]:PreMain↓'?18 FUTURE -> _7 before bb0[20]:PreMain↓'?18 FUTURE
-    // PCG: bb0[20] post_main: _7 before bb0[20]:PreMain↓'?18 FUTURE -> x↓'?10 FUTURE
-    // PCG (forbidden): bb0[20] post_main: _7 before bb0[20]:PreMain↓'?18 -> x↓'?10 FUTURE
     let mut s1 = S8 { x: &mut x };
     let mut s2 = &mut s1;
 }

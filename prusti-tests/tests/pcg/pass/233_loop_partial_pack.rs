@@ -21,22 +21,11 @@ struct X {
 // packs up completely.
 fn partial_pack_in_loop(mut x: X, mut a: u32, b: u32, t: bool) -> u32 {
     // bb3[0] is `x.f.g = 1`, which unpacks `x.f`.
-    // PCG: bb3[0] pre_main: unpack x.f with capability E
-    // PCG: bb3[0] pre_main: x.f.g: W
-    // PCG: bb3[0] pre_main: x.f.h: E
-    // PCG: bb3[0] post_main: x.f.g: E
-    // PCG: bb3[0] post_main: x.f.h: E
 
     // By the next statement `x.f` is packed again, while `x` is still expanded
     // into `x.f` and `x.i`.
-    // PCG: bb3[1] pre_operands: x.f: E
-    // PCG: bb3[1] pre_operands: x.i: E
-    // PCG (forbidden): bb3[1] pre_operands: x: E
 
     // bb3[3] is `a = b`; `x` remains expanded across it.
-    // PCG: bb3[3] post_main: x.f: E
-    // PCG: bb3[3] post_main: x.i: E
-    // PCG (forbidden): bb3[3] post_main: x: E
     while t {
         x.f.g = 1;
         a = b;

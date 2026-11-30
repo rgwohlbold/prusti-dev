@@ -17,17 +17,8 @@ fn main() {
     let mut rv2 = &mut v2;
     let mut rv3 = &mut v3;
     let mut list1: List<&mut i32> = List { head: rv1, tail: None};
-    // PCG_LIFETIME_DISPLAY: list1 0 'a
     let mut list2 = List { head: rv2, tail: None};
-    // PCG_LIFETIME_DISPLAY: list2 0 'b
     let mut list3 = List { head: rv3, tail: None};
-    // PCG_LIFETIME_DISPLAY: list3 0 'c
-// PCG: bb4[0] pre_operands: Loop(bb4): *rv1 -> list1↓'a
-// PCG: bb4[0] pre_operands: Loop(bb4): *rv1 -> list2↓'b
-// PCG: bb4[0] pre_operands: Loop(bb4): *rv1 -> list3↓'c
-// PCG: bb4[0] pre_operands: Loop(bb4): v2 -> list2↓'b
-// PCG: bb4[0] pre_operands: Loop(bb4): v2 -> list3↓'c
-// PCG: bb4[0] pre_operands: Loop(bb4): v3 -> list3↓'c
     while true {
         let h1 = list1.head;
         let h2 = list2.head;

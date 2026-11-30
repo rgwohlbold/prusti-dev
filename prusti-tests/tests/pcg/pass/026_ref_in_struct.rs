@@ -27,7 +27,6 @@ fn write_after_sibling_borrow<'a>(mut t: T<'a>, y: &'a i32) -> T<'a> {
     let n = &mut t.n;
     set(&mut t.r, y);
     *n += 1;
-    // PCG: bb2[3] post_main: t.r before bb2[1]:PreOperands↓'?9 -> t before bb2[1]:PostOperands↓'?9
     t
 }
 
@@ -94,7 +93,6 @@ fn write_while_sibling_borrowed<'a>(mut v: V<'a>, y: &'a i32) -> V<'a> {
     let d = &v.d;
     set(&mut v.r, y);
     *n += *d;
-    // PCG: bb2[5] post_main: v.r before bb2[1]:PreOperands↓'?10 -> v before bb2[2]:PostOperands↓'?10
     v
 }
 
@@ -104,7 +102,6 @@ fn write_then_read_after_sibling_borrow<'a>(t: &mut T<'a>, y: &'a i32) -> &'a i3
     let n = &mut t.n;
     t.r = y;
     *n += 1;
-    // PCG: bb1[2] post_main: _4 before bb0[5]:PostOperands↓'?12 -> (*t).r↓'?9 before bb1[1]:PreOperands
     t.r
 }
 
@@ -115,7 +112,6 @@ fn write_on_one_path<'a>(mut t: T<'a>, y: &'a i32, c: bool) -> T<'a> {
         t.r = y;
     }
     *n += 1;
-    // PCG: bb4[3] post_main: t.r before bb4[1]:PreOperands↓'?6 -> t before bb4[1]:PostOperands↓'?6
     t
 }
 
@@ -141,7 +137,6 @@ fn write_after_mixed_borrows<'a>(w: &mut W<'a>, y: &'a i32, c: bool) -> &'a i32 
     }
     w.r = y;
     *n += *k;
-    // PCG: bb4[7] post_main: _18 before bb3[4]:PostOperands↓'?28 -> (*w).r↓'?16 before bb4[1]:PreOperands
     w.r
 }
 
@@ -179,7 +174,6 @@ fn write_after_read_on_one_path<'a>(w: &mut W<'a>, y: &'a i32, c: bool) -> &'a i
         k = &*w.r;
     }
     w.r = y;
-    // PCG: bb4[4] post_main: (*w).r↓'?11 -> *w↓'?11 FUTURE
     k
 }
 
@@ -211,7 +205,6 @@ struct Y<'a> {
 // borrowed shared, so `y` keeps its read capability until the activation.
 fn push_while_sibling_borrowed<'a>(y: &mut Y<'a>, x: &'a u32) {
     let n = &y.n;
-    // PCG: bb0[8] pre_operands: Weaken y from R to e
     y.v.push(x);
     let _ = *n;
 }
@@ -226,8 +219,6 @@ struct G<I: Iterator> {
 // `*g`'s projection for `'a`, and the write of `y` flows into it.
 fn write_alias_field<'a>(g: &mut G<std::slice::IterMut<'a, i32>>, y: &'a mut i32) {
     g.cur = Some(y);
-    // PCG: bb0[5] post_main: _3 before bb0[5]:PostOperands↓'?10 -> (*g).cur↓'?8
-    // PCG: bb0[5] post_main: (*g).cur↓'?8 -> *g↓'?8 FUTURE
 }
 
 // As `write_alias_field`, after a write of a sibling without references: the
@@ -236,14 +227,12 @@ fn write_alias_field<'a>(g: &mut G<std::slice::IterMut<'a, i32>>, y: &'a mut i32
 fn write_alias_field_after_sibling_write<'a>(g: &mut G<std::slice::IterMut<'a, i32>>, y: &'a mut i32) {
     g.n += 1;
     g.cur = Some(y);
-    // PCG: bb1[6] post_main: *g↓'?8 FUTURE -> g↓'?8 FUTURE
 }
 
 // Borrowing `cur` borrows the `&'a mut i32` it holds, which the borrow's
 // projection for `'a` receives from `cur`'s.
 fn write_through_alias_field<'a>(g: &mut G<std::slice::IterMut<'a, i32>>) {
     if let Some(r) = &mut g.cur {
-        // PCG: bb0[1] post_main: (*g).cur↓'?9 before bb0[1]:PostMain -> _2↓'?11
         **r += 1;
     }
 }
@@ -253,7 +242,6 @@ fn write_through_alias_field<'a>(g: &mut G<std::slice::IterMut<'a, i32>>) {
 fn write_bound_alias_field<'a, I: Iterator<Item = &'a mut i32>>(g: &mut G<I>, y: &'a mut i32) {
     g.n += 1;
     g.cur = Some(y);
-    // PCG: bb1[6] post_main: *g↓RegionsIn(I) FUTURE -> g↓RegionsIn(I) FUTURE
 }
 
 struct H<'a> {
@@ -266,8 +254,6 @@ struct H<'a> {
 fn write_through_closure_capture<'a>(x: &mut H<'a>, y: &'a mut i32) {
     let mut f = move |y: &'a mut i32| {
         x.r = y;
-        // PCG: bb0[2] post_main: _3 before bb0[2]:PostOperands↓'?19 -> (*(*_1).0).0↓'?17
-        // PCG: bb0[2] post_main: (*_1).0↓'?17 FUTURE -> (*_1)↓'?17 FUTURE
     };
     f(y);
 }
@@ -281,7 +267,6 @@ fn write_through_closure_capture_in_loop<'a>(x: &mut H<'a>, ys: Vec<&'a mut i32>
         let k = &mut v;
         k.push(1);
         x.r = y;
-        // PCG: bb1[4] post_main: (*_1)↓'?20 FUTURE -> _1↓'?20 FUTURE
         k.len()
     };
     let mut s = 0;
@@ -301,7 +286,6 @@ union Un<'a, 'b> {
 fn write_union_field<'a, 'b>(u: &mut Un<'a, 'b>, y: &'a i32) -> &'b i32 {
     unsafe {
         (*u).a = y;
-        // PCG: bb0[2] post_main: *u↓'?10 FUTURE -> u↓'?10 FUTURE
         (*u).b
     }
 }

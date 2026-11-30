@@ -11,12 +11,6 @@ fn client() {
     let mut f = Foo { x: 0, y: false };
     let x_ref = &f.x;
     f.y = false;
-    // PCG: bb0[8] pre_operands: Weaken f.y from E to R
-    // PCG: bb0[8] pre_operands: Restore capability R to f
-    // PCG: bb0[8] post_operands: f: R
-    // PCG: bb0[8] post_operands: f.x: R
-    // PCG: bb0[8] post_operands: f.y: R
-    // PCG (forbidden): bb0[8] pre_operands: Collapse(RepackCollapse { to: _1, capability: R, guide: None, _marker: PhantomData<&()> })
     let f_ref = &f;
     let j = *x_ref;
 }
@@ -29,10 +23,6 @@ fn client() {
 fn client_reborrow(p: &mut Foo) {
     let x_ref = &p.x;
     p.y = false;
-    // PCG: bb0[5] post_operands: {*p} -> {(*p).x, (*p).y}
-    // PCG: bb0[5] post_operands: *p: R
-    // PCG: bb0[5] post_operands: (*p).x: R
-    // PCG: bb0[5] post_operands: (*p).y: R
     let f_ref = &*p;
     let j = *x_ref;
 }

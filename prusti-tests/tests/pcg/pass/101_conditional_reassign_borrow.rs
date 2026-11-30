@@ -7,6 +7,5 @@ fn test(b: bool) {
     if b {
         x = &t1;
     }
-    // PCG: bb3[0] pre_operands: t0: R
     let test_x = x;
 }

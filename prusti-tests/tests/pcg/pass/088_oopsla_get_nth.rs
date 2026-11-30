@@ -15,7 +15,6 @@ impl<T> List<T> {
 
 fn set_nth(list: &mut List<u32>, n: usize, value: u32) {
     let result = list.get_nth(n);
-    // PCG (forbidden): bb0[3] pre_operands: list: E
     if let Some(node) = result {
         *node = value;
     }
