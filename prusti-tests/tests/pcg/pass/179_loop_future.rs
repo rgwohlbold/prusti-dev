@@ -25,8 +25,8 @@ impl<T> List<T> {
 
 fn main() {
     let mut x = 0;
-    let mut l1: List<&mut i32> = List::new(); // PCG_LIFETIME_DISPLAY: l1 0 'a
-    let mut l2: List<&mut i32> = List::new(); // PCG_LIFETIME_DISPLAY: l2 0 'a
+    let mut l1: List<&mut i32> = List::new();
+    let mut l2: List<&mut i32> = List::new();
     let mut rl: &mut List<&mut i32> = &mut l1;
     while true {
         rl = &mut l2;

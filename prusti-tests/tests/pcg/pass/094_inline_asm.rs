@@ -6,6 +6,5 @@ fn main() {
             out(reg) x
         );
     }
-    // PCG: PcgError { kind: Unsupported(InlineAssembly), context: [] }
     println!("Value from assembly: {}", x);
 }

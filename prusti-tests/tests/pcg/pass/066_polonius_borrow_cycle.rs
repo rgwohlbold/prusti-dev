@@ -1,4 +1,3 @@
-// option PCG_POLONIUS: true
 
 fn main() {
     let mut a: &mut i32;

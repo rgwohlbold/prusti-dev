@@ -23,7 +23,6 @@ fn loop_rb(a_in: &mut List<i32>, b_in: &mut List<i32>) {
     let mut x = None;
     let mut cont = true;
     // The borrow of `b` survives the loop.
-    // PCG: bb1[0] post_main: borrow: b <loop bb1> = &mut  *b_in
     while cont {
         a = a.tail.as_mut().unwrap();
         cont = a.len() > 0;

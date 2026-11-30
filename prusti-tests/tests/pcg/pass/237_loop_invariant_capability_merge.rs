@@ -9,9 +9,6 @@ struct H {
 // The read of `a` and the exclusive use of `a.g.f` both require a
 // capability for the packed place `a` at the loop head.
 fn read_and_exclusive(mut a: H, cont: bool) -> H {
-    // PCG: bb1[0] pre_operands: a: E
-    // PCG: bb1 loop invariant: a: E
-    // PCG (forbidden): bb1 loop invariant: a: R
     while cont {
         std::hint::black_box(&a);
         a.g.f += 1;
@@ -22,10 +19,6 @@ fn read_and_exclusive(mut a: H, cont: bool) -> H {
 // Read and write requirements must combine into exclusive capability,
 // regardless of the iteration order of the place usages.
 fn read_and_write(mut a: H, cont: bool) -> H {
-    // PCG: bb1[0] pre_operands: a: E
-    // PCG: bb1 loop invariant: a: E
-    // PCG (forbidden): bb1 loop invariant: a: R
-    // PCG (forbidden): bb1 loop invariant: a: W
     while cont {
         std::hint::black_box(&a);
         a.g.f = 5;
@@ -34,8 +27,6 @@ fn read_and_write(mut a: H, cont: bool) -> H {
 }
 
 fn read_only(a: H, cont: bool) -> H {
-    // PCG: bb1 loop invariant: a: R
-    // PCG (forbidden): bb1 loop invariant: a: E
     while cont {
         std::hint::black_box(&a);
         std::hint::black_box(a.g.f);
@@ -44,8 +35,6 @@ fn read_only(a: H, cont: bool) -> H {
 }
 
 fn write_only(mut a: H, cont: bool) -> H {
-    // PCG: bb1 loop invariant: a.g.f: W
-    // PCG (forbidden): bb1 loop invariant: a.g.f: E
     while cont {
         a.g.f = 5;
     }

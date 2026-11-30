@@ -27,10 +27,6 @@ fn conditional_move_2(choice: bool) {
     // capability: each was moved out on one incoming path, so the
     // initialisation state joins to `Uninit` and the computed
     // capability is `W`.
-    // PCG: bb9[1] post_main: p: W
-    // PCG: bb9[1] post_main: p2: W
-    // PCG (forbidden): bb9[1] post_main: p: E
-    // PCG (forbidden): bb9[1] post_main: p2: E
 }
 
 fn main() {

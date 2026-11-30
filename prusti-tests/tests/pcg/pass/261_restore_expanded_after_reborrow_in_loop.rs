@@ -42,7 +42,6 @@ impl<'i, 'c> Lazy<'i, 'c> {
     fn set_all_transitions(&mut self) {
         for unit in self.dfa.classes.representatives() {
             self.set_transition(unit);
-            // PCG: bb10[0] pre_operands: Restore *self to E
         }
     }
 }

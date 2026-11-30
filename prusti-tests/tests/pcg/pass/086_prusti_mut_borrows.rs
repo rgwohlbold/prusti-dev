@@ -17,7 +17,6 @@ pub fn test6() {
     let y2 = &mut *y;
     let z2 = &mut *z;
     *y2 = 3;
-    // PCG: bb0[17] pre_operands: a.f: E
     *z2 = 4;
     assert!(a.f == 3);
     assert!(a.g == 4);

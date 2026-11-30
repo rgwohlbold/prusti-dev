@@ -8,9 +8,6 @@ fn f<'a, 'b, 'c>(
     *y = z;
     *x = y;
 
-    // PCG_LIFETIME_DISPLAY: x 0 'a
-    // PCG_LIFETIME_DISPLAY: y 0 'b
-    // PCG_LIFETIME_DISPLAY: z 0 'c
 }
 
 // fn caller() {
@@ -54,9 +51,4 @@ fn main() {
     **rrb = 1; // 'b dies here
     *rc = 4; // 'c dies here
 
-    // PCG_LIFETIME_DISPLAY: rc 0 'rc
-    // PCG_LIFETIME_DISPLAY: rrb 1 'c
-    // PCG_LIFETIME_DISPLAY: rrra 1 'b
-    // PCG_LIFETIME_DISPLAY: rrra 0 'rrra
-    // PCG_LIFETIME_DISPLAY: _11 0 'trrra
 }

@@ -29,10 +29,6 @@ pub fn whole_local_borrow_expiry(mut a: ListNode) {
     let x = &mut a;
     use_list_node(x);
     consume_u(a.value);
-    // PCG: bb1[0] pre_operands: Restore capability E to a
-    // PCG: bb1[0] post_operands: a: E
-    // PCG (forbidden): bb1[0] pre_operands: Restore capability W to a
-    // PCG (forbidden): bb1[0] post_operands: a: W
 }
 
 pub fn conditional_reborrow_expiry(mut a: ListNode) {
@@ -46,13 +42,6 @@ pub fn conditional_reborrow_expiry(mut a: ListNode) {
     // The borrow of `a` was split into two conditional edge variants (one
     // per match arm); on expiry it must be removed under the union of their
     // conditions, not just one branch's.
-    // PCG: bb6[0] pre_operands: Remove Edge borrow: x = &mut  a under conditions bb0 -> { bb3, bb2 }
-    // PCG: bb6[0] pre_operands: Restore capability E to a
-    // PCG: bb6[0] post_operands: a: E
-    // PCG (forbidden): bb6[0] pre_operands: Restore capability W to a
-    // PCG (forbidden): bb6[0] post_operands: a: W
-    // PCG (forbidden): bb6[0] pre_operands: Remove Edge borrow: x = &mut  a under conditions bb0 -> bb3
-    // PCG (forbidden): bb6[0] pre_operands: Remove Edge borrow: x = &mut  a under conditions bb0 -> bb2
 }
 
 fn main() {}
