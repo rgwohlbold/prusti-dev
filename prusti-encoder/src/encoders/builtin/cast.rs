@@ -459,7 +459,12 @@ impl TaskEncoder for MirBuiltinCastEnc {
                         let undo_value =
                             vcx.mk_eq_expr(vcx.mk_old_expr(v_snap), value_cast(u_snap));
 
-                        // Names the operand's keys by the result's.
+                        // Names the operand's keys by the result's. It inverts
+                        // `cast` only on the values that `unsize` states it for:
+                        // `cast` is injective on valid references, but not on
+                        // every snapshot (e.g. `metadata_cast(_, [T; N], [T])`
+                        // ignores the metadata), so an inverse axiom for all
+                        // snapshots would be inconsistent.
                         let uncast_idn = FunctionIdn::new(
                             vir::vir_format_identifier!(
                                 vcx,
@@ -470,16 +475,6 @@ impl TaskEncoder for MirBuiltinCastEnc {
                             (res_ty_snap, params.ty_args(), params.const_args()),
                             op_ty_snap,
                         );
-                        let k_decl = vcx.mk_local_decl("k", op_ty_snap);
-                        let k_ex = vcx.mk_local_ex(k_decl);
-                        let casted = cast_idn.call()(k_ex, params.ty_exprs(), params.const_exprs());
-                        let uncasted =
-                            uncast_idn.call()(casted, params.ty_exprs(), params.const_exprs());
-                        let inverse = vir::expr! { vcx;
-                            forall [k_decl], ..[params.ty_decls()], ..[params.const_decls()]
-                                :: { [casted] }
-                                ([uncasted]) == ([k_ex])
-                        };
                         let uncast_domain = vcx.mk_domain(
                             vir::vir_format_identifier!(
                                 vcx,
@@ -488,34 +483,29 @@ impl TaskEncoder for MirBuiltinCastEnc {
                                 result_ty.name()
                             ),
                             &[],
-                            vcx.alloc_slice(&[vcx.mk_domain_axiom(
-                                vir::vir_format_identifier!(
-                                    vcx,
-                                    "uncast_unsize_{}_to_{}",
-                                    operand_ty.name(),
-                                    result_ty.name()
-                                ),
-                                inverse,
-                            )]),
+                            &[],
                             vcx.alloc_slice(&[vcx.mk_domain_function(uncast_idn, false, None)]),
                             None,
                         );
+                        let cast = |snap: vir::ExprCSnap<'vir>| {
+                            cast_idn.call()(snap, params.ty_exprs(), params.const_exprs())
+                        };
+                        let uncast = |snap: vir::ExprCSnap<'vir>| {
+                            uncast_idn.call()(snap, params.ty_exprs(), params.const_exprs())
+                        };
+                        // `uncast` inverts `cast` on the reference and on its
+                        // contents, which are valid values.
+                        let mut unsize_inverse = vec![vcx.mk_eq_expr(uncast(cast(src_ex)), src_ex)];
                         // The contents survive the coercion and its undo.
                         let mut unsize_contents = Vec::new();
                         let mut undo_contents = Vec::new();
                         for p in u_nodes.positions() {
                             let u_deep = u_nodes.deep_snap_at(src_ex.upcast_ty(), &[p]);
                             let v_deep = v_nodes.deep_snap_at(cast_ex.upcast_ty(), &[p]);
-                            let cast_old = cast_idn.call()(
-                                vcx.mk_old_expr(u_deep).downcast_ty(),
-                                params.ty_exprs(),
-                                params.const_exprs(),
-                            );
-                            let uncast_old = uncast_idn.call()(
-                                vcx.mk_old_expr(v_deep).downcast_ty(),
-                                params.ty_exprs(),
-                                params.const_exprs(),
-                            );
+                            let u_old = vcx.mk_old_expr(u_deep).downcast_ty();
+                            let cast_old = cast(u_old);
+                            let uncast_old = uncast(vcx.mk_old_expr(v_deep).downcast_ty());
+                            unsize_inverse.push(vcx.mk_eq_expr(uncast(cast_old), u_old));
                             unsize_contents.push(vcx.mk_eq_expr(v_deep, cast_old.upcast_ty()));
                             undo_contents.push(vcx.mk_eq_expr(u_deep, uncast_old.upcast_ty()));
                         }
@@ -548,6 +538,7 @@ impl TaskEncoder for MirBuiltinCastEnc {
                                     v_preds.as_slice(),
                                     &[unsize_value],
                                     unsize_contents.as_slice(),
+                                    unsize_inverse.as_slice(),
                                 ]
                                 .concat(),
                             ),
