@@ -60,12 +60,12 @@ fn existing_expansions(pair: &mut Pair, run: bool) {
     // PCG: bb1[0] pre_operands: pair: R
     // PCG: bb1[0] pre_operands: {pair} -> {*pair}
     // PCG: bb1[0] pre_operands: {*pair} -> {(*pair).first, (*pair).second}
-    // ~PCG: bb0 -> bb1: Add Edge {pair} -> {*pair}
-    // ~PCG: bb0 -> bb1: Add Edge {*pair} -> {(*pair).first, (*pair).second}
-    // ~PCG: bb5 -> bb1: Add Edge {pair} -> {*pair}
-    // ~PCG: bb5 -> bb1: Add Edge {*pair} -> {(*pair).first, (*pair).second}
-    // ~PCG: bb5 -> bb1: Add Edge {pair} -> {*pair} under conditions bb2 -> bb3
-    // ~PCG: bb5 -> bb1: Add Edge {*pair} -> {(*pair).first, (*pair).second} under conditions bb2 -> bb3
+    // PCG (forbidden): bb0 -> bb1: Add Edge {pair} -> {*pair}
+    // PCG (forbidden): bb0 -> bb1: Add Edge {*pair} -> {(*pair).first, (*pair).second}
+    // PCG (forbidden): bb5 -> bb1: Add Edge {pair} -> {*pair}
+    // PCG (forbidden): bb5 -> bb1: Add Edge {*pair} -> {(*pair).first, (*pair).second}
+    // PCG (forbidden): bb5 -> bb1: Add Edge {pair} -> {*pair} under conditions bb2 -> bb3
+    // PCG (forbidden): bb5 -> bb1: Add Edge {*pair} -> {(*pair).first, (*pair).second} under conditions bb2 -> bb3
     let hold = &pair.first;
     while run {
         std::hint::black_box(hold);

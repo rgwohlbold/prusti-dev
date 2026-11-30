@@ -33,8 +33,8 @@ fn id<T>(x: T) -> T {
 fn id_pair<'a, 'b>(x: (&'a mut i32, &'b mut i32)) -> (&'a mut i32, &'b mut i32) {
     // PCG: bb0[2] post_main: Add Edge call id at bb0[2]: _2 before bb0[2]:PostOperands↓'?10 before bb0[2]:PostMain -> RETURN↓'?6
     // PCG: bb0[2] post_main: Add Edge call id at bb0[2]: _2 before bb0[2]:PostOperands↓'?11 before bb0[2]:PostMain -> RETURN↓'?7
-    // ~PCG: bb0[2] post_main: Add Edge call id at bb0[2]: _2 before bb0[2]:PostOperands↓'?10 before bb0[2]:PostMain -> RETURN↓'?7
-    // ~PCG: bb0[2] post_main: Add Edge call id at bb0[2]: _2 before bb0[2]:PostOperands↓'?11 before bb0[2]:PostMain -> RETURN↓'?6
+    // PCG (forbidden): bb0[2] post_main: Add Edge call id at bb0[2]: _2 before bb0[2]:PostOperands↓'?10 before bb0[2]:PostMain -> RETURN↓'?7
+    // PCG (forbidden): bb0[2] post_main: Add Edge call id at bb0[2]: _2 before bb0[2]:PostOperands↓'?11 before bb0[2]:PostMain -> RETURN↓'?6
     id(x)
 }
 
@@ -46,8 +46,8 @@ fn first<'a, 'b>(x: &'a u32, _y: std::cell::Cell<&'b u32>) -> &'a u32 {
 // alone would allow it, since `Cell` forces both to `'c` at this call.
 fn first_with_cell<'c>(x: &'c u32, y: std::cell::Cell<&'c u32>) -> &'c u32 {
     // PCG: bb0[5] post_main: Add Edge call first at bb0[5]: _4 before bb0[5]:PostOperands↓'?9 before bb0[5]:PostMain -> _3↓'?8
-    // ~PCG: bb0[5] post_main: Add Edge call first at bb0[5]: _5 before bb0[5]:PostOperands↓'?10 before bb0[5]:PostMain -> _3↓'?8
-    // ~PCG: bb0[5] post_main: Add Edge call first at bb0[5]: [_4 before bb0[5]:PostOperands↓'?9 before bb0[5]:PostMain, _5 before bb0[5]:PostOperands↓'?10 before bb0[5]:PostMain] -> [_3↓'?8]
+    // PCG (forbidden): bb0[5] post_main: Add Edge call first at bb0[5]: _5 before bb0[5]:PostOperands↓'?10 before bb0[5]:PostMain -> _3↓'?8
+    // PCG (forbidden): bb0[5] post_main: Add Edge call first at bb0[5]: [_4 before bb0[5]:PostOperands↓'?9 before bb0[5]:PostMain, _5 before bb0[5]:PostOperands↓'?10 before bb0[5]:PostMain] -> [_3↓'?8]
     first(x, y)
 }
 

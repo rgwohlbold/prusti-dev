@@ -8,9 +8,9 @@ struct Number<A, B, C> {
 }
 
 fn write_nested<A, B, C, D>(arg: &mut Number<A, Number<B, i32, C>, D>) {
-    // ~PCG: bb0[1] pre_operands: Weaken (*arg).b.a from E to W
-    // ~PCG: bb0[1] pre_operands: Weaken (*arg).b.b from E to W
-    // ~PCG: bb0[1] pre_operands: Weaken (*arg).b.c from E to W
+    // PCG (forbidden): bb0[1] pre_operands: Weaken (*arg).b.a from E to W
+    // PCG (forbidden): bb0[1] pre_operands: Weaken (*arg).b.b from E to W
+    // PCG (forbidden): bb0[1] pre_operands: Weaken (*arg).b.c from E to W
     arg.b.b = 5;
 }
 

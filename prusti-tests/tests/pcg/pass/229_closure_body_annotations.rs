@@ -6,11 +6,11 @@
 fn outer(v: &mut Vec<i32>) {
     let x = &mut v[0];
     // PCG: bb0[0] post_main: x: W
-    // ~PCG: bb0[0] post_main: z: W
+    // PCG (forbidden): bb0[0] post_main: z: W
     let f = |y: &mut i32| {
         let z = &mut *y;
         // PCG: bb0[0] post_main: z: W
-        // ~PCG: bb0[0] post_main: x: W
+        // PCG (forbidden): bb0[0] post_main: x: W
         *z += 1;
     };
     f(x);

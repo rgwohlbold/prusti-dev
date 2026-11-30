@@ -44,7 +44,7 @@ fn passes_nested(x: &mut &mut u32, cont: bool) {
     // PCG: bb1 loop invariant: x: R
     // PCG: bb1 loop invariant: x↓'?5: E
     // PCG: bb1 loop invariant: x↓'?6: E
-    // ~PCG: bb1 loop invariant: x↓'?6: R
+    // PCG (forbidden): bb1 loop invariant: x↓'?6: R
     while cont {
         inc(x);
     }
@@ -58,7 +58,7 @@ fn fresh<'b>() -> &'b mut u32 {
 fn assigns_behind(x: &mut R<'_>, cont: bool) {
     // PCG: bb1 loop invariant: x↓'?7: W
     // PCG: bb1 loop invariant: x↓'?8: W
-    // ~PCG: bb1 loop invariant: x↓'?8: R
+    // PCG (forbidden): bb1 loop invariant: x↓'?8: R
     while cont {
         x.r = fresh();
     }
@@ -95,7 +95,7 @@ fn reads_whole(s: R<'_>, cont: bool) {
 // referent.
 fn reassigns(mut x: &mut u32, cont: bool) {
     // PCG: bb1 loop invariant: x: E
-    // ~PCG: bb1 loop invariant: x: R
+    // PCG (forbidden): bb1 loop invariant: x: R
     while cont {
         *x += 1;
         x = fresh();
@@ -107,7 +107,7 @@ fn reassigns(mut x: &mut u32, cont: bool) {
 fn writes_and_reads_behind(x: &mut &mut u32, cont: bool) {
     // PCG: bb1 loop invariant: x↓'?7: R
     // PCG: bb1 loop invariant: x↓'?8: E
-    // ~PCG: bb1 loop invariant: x↓'?8: W
+    // PCG (forbidden): bb1 loop invariant: x↓'?8: W
     while cont {
         std::hint::black_box(&*x);
         **x = 1;
@@ -119,7 +119,7 @@ fn writes_and_reads_behind(x: &mut &mut u32, cont: bool) {
 fn writes_and_reads_whole(x: &mut u32, cont: bool) {
     // PCG: bb1 loop invariant: x: R
     // PCG: bb1 loop invariant: x↓'?6: E
-    // ~PCG: bb1 loop invariant: x↓'?6: W
+    // PCG (forbidden): bb1 loop invariant: x↓'?6: W
     while cont {
         *x = 1;
         std::hint::black_box(&x);

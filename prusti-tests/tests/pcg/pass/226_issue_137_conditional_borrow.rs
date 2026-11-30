@@ -29,8 +29,8 @@ fn conditional_move_2(choice: bool) {
     // capability is `W`.
     // PCG: bb9[1] post_main: p: W
     // PCG: bb9[1] post_main: p2: W
-    // ~PCG: bb9[1] post_main: p: E
-    // ~PCG: bb9[1] post_main: p2: E
+    // PCG (forbidden): bb9[1] post_main: p: E
+    // PCG (forbidden): bb9[1] post_main: p2: E
 }
 
 fn main() {

@@ -17,7 +17,7 @@ fn aggregate_into_expanded_place() {
     // PCG: bb0[10] pre_operands: Unlabel lifetime projection foo↓'?5 FUTURE
     // PCG: bb0[10] pre_operands: Unlabel lifetime projection foo before bb0[10]:PreOperands↓'?5 before bb0[9]:PreMain
     // PCG: bb0[10] pre_operands: Remove Edge aggregate {_3 before bb0[6]:PostOperands↓'?6} -> foo before bb0[10]:PreOperands↓'?5
-    // ~PCG: bb0[10] pre_operands: Remove Edge aggregate {_3 before bb0[6]:PostOperands↓'?6} -> foo↓'?5
+    // PCG (forbidden): bb0[10] pre_operands: Remove Edge aggregate {_3 before bb0[6]:PostOperands↓'?6} -> foo↓'?5
 }
 
 // Dereferencing `y` labels its own lifetime projection, which `*y` has no
