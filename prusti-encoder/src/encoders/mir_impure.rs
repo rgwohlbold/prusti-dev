@@ -1162,11 +1162,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 
     /// Handles the edge under its condition, also for the parts of the
     /// footprint it adds. A `footprint` is given in a package script.
+    /// `after` is the graph after the analysis's actions, `None` in an
+    /// unblock graph.
+    #[allow(clippy::too_many_arguments)]
     fn pcs_handle_edge(
         &mut self,
         borrows_state: &BorrowsState<'_, 'vir>,
         edge: &BorrowPcgEdge<'vir>,
         edge_action: EdgeAction,
+        after: Option<&BorrowsGraph<'vir>>,
         edge_to_loop: bool,
         to_skip: &mut Vec<mir::BasicBlock>,
         mut footprint: Option<&mut Footprint<'_, 'vir>>,
@@ -1183,6 +1187,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 borrows_state,
                 edge,
                 edge_action,
+                after,
                 edge_to_loop,
                 to_skip,
                 footprint.as_deref_mut(),
@@ -3054,11 +3059,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pcs_handle_edge_conditionless(
         &mut self,
         borrows_state: &BorrowsState<'_, 'vir>,
         edge: &BorrowPcgEdge<'vir>,
         edge_action: EdgeAction,
+        after: Option<&BorrowsGraph<'vir>>,
         edge_to_loop: bool,
         to_skip: &mut Vec<mir::BasicBlock>,
         mut footprint: Option<&mut Footprint<'_, 'vir>>,
@@ -3296,13 +3303,25 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 }
             }
             // Adding an expansion of a lifetime projection unfolds it into its
-            // parts. Removing one folds it again only if its base is the latest
-            // version, which the removal makes a leaf; the removal of an earlier
-            // version's expansion only forgets it. The base's place may have
+            // parts, and removing one folds the base again: the latest version,
+            // or an earlier one that the analysis packs while its later version
+            // still blocks it (e.g. after an overwrite), since a package gives
+            // it back. An unblock graph folds an earlier version through an
+            // aggregate edge that it adds instead. The base's place may have
             // ended, e.g. `*x` when `x` is put back together.
             BorrowPcgEdgeKind::BorrowPcgExpansion(expansion)
                 if let PcgNode::LifetimeProjection(base) = expansion.base()
-                    && (edge_action.is_add() || base.label().is_none()) =>
+                    && (edge_action.is_add()
+                        || base.label().is_none()
+                        || base.label() != Some(LifetimeProjectionLabel::Future)
+                            && after.is_some_and(|after| {
+                                after.edges().any(|edge| {
+                                    edge.blocked_nodes(self.pcg_ctxt()).any(|node| {
+                                        matches!(node, PcgNode::LifetimeProjection(node)
+                                            if local_node(node) == Some(base))
+                                    })
+                                })
+                            })) =>
             {
                 let children = expansion
                     .expansion()
@@ -3488,7 +3507,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 BorrowPcgUnblockAction::RemoveEdge(_) => EdgeAction::Remove,
                 BorrowPcgUnblockAction::AddEdge(..) => EdgeAction::Add,
             };
-            self.pcs_handle_edge(state, action.edge(), edge_action, false, &mut to_skip, None)?;
+            self.pcs_handle_edge(
+                state,
+                action.edge(),
+                edge_action,
+                None,
+                false,
+                &mut to_skip,
+                None,
+            )?;
         }
         Ok(())
     }
@@ -3509,6 +3536,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 borrows_state,
                 action.edge(),
                 edge_action,
+                None,
                 false,
                 &mut to_skip,
                 Some(footprint),
@@ -3635,10 +3663,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         )
     }
 
+    /// Encodes the analysis's `actions` in `pcg`, which they turn into `after`.
     fn pcg_actions(
         &mut self,
         pcg: &Pcg<'_, 'vir>,
         actions: &PcgActions<'vir>,
+        after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, (), E> {
         self.phase_renames.clear();
@@ -3647,7 +3677,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         self.phase_unfolded.clear();
         for i in self.fold_order(&actions)? {
             match actions[i] {
-                PcgAction::Borrow(action) => self.borrow_action(pcg, action, edge_to_loop)?,
+                PcgAction::Borrow(action) => {
+                    self.borrow_action(pcg, action, after, edge_to_loop)?
+                }
                 PcgAction::Owned(action) => self.pcg_repack(action.kind())?,
             }
         }
@@ -3771,8 +3803,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         } else {
             Ok(())
         };
-        let result = unproduced
-            .and_then(|()| self.pcg_actions(&cfpcs.states[phase], &cfpcs.actions(phase), false));
+        let result = unproduced.and_then(|()| {
+            let pcg = &cfpcs.states[phase];
+            self.pcg_actions(pcg, &cfpcs.actions(phase), pcg.borrow_pcg().graph(), false)
+        });
         self.phase_start = None;
         self.current_fpcs = Some(current_fpcs);
         // The effects are encoded right after the `PreOperands` and `PreMain`
@@ -3794,6 +3828,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         &mut self,
         pcg: &Pcg<'_, 'vir>,
         action: &BorrowPcgAction<'vir>,
+        after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, (), E> {
         let mut to_skip = Vec::new();
@@ -3832,6 +3867,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 pcg.borrow_pcg(),
                 edge,
                 EdgeAction::Remove,
+                Some(after),
                 edge_to_loop,
                 &mut to_skip,
                 None,
@@ -3845,6 +3881,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 pcg.borrow_pcg(),
                 edge,
                 EdgeAction::Add,
+                Some(after),
                 edge_to_loop,
                 &mut to_skip,
                 None,
@@ -4002,7 +4039,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         self.phase_start = Some((post_main.clone(), label));
         let edge_to_loop = self.loop_head_of(succ.block()).is_some();
         self.indirect_predicate_state.enter_edge();
-        let result = self.pcg_actions(post_main, succ.actions(), edge_to_loop);
+        let result = self.pcg_actions(post_main, succ.actions(), succ.entry_graph(), edge_to_loop);
         self.phase_start = None;
         self.indirect_predicate_state
             .leave_edge(self.current_block.unwrap(), succ.block());
