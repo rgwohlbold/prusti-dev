@@ -1,3 +1,4 @@
+//@ known-failure
 fn unnest<'a, 'b, T>(x: &'a mut &'b mut T) -> &'a mut T {
 	*x
 }

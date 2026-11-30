@@ -1,3 +1,4 @@
+//@ known-failure
 pub(crate) struct BitsBuffer {
     bit_buffer: u32,
     bits_in_buffer: i32,

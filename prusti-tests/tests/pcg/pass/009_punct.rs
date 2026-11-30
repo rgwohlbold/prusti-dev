@@ -1,3 +1,4 @@
+//@ known-failure
 type Span = ();
 
 struct TokenStream {

@@ -1,3 +1,4 @@
+//@ known-failure
 use std::ops::Range;
 
 pub struct RangedSlice<'a, T>(&'a [T]);

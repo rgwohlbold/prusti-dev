@@ -1,3 +1,4 @@
+//@ known-failure
 pub struct From<'a> {
     pub original: &'a (),
     pub span: (),

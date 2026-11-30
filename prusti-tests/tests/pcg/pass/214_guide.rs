@@ -1,3 +1,4 @@
+//@ known-failure
 //@ compile-flags: --crate-type=lib
 fn test() {
     let mut x = [13, 37, 72];

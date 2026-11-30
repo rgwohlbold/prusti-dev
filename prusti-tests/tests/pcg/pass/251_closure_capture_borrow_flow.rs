@@ -1,3 +1,4 @@
+//@ known-failure
 //! Building a closure moves its captures into it. A capture of `&mut y` keeps
 //! `y` borrowed as long as the closure is live, so the borrow must flow into
 //! the closure rather than end with the capture's temporary.

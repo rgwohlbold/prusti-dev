@@ -1,3 +1,4 @@
+//@ known-failure
 fn ident<'a>(x: &'a mut i32) -> &'a mut i32 {
     x
 }

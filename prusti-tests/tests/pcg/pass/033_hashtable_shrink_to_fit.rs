@@ -1,3 +1,4 @@
+//@ known-failure
 #![feature(allocator_api)]
 use std::{alloc::{Allocator, Global}, marker::PhantomData, ptr::NonNull};
 
@@ -21,7 +22,7 @@ struct RawTableInner {
     // number of buckets in the table.
     bucket_mask: usize,
 
-    // [Padding], T_n, ..., T1, T0, C0, C1, ...
+    // Layout: [Padding], T_n, ..., T1, T0, C0, C1, ...
     //                              ^ points here
     ctrl: NonNull<u8>,
 

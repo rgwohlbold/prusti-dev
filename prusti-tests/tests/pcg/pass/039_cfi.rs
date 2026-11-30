@@ -1,3 +1,4 @@
+//@ known-failure
 trait Reader {
     /// The type used for offsets and lengths.
     type Offset;

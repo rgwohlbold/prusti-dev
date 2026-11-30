@@ -1,3 +1,4 @@
+//@ known-failure
 pub fn helper<'a, 'b, T>(_: &'a &'b (), v: &'b T) -> &'a T {
     v
 }

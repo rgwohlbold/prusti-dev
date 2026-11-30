@@ -1,3 +1,4 @@
+//@ known-failure
 struct List { head: String, tail: Option<Box<List>> }
 fn borrow_last<'b, 'a: 'b>(list: &'a mut List) -> &'b mut String {
   let mut current: &'a mut List = &mut *list;

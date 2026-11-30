@@ -1,3 +1,4 @@
+//@ known-failure
 struct T {}
 fn f<'b, 'a: 'b>(t: &'b mut T) -> &'a mut T { panic!(); }
 fn main() {

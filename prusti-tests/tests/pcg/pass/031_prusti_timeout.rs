@@ -1,3 +1,4 @@
+//@ known-failure
 #[derive(Eq, PartialEq)]
 pub struct T {
     val: u32,

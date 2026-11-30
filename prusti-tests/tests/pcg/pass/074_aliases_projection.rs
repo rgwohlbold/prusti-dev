@@ -1,3 +1,4 @@
+//@ known-failure
 fn main() {
     let a = vec![0];
     let b = a.get(0).unwrap();

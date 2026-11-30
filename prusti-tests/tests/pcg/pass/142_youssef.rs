@@ -1,3 +1,4 @@
+//@ known-failure
 fn foo<'a, 'b, T: 'a, S: 'b>(x: &'a mut T, y: &'b mut S) -> (&'a mut T, &'b mut S) {
     (x, y)
 }

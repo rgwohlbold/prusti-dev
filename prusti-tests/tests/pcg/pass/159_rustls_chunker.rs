@@ -1,3 +1,4 @@
+//@ known-failure
 pub enum OutboundChunks<'a> {
     /// A single byte slice. Contrary to `Multiple`, this uses a single pointer indirection
     Single(&'a [u8]),

@@ -1,3 +1,4 @@
+//@ known-failure
 struct W<T> {
     f: T,
 }

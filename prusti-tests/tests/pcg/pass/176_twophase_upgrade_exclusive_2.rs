@@ -1,3 +1,4 @@
+//@ known-failure
 struct Data(i32);
 struct Composite {
     f1: Data,

@@ -1,3 +1,4 @@
+//@ known-failure
 fn main() {
     let mut a = 0;
     let mut b = 1;

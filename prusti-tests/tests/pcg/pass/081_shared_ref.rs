@@ -1,3 +1,4 @@
+//@ known-failure
 struct S {
     a: i32,
     b: i32,

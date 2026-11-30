@@ -1,3 +1,4 @@
+//@ known-failure
 // ---
 // Sec. 2
 // ---

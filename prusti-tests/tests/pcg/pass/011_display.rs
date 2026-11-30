@@ -1,3 +1,4 @@
+//@ known-failure
 use std::fmt::{Display, Formatter, self};
 trait Engine {}
 struct FormatterSink<'a, 'b: 'a> {

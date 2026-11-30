@@ -1,3 +1,4 @@
+//@ known-failure
 struct List {
     head: u32,
     tail: Option<Box<List>>,

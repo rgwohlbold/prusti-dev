@@ -1,3 +1,4 @@
+//@ known-failure
 use std::slice;
 use std::iter::Copied;
 

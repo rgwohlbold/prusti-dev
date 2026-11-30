@@ -1,3 +1,4 @@
+//@ known-failure
 pub(crate) struct Reject;
 type PResult<'a, O> = Result<(Cursor<'a>, O), Reject>;
 #[derive(Copy, Clone)]

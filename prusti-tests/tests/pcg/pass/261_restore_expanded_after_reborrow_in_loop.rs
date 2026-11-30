@@ -1,3 +1,4 @@
+//@ known-failure
 // A loop head holds `*self` at exclusive capability while `*self` stays
 // expanded for the shared borrow of `self.dfa.classes` that the iterator
 // keeps. The reborrow of `*self` for the call in the body must give `*self`

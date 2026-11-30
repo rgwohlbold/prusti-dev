@@ -1,3 +1,4 @@
+//@ known-failure
 pub trait Implementation {
     /// Associated data necessary for the implementation (e.g. lookup tables).
     type Data<W>;

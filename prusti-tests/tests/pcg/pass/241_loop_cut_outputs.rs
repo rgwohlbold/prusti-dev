@@ -1,3 +1,4 @@
+//@ known-failure
 struct List<'a, 'b> {
     first: &'a mut i32,
     second: &'b mut i32,

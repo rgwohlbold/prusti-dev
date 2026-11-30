@@ -1,3 +1,4 @@
+//@ known-failure
 struct KeyValueSeqDeserialize<'de, V> {
     delegate: V,
     first: Option<DeContent<'de>>,

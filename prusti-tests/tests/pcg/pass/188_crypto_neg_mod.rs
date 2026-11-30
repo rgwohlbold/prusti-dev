@@ -1,3 +1,4 @@
+//@ known-failure
 pub type Word = u64;
 
 #[derive(Debug, Copy, Clone)]

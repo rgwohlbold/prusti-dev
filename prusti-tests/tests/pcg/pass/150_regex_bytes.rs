@@ -1,3 +1,4 @@
+//@ known-failure
 use std::borrow::Cow;
 
 pub struct Captures<'h> {

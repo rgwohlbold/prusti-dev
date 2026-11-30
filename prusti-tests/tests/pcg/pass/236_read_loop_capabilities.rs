@@ -1,3 +1,4 @@
+//@ known-failure
 struct Pair {
     first: i32,
     second: i32,

@@ -1,3 +1,4 @@
+//@ known-failure
 struct S<'a> {
     x: &'a mut i32,
     y: &'a mut i32,

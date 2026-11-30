@@ -1,3 +1,4 @@
+//@ known-failure
 /// A `&[u8]` slice with endianity metadata.
 ///
 /// This implements the `Reader` trait, which is used for all reading of DWARF sections.

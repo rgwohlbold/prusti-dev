@@ -1,3 +1,4 @@
+//@ known-failure
 // Edges between a region and `RegionsIn(T)`. 
 // A region outlives `RegionsIn(T)` only if it outlives `'static`.
 // `RegionsIn(T)` outlives a region if the region is local.

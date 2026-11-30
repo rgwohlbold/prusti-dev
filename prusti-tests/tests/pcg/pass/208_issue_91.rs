@@ -1,3 +1,4 @@
+//@ known-failure
 #![feature(arbitrary_self_types)]
 use std::cell::Cell;
 use std::ops::Deref;

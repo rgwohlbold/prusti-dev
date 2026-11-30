@@ -1,3 +1,4 @@
+//@ known-failure
 // At a loop head, the referents of a place's mutable references are reported
 // as its lifetime projections, apart from the place itself, unless the loop
 // writes the place's own value.

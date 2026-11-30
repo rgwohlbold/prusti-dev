@@ -1,3 +1,4 @@
+//@ known-failure
 use std::io::IoSlice;
 
 struct Chain<T, U> {

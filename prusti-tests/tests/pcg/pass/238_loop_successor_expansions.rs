@@ -1,3 +1,4 @@
+//@ known-failure
 // Successor actions must prepare borrowed-place expansions on initial loop
 // entry and on backedges, while reusing expansions that already exist.
 

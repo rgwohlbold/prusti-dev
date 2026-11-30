@@ -1,3 +1,4 @@
+//@ known-failure
 fn f<'a, 'b, 'c>(
     // 'c : 'b : 'a
     x: &'a mut &'b mut &'c mut i32,

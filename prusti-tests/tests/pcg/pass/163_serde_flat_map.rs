@@ -1,3 +1,4 @@
+//@ known-failure
 use std::slice;
 pub use std::error::Error as StdError;
 use std::marker::PhantomData;

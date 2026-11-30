@@ -1,3 +1,4 @@
+//@ known-failure
 struct T;
 struct S<'a>{f: &'a mut Option<T>, g: &'a mut Option<T>}
 

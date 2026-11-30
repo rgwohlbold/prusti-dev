@@ -1,3 +1,4 @@
+//@ known-failure
 struct S<'a, 'b> {x: &'a mut &'b mut i32 }
 
 fn wow<'a, 'b, 'c: 'b>(

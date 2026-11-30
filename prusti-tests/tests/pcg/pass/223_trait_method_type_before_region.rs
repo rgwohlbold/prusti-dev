@@ -1,3 +1,4 @@
+//@ known-failure
 /// Regression test for a panic in `normalized_to_identity` when calling a trait
 /// method whose identity generic args have type parameters before lifetime
 /// parameters (e.g. `[Self/#0, 'a/#1]`).

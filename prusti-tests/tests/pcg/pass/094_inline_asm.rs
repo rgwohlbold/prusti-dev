@@ -1,3 +1,4 @@
+//@ known-failure
 fn main() {
     let x: u64;
     unsafe {

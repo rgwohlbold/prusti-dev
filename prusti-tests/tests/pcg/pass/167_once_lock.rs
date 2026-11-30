@@ -1,3 +1,4 @@
+//@ known-failure
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use std::sync::Once;

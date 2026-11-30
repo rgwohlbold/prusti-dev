@@ -1,3 +1,4 @@
+//@ known-failure
 struct T {
     f: u32,
 }

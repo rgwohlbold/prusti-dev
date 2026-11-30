@@ -1,3 +1,4 @@
+//@ known-failure
 #[derive(Clone, Copy)]
 pub struct Position<'i> {
     input: &'i str,

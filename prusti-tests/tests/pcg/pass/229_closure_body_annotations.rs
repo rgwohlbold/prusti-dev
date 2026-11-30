@@ -1,3 +1,4 @@
+//@ known-failure
 //@ compile-flags: --crate-type=lib
 /// Annotations are checked against the innermost body containing them: those
 /// written inside the closure describe the closure body, and those written

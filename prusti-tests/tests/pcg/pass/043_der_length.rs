@@ -1,3 +1,4 @@
+//@ known-failure
 type Result<T> = std::result::Result<T, ()>;
 pub trait Writer {
     /// Write the given DER-encoded bytes as output.

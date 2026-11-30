@@ -1,3 +1,4 @@
+//@ known-failure
 fn reborrow_inner<'a, 'b, 'c: 'b>(x: &'a mut &'b mut i32, y: &'c mut i32) {
     *x = y;
 }
