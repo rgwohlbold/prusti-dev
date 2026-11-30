@@ -1867,7 +1867,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         aggregated_into(start.borrow_pcg().graph(), place)
                             == Some((target, variant, index))
                     })
-                    && let Some(value) = self.operand_value_in(target, variant, index, pcg, at)? =>
+                    && let Some(value) =
+                        self.operand_value_in(target, variant, index, pcg, at)? =>
             {
                 return Ok(PlaceRead::Value(value));
             }
