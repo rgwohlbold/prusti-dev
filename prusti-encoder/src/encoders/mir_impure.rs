@@ -178,11 +178,19 @@ enum StmtPoint {
     Effect(StmtEffect),
 }
 
-/// One of the two effects of a statement in the encoding (see `StmtPoint`).
-#[derive(Clone, Copy, Debug)]
-enum StmtEffect {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StmtEffect {
     Operands,
     Main,
+}
+
+impl StmtEffect {
+    fn following_phase(self) -> EvalStmtPhase {
+        match self {
+            StmtEffect::Operands => EvalStmtPhase::PostOperands,
+            StmtEffect::Main => EvalStmtPhase::PostMain,
+        }
+    }
 }
 
 impl StmtPoint {
@@ -250,7 +258,7 @@ where
     pub package_label: Option<&'vir str>,
     /// The PCG state at the start of the phase whose actions are encoded,
     /// and the label there.
-    pub phase_start: Option<(Pcg<'enc, 'vir>, ReadPoint<'vir>)>,
+    pub phase_start: Option<(Pcg<'enc, 'vir>, BodyLabel)>,
     /// The new names of the nodes the actions encoded so far in the phase
     /// renamed, by their names in `phase_start`'s graph.
     pub phase_renames: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
@@ -283,36 +291,96 @@ type Coercion<'vir> = (MaybeLabelledPlace<'vir>, MirBuiltinUseCastOutput<'vir>);
 /// Nodes of one place to fold, each from its children.
 type NodeFolds<'vir> = Vec<(NodeLp<'vir>, Vec<Child<'vir>>)>;
 
-/// A point where keys are read: the PCG state of `at` (see
-/// `ImpureEncVisitor::state_at_label`) under `label`. At the start of the
-/// actions of a phase following a statement's effect, the encoding has
-/// encoded the effect already, while the PCG's state there precedes it: such
-/// a point is `after_effect`, and its keys are read in the PCG state after the
-/// phase's actions, which contains the effect.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ReadPoint<'vir> {
-    at: SnapshotLocation,
-    label: vir::OldLabel<'vir>,
-    after_effect: bool,
+/// A label where the encoder reads places.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BodyLabel {
+    Snapshot(SnapshotLocation),
+    /// `post_operands` or `post_main`, which the PCG has no location for.
+    AfterEffect(mir::Location, StmtEffect),
 }
 
-/// Where the encoder created a node's predicates: their keys are read at
-/// `point`. A fold or an unfold creates them after `point`, which is the
-/// start of its phase or its base's point, so they are not held there; a
-/// call gives them back at `point`.
+impl BodyLabel {
+    fn phase_start(location: mir::Location, phase: EvalStmtPhase) -> Self {
+        match phase {
+            EvalStmtPhase::PostOperands => BodyLabel::AfterEffect(location, StmtEffect::Operands),
+            EvalStmtPhase::PostMain => BodyLabel::AfterEffect(location, StmtEffect::Main),
+            EvalStmtPhase::PreOperands | EvalStmtPhase::PreMain => BodyLabel::Snapshot(
+                SnapshotLocation::Before(AnalysisLocation::new(location, phase)),
+            ),
+        }
+    }
+
+    /// The PCG's location of the label; before the effect for `AfterEffect`.
+    fn snapshot_location(self) -> SnapshotLocation {
+        match self {
+            BodyLabel::Snapshot(at) => at,
+            BodyLabel::AfterEffect(location, effect) => {
+                SnapshotLocation::Before(AnalysisLocation::new(location, effect.following_phase()))
+            }
+        }
+    }
+}
+
+/// A PCG state and its label; `None` reads it unlabelled, e.g. in a loop invariant.
+#[derive(Clone)]
+pub(crate) struct LabelledPcg<'a, 'vir> {
+    pcg: Pcg<'a, 'vir>,
+    label: Option<BodyLabel>,
+}
+
+/// When a node's predicates were created, relative to the label of their keys.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CreatedAt<'vir> {
-    point: ReadPoint<'vir>,
-    after_point: bool,
+pub(crate) enum Created {
+    /// Held at the label, e.g. a call's results.
+    BeforeLabel(BodyLabel),
+    /// Not held at the label, e.g. created by a fold or an unfold after it.
+    AfterLabel(BodyLabel),
 }
 
 /// What the encoder tracks about the nodes' predicates along the CFG edges.
 #[derive(Default, Clone)]
 pub(crate) struct NodeState<'vir> {
-    /// Where the encoder created the predicates of each node, by a fold, an
-    /// unfold of its parent, or a call giving them back: their keys are read
-    /// there (see `keys_state`).
-    pub(crate) created_at: FxHashMap<NodeLp<'vir>, CreatedAt<'vir>>,
+    /// When each node's predicates were created.
+    created: FxHashMap<NodeLp<'vir>, Created>,
+}
+
+impl<'vir> NodeState<'vir> {
+    fn record_created_before(&mut self, node: NodeLp<'vir>, label: BodyLabel) {
+        self.created.insert(node, Created::BeforeLabel(label));
+    }
+
+    fn record_created_after(&mut self, node: NodeLp<'vir>, label: BodyLabel) {
+        self.created.insert(node, Created::AfterLabel(label));
+    }
+
+    fn rename(&mut self, renamed: &[NodeReplacement<'vir>]) {
+        let moved = renamed
+            .iter()
+            .filter_map(|replacement| match (replacement.from(), replacement.to()) {
+                (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) => {
+                    let (from, to) = (local_node(from)?, local_node(to)?);
+                    Some((to, self.created.remove(&from)?))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        self.created.extend(moved);
+    }
+
+    /// The nodes of `place` whose predicates are not held at labels matching `is_label`.
+    fn nodes_created_after(
+        &self,
+        place: MaybeLabelledPlace<'vir>,
+        is_label: impl Fn(BodyLabel) -> bool,
+    ) -> impl Iterator<Item = NodeLp<'vir>> {
+        self.created
+            .iter()
+            .filter(move |(node, created)| {
+                node.base() == place
+                    && matches!(created, Created::AfterLabel(label) if is_label(*label))
+            })
+            .map(|(node, _)| *node)
+    }
 }
 
 /// The `NodeState` at the current program point and along the CFG edges.
@@ -343,23 +411,23 @@ impl<'vir> IndirectPredicateState<'vir> {
         let mut state = ends.next().cloned().unwrap_or_default();
         let mut disagreeing = FxHashSet::default();
         for end in ends {
-            for (node, point) in &end.created_at {
+            for (node, created) in &end.created {
                 if state
-                    .created_at
+                    .created
                     .get(node)
-                    .is_some_and(|other| other != point)
+                    .is_some_and(|other| other != created)
                 {
                     disagreeing.insert(*node);
                 }
             }
             state
-                .created_at
-                .retain(|node, _| end.created_at.contains_key(node));
+                .created
+                .retain(|node, _| end.created.contains_key(node));
         }
         disagreeing.retain(|node| {
             let current = keys_read_as_current(*node);
             if current {
-                state.created_at.remove(node);
+                state.created.remove(node);
             }
             !current
         });
@@ -1147,13 +1215,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// Records the predicates of the nodes of `locals` as created after the
     /// effect of the call at `location`.
     fn record_call_results(&mut self, location: mir::Location, locals: &[mir::Local]) {
-        let pres = self.current_block_pres.as_ref().unwrap();
-        let label = self.stmt_label(location, StmtPoint::Phase(EvalStmtPhase::PostMain), pres);
-        let point = ReadPoint {
-            at: SnapshotLocation::Before(AnalysisLocation::new(location, EvalStmtPhase::PostMain)),
-            label: vir::OldLabel::Label(label),
-            after_effect: true,
-        };
+        let label = BodyLabel::AfterEffect(location, StmtEffect::Main);
         let cfpcs = &self.current_fpcs.as_ref().unwrap().statements[location.statement_index];
         let graph = cfpcs.states[EvalStmtPhase::PreMain].borrow_pcg().graph();
         let nodes = graph
@@ -1166,33 +1228,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             })
             .filter(|node| locals.contains(&node.base().place().local))
             .collect::<Vec<_>>();
-        let created_at = &mut self.indirect_predicate_state.current.created_at;
         for node in nodes {
-            created_at.insert(
-                node,
-                CreatedAt {
-                    point,
-                    after_point: false,
-                },
-            );
+            self.indirect_predicate_state
+                .current
+                .record_created_before(node, label);
         }
-    }
-
-    /// Moves the points where the predicates of renamed nodes were created
-    /// to their new names.
-    fn move_created_at(&mut self, renamed: &[NodeReplacement<'vir>]) {
-        let created_at = &mut self.indirect_predicate_state.current.created_at;
-        let moved = renamed
-            .iter()
-            .filter_map(|replacement| match (replacement.from(), replacement.to()) {
-                (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) => {
-                    let (from, to) = (local_node(from)?, local_node(to)?);
-                    Some((to, created_at.remove(&from)?))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        created_at.extend(moved);
     }
 
     /// Records the renames of an action of the phase (see `phase_renames`).
@@ -1476,7 +1516,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .map(|(node, _)| node.base())
             .collect::<Vec<_>>();
         places.dedup();
-        let state = (pcg.clone(), None);
+        let state = LabelledPcg {
+            pcg: pcg.clone(),
+            label: None,
+        };
         for place in places {
             let held = leaves
                 .iter()
@@ -1626,18 +1669,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         })
     }
 
-    /// The PCG state in which the keys at `point` are read.
-    fn state_at_point(&mut self, point: ReadPoint<'vir>) -> Option<Pcg<'enc, 'vir>> {
-        match point.at {
-            SnapshotLocation::Before(at) if point.after_effect => {
-                let block = self
-                    .fpcs_analysis
-                    .get_all_for_bb(at.location().block)
-                    .ok()??;
-                let location = block.statements.get(at.location().statement_index)?;
-                Some(location.states[at.eval_stmt_phase()].clone())
+    /// The PCG state at `label`.
+    fn pcg_state_of(&mut self, label: BodyLabel) -> Option<Pcg<'enc, 'vir>> {
+        match label {
+            BodyLabel::Snapshot(at) => self.state_at_label(at),
+            BodyLabel::AfterEffect(location, effect) => {
+                let block = self.fpcs_analysis.get_all_for_bb(location.block).ok()??;
+                let statement = block.statements.get(location.statement_index)?;
+                Some(statement.states[effect.following_phase()].clone())
             }
-            _ => self.state_at_label(point.at),
         }
     }
 
@@ -1649,27 +1689,32 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// place has ended there, it is read at its own label (see
     /// `place_read_in`). The value does not change while the node is current,
     /// since the PCG labels the node whenever its place can change.
-    #[allow(clippy::type_complexity)]
     fn keys_state(
         &mut self,
         node: NodeLp<'vir>,
-    ) -> EncodeResult<'vir, ((Pcg<'enc, 'vir>, Option<ReadPoint<'vir>>), ReadPoint<'vir>), E> {
-        let point = match node.label() {
+    ) -> EncodeResult<'vir, (LabelledPcg<'enc, 'vir>, BodyLabel), E> {
+        let label = match node.label() {
             Some(LifetimeProjectionLabel::Location(at)) if !keys_read_as_current(node) => {
-                Some(ReadPoint {
-                    at,
-                    label: self.get_location_label(at),
-                    after_effect: false,
-                })
+                Some(BodyLabel::Snapshot(at))
             }
-            _ => self.phase_start.as_ref().map(|(_, point)| *point),
+            _ => self.phase_start_label(),
         };
-        let state = match point {
-            Some(point) => match &self.phase_start {
-                Some((pcg, start)) if *start == point && !point.after_effect => Some(pcg.clone()),
-                _ => self.state_at_point(point),
+        let state = match label {
+            Some(label) => match &self.phase_start {
+                Some((pcg, start))
+                    if *start == label && !matches!(label, BodyLabel::AfterEffect(..)) =>
+                {
+                    Some(pcg.clone())
+                }
+                _ => self.pcg_state_of(label),
             }
-            .map(|pcg| ((pcg, Some(point)), point)),
+            .map(|pcg| {
+                let state = LabelledPcg {
+                    pcg,
+                    label: Some(label),
+                };
+                (state, label)
+            }),
             None => None,
         };
         state.ok_or_else(|| {
@@ -1701,12 +1746,18 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         place: MaybeLabelledPlace<'vir>,
         nodes: &NodePredicates<'vir>,
         positions: &[LifetimePosition],
-        (pcg, point): &(Pcg<'_, 'vir>, Option<ReadPoint<'vir>>),
+        state: &LabelledPcg<'_, 'vir>,
     ) -> EncodeResult<'vir, Vec<(LifetimePosition, vir::ExprSnap<'vir>)>, E> {
-        let read = self.place_read_in(place, pcg, point.map(|point| point.at))?;
-        let label = point.map(|point| point.label);
+        let read = self.place_read_in(
+            place,
+            &state.pcg,
+            state.label.map(BodyLabel::snapshot_location),
+        )?;
+        let label = state.label.map(|label| self.vir_label(label));
         let created = match read {
-            PlaceRead::Held(_) if point.is_some() && *point == self.phase_start_point() => {
+            PlaceRead::Held(_)
+                if state.label.is_some() && state.label == self.phase_start_label() =>
+            {
                 self.positions_created_in_phase(place)?
             }
             _ => FxHashSet::default(),
@@ -1728,10 +1779,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .collect())
     }
 
-    /// The point at the start of the current phase, where the keys of
-    /// current nodes are read.
-    fn phase_start_point(&self) -> Option<ReadPoint<'vir>> {
-        self.phase_start.as_ref().map(|(_, point)| *point)
+    /// The label where the keys of current nodes are read.
+    fn phase_start_label(&self) -> Option<BodyLabel> {
+        self.phase_start.as_ref().map(|(_, label)| *label)
     }
 
     /// The positions of `place` whose predicates an action of the current
@@ -1740,16 +1790,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         &mut self,
         place: MaybeLabelledPlace<'vir>,
     ) -> EncodeResult<'vir, FxHashSet<LifetimePosition>, E> {
-        let start = self.phase_start_point();
+        let start = self.phase_start_label();
         let nodes = self
             .indirect_predicate_state
             .current
-            .created_at
-            .iter()
-            .filter(|(node, created)| {
-                node.base() == place && created.after_point && Some(created.point) == start
-            })
-            .map(|(node, _)| *node)
+            .nodes_created_after(place, |label| Some(label) == start)
             .collect::<Vec<_>>();
         let mut positions = FxHashSet::default();
         for node in nodes {
@@ -1762,7 +1807,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     fn node_keys(
         &mut self,
         node: NodeLp<'vir>,
-        state: &(Pcg<'_, 'vir>, Option<ReadPoint<'vir>>),
+        state: &LabelledPcg<'_, 'vir>,
     ) -> EncodeResult<'vir, Vec<(LifetimePosition, vir::ExprSnap<'vir>)>, E> {
         let (_, nodes, positions) = self.node_positions(node)?;
         self.place_keys(node.base(), &nodes, &positions, state)
@@ -2177,14 +2222,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     let created_since = self
                         .indirect_predicate_state
                         .current
-                        .created_at
-                        .iter()
-                        .filter(|(node, created)| {
-                            created.after_point
-                                && Some(created.point.at) == at
-                                && node.base() == place
-                        })
-                        .map(|(node, _)| *node)
+                        .nodes_created_after(place, |label| Some(label.snapshot_location()) == at)
                         .collect::<Vec<_>>();
                     let mut excluded = Vec::new();
                     for node in created_since {
@@ -2307,12 +2345,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     fn value_in(
         &mut self,
         place: MaybeLabelledPlace<'vir>,
-        (pcg, point): &(Pcg<'_, 'vir>, Option<ReadPoint<'vir>>),
+        state: &LabelledPcg<'_, 'vir>,
     ) -> EncodeResult<'vir, vir::ExprSnap<'vir>, E> {
-        let value = self.place_value_in(place, pcg, point.map(|point| point.at))?;
-        Ok(self
-            .vcx
-            .maybe_apply_label(value, point.map(|point| point.label)))
+        let value = self.place_value_in(
+            place,
+            &state.pcg,
+            state.label.map(BodyLabel::snapshot_location),
+        )?;
+        let label = state.label.map(|label| self.vir_label(label));
+        Ok(self.vcx.maybe_apply_label(value, label))
     }
 
     /// The snapshot of `place` read from its predicate, at its label if it is
@@ -2418,7 +2459,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         &mut self,
         ty: ty::Ty<'vir>,
         base: NodeLp<'vir>,
-        state: &(Pcg<'_, 'vir>, Option<ReadPoint<'vir>>),
+        state: &LabelledPcg<'_, 'vir>,
         keys: &[(LifetimePosition, vir::ExprSnap<'vir>)],
         nodes: &NodePredicates<'vir>,
         children: &[Child<'vir>],
@@ -2526,15 +2567,16 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         // The variant is that of the shallow snapshot, which, unlike the
         // value, does not read the predicates of `base`, e.g. while they are
         // folded.
-        let shallow =
-            match self.place_read_in(base.base(), &state.0, state.1.map(|point| point.at))? {
-                PlaceRead::Held(snap) => snap,
-                PlaceRead::Value(value) => nodes.shallow(value),
-            };
-        let shallow = self
-            .vcx
-            .maybe_apply_label(shallow, state.1.map(|point| point.label))
-            .downcast_ty();
+        let shallow = match self.place_read_in(
+            base.base(),
+            &state.pcg,
+            state.label.map(BodyLabel::snapshot_location),
+        )? {
+            PlaceRead::Held(snap) => snap,
+            PlaceRead::Value(value) => nodes.shallow(value),
+        };
+        let label = state.label.map(|label| self.vir_label(label));
+        let shallow = self.vcx.maybe_apply_label(shallow, label).downcast_ty();
         let variants = match pure.get_enumlike() {
             Some(enumlike) => enumlike
                 .variants
@@ -2742,13 +2784,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             // The children's predicates are keyed by their parts of `base`'s
             // keys.
             for child in children.iter().filter(|child| child.part != Part::Rest) {
-                self.indirect_predicate_state.current.created_at.insert(
-                    child.node,
-                    CreatedAt {
-                        point,
-                        after_point: true,
-                    },
-                );
+                self.indirect_predicate_state
+                    .current
+                    .record_created_after(child.node, point);
             }
             let folds = rest_predicates
                 .into_iter()
@@ -2763,13 +2801,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 .collect::<Vec<_>>();
             self.stmts(unfolds);
             self.cast_children(ty, base, &state, &keys, &nodes, children, true)?;
-            self.indirect_predicate_state.current.created_at.insert(
-                base,
-                CreatedAt {
-                    point,
-                    after_point: true,
-                },
-            );
+            self.indirect_predicate_state
+                .current
+                .record_created_after(base, point);
             let folds = element_predicates
                 .into_iter()
                 .chain(predicates)
@@ -3053,21 +3087,19 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     // A labelled reference is read as the current place it
                     // was in the state at its label, e.g. before the holder
                     // was moved.
-                    let point = match pcg::pcg::MaybeHasLocation::location(&assigned) {
-                        Some(at) => Some(ReadPoint {
-                            at,
-                            label: self.get_location_label(at),
-                            after_effect: false,
-                        }),
-                        None => self.phase_start.as_ref().map(|(_, point)| *point),
+                    let read_label = match pcg::pcg::MaybeHasLocation::location(&assigned) {
+                        Some(at) => Some(BodyLabel::Snapshot(at)),
+                        None => self.phase_start_label(),
                     };
-                    let state = point.and_then(|point| self.state_at_point(point));
-                    let read = match (point, state) {
-                        (Some(point), Some(pcg)) => {
+                    let state = read_label.and_then(|label| self.pcg_state_of(label));
+                    let read = match (read_label, state) {
+                        (Some(read_label), Some(pcg)) => {
                             let current = MaybeLabelledPlace::Current(assigned.place());
-                            match self.place_read_in(current, &pcg, Some(point.at))? {
+                            let at = read_label.snapshot_location();
+                            match self.place_read_in(current, &pcg, Some(at))? {
                                 PlaceRead::Value(value) => {
-                                    Some(self.vcx.maybe_apply_label(value, Some(point.label)))
+                                    let vir_label = self.vir_label(read_label);
+                                    Some(self.vcx.maybe_apply_label(value, Some(vir_label)))
                                 }
                                 PlaceRead::Held(_) => None,
                             }
@@ -3087,12 +3119,14 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 // operand of the aggregate (see `place_read_in`).
                 else if footprint.is_none()
                     && let MaybeLabelledPlace::Labelled(_) = assigned
-                    && let Some((pcg, point)) = self.phase_start.clone()
+                    && let Some((pcg, start)) = self.phase_start.clone()
                     && aggregated_into(pcg.borrow_pcg().graph(), assigned).is_some()
                     && let PlaceRead::Value(value) =
-                        self.place_read_in(assigned, &pcg, Some(point.at))?
+                        self.place_read_in(assigned, &pcg, Some(start.snapshot_location()))?
                 {
-                    let value = self.vcx.maybe_apply_label(value, Some(point.label));
+                    let value = self
+                        .vcx
+                        .maybe_apply_label(value, Some(self.vir_label(start)));
                     let ty = assigned.place().ty(self.pcg_ctxt()).ty;
                     let unfold = self.ty_use_impure(ty).expect_mutref().unfold_value(value);
                     self.stmts(unfold);
@@ -3720,17 +3754,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         }
         let current_fpcs = self.current_fpcs.take().unwrap();
         let cfpcs = &current_fpcs.statements[location.statement_index];
-        let label = self.stmt_label(
-            location,
-            StmtPoint::Phase(phase),
-            self.current_block_pres.as_ref().unwrap(),
-        );
-        let point = ReadPoint {
-            at: SnapshotLocation::Before(AnalysisLocation::new(location, phase)),
-            label: vir::OldLabel::Label(label),
-            after_effect: matches!(phase, EvalStmtPhase::PostOperands | EvalStmtPhase::PostMain),
-        };
-        self.phase_start = Some((Self::phase_start_state(cfpcs, phase).clone(), point));
+        let label = BodyLabel::phase_start(location, phase);
+        self.phase_start = Some((Self::phase_start_state(cfpcs, phase).clone(), label));
         // The predicates an assignment creates without an edge are folded
         // after its effect.
         let unproduced = if phase == EvalStmtPhase::PostMain
@@ -3778,7 +3803,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             BorrowPcgActionKind::Restore(restore) => restore.renamed_nodes(),
             _ => &[],
         };
-        self.move_created_at(renamed);
+        self.indirect_predicate_state.current.rename(renamed);
         self.record_renames(renamed);
         self.fold_from_parts(renamed)?;
         for replacement in renamed {
@@ -3973,16 +3998,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     ) -> EncodeResult<'vir, (), E> {
         let post_main = &cfpcs.states[EvalStmtPhase::PostMain];
         // The edge's actions start at the end of the block.
-        let label = self.block_end_label(
-            self.current_block.unwrap(),
-            self.current_block_pres.as_ref().unwrap(),
-        );
-        let point = ReadPoint {
-            at: SnapshotLocation::After(self.current_block.unwrap()),
-            label: vir::OldLabel::Label(label),
-            after_effect: false,
-        };
-        self.phase_start = Some((post_main.clone(), point));
+        let label = BodyLabel::Snapshot(SnapshotLocation::After(self.current_block.unwrap()));
+        self.phase_start = Some((post_main.clone(), label));
         let edge_to_loop = self.loop_head_of(succ.block()).is_some();
         self.indirect_predicate_state.enter_edge();
         let result = self.pcg_actions(post_main, succ.actions(), edge_to_loop);
@@ -4356,6 +4373,18 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             SnapshotLocation::BeforeRefReassignment(location) => vir::OldLabel::Label(
                 self.location_label(LocationLabelPrefix::BeforeRefReassignment, location, &pres),
             ),
+        }
+    }
+
+    /// The Viper label of `label`.
+    fn vir_label(&self, label: BodyLabel) -> vir::OldLabel<'vir> {
+        match label {
+            BodyLabel::Snapshot(at) => self.get_location_label(at),
+            BodyLabel::AfterEffect(location, effect) => {
+                let pres = self.labelled_block_pres(location.block);
+                let point = StmtPoint::Phase(effect.following_phase());
+                vir::OldLabel::Label(self.stmt_label(location, point, &pres))
+            }
         }
     }
 
@@ -5201,11 +5230,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 self.stmt(self.vcx.mk_label_stmt(label));
                 self.phase_start = Some((
                     state.clone(),
-                    ReadPoint {
-                        at: SnapshotLocation::After(block),
-                        label: vir::OldLabel::Label(label),
-                        after_effect: false,
-                    },
+                    BodyLabel::Snapshot(SnapshotLocation::After(block)),
                 ));
                 // The arguments are given back once the result's wands hold
                 // what goes back to the caller through the result.
