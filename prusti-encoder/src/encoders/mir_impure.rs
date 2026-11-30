@@ -2220,9 +2220,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 
     /// The value of the current `place`, which the PCG state `pcg` holds whole
     /// with the snapshot `snap`, where a view of its lifetime projection may be
-    /// expanded (see `view_parts_in`): the fields have the snapshots read out
-    /// of `snap`, and those that are parts of the view also what they refer
-    /// to, read through their own predicates; an enum is its variant's value.
+    /// expanded (see `view_parts_in`): the fields, and a box's referent, have
+    /// the snapshots read out of `snap`, and those that are parts of the view
+    /// also what they refer to, read through their own predicates; an enum is
+    /// its variant's value.
     fn view_value(
         &mut self,
         place: Place<'vir>,
