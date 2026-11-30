@@ -263,9 +263,11 @@ where
     /// redirects them, without the redirected sources: what they say, the
     /// removed edge's addition did.
     pub phase_replacements: FxHashSet<BorrowPcgEdgeKind<'vir>>,
-    /// The nodes of holders of borrows that the phase unfolded toward a
-    /// borrow's reference (see `unfold_holder`).
-    pub phase_unfolded_holders: FxHashSet<NodeLp<'vir>>,
+    /// The predicates the phase unfolded by an aggregate edge's removal or
+    /// toward a borrow's reference (see `unfold_holder`), by their place and
+    /// positions: nodes of a place whose regions are equal, or one node
+    /// before and after a relabelling, have the same predicates.
+    pub phase_unfolded: FxHashSet<(MaybeLabelledPlace<'vir>, Vec<LifetimePosition>)>,
     /// The results of the `&mut` unsizing coercions undone so far.
     pub undone_coercions: FxHashSet<mir::Local>,
 
@@ -2847,7 +2849,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             let Some(child) = Child::of_place(node, part) else {
                 return Ok(());
             };
-            if self.phase_unfolded_holders.insert(node) && !self.expanded_at_phase_start(node) {
+            if self.mark_unfolded(node)? && !self.expanded_at_phase_start(node) {
                 self.fold_or_unfold_node(node, &[child], FoldOrUnfold::Unfold)?;
             }
             node = part;
@@ -2865,6 +2867,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
             _ => false,
         })
+    }
+
+    /// Records that the phase unfolds the predicates of `node`; whether it
+    /// had not yet (see `phase_unfolded`).
+    fn mark_unfolded(&mut self, node: NodeLp<'vir>) -> EncodeResult<'vir, bool, E> {
+        let (_, _, positions) = self.node_positions(node)?;
+        Ok(self.phase_unfolded.insert((node.base(), positions)))
     }
 
     /// Whether the PCG state at the start of the phase expands `node` (or the
@@ -3024,7 +3033,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     };
                     let state = point.and_then(|point| self.state_at_point(point));
                     let read = match (point, state) {
-                        (Some(point), Some(pcg)) if footprint.is_none() => {
+                        (Some(point), Some(pcg)) => {
                             let current = MaybeLabelledPlace::Current(assigned.place());
                             match self.place_read_in(current, &pcg, Some(point.at))? {
                                 PlaceRead::Value(value) => {
@@ -3151,6 +3160,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 } else {
                     Positions::All
                 };
+                // The target's predicates are unfolded once in a phase: by
+                // this removal or for a borrow it holds, which a redirect took
+                // out of the edge (see `unfold_holder`), in either order.
+                if edge_action.is_remove()
+                    && which == Positions::All
+                    && !self.mark_unfolded(target)?
+                {
+                    return Ok(());
+                }
                 self.fold_or_unfold_node_as(
                     target,
                     &sources,
@@ -3562,7 +3580,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         self.phase_renames.clear();
         let actions = actions.iter().collect::<Vec<_>>();
         (self.phase_redirected, self.phase_replacements) = redirected_edges(&actions);
-        self.phase_unfolded_holders.clear();
+        self.phase_unfolded.clear();
         for i in self.fold_order(&actions)? {
             match actions[i] {
                 PcgAction::Borrow(action) => self.borrow_action(pcg, action, edge_to_loop)?,
