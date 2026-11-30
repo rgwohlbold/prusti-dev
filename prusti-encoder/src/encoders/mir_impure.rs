@@ -295,8 +295,7 @@ type NodeFolds<'vir> = Vec<(NodeLp<'vir>, Vec<Child<'vir>>)>;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum BodyLabel {
     Snapshot(SnapshotLocation),
-    /// Right after an effect (`post_operands`, `post_main`), which the PCG
-    /// has no location for.
+    /// `post_operands` or `post_main`, which the PCG has no location for.
     AfterEffect(mir::Location, StmtEffect),
 }
 
@@ -322,8 +321,7 @@ impl BodyLabel {
     }
 }
 
-/// A PCG state and the label it describes; `None` reads it unlabelled, e.g.
-/// in a loop invariant.
+/// A PCG state and its label; `None` reads it unlabelled, e.g. in a loop invariant.
 #[derive(Clone)]
 pub(crate) struct LabelledPcg<'a, 'vir> {
     pcg: Pcg<'a, 'vir>,
@@ -347,13 +345,10 @@ pub(crate) struct NodeState<'vir> {
 }
 
 impl<'vir> NodeState<'vir> {
-    /// Records that a call gave back the predicates of `node` before `label`.
     fn record_created_before(&mut self, node: NodeLp<'vir>, label: BodyLabel) {
         self.created.insert(node, Created::BeforeLabel(label));
     }
 
-    /// Records that a fold or an unfold created the predicates of `node`
-    /// after `label`.
     fn record_created_after(&mut self, node: NodeLp<'vir>, label: BodyLabel) {
         self.created.insert(node, Created::AfterLabel(label));
     }
@@ -372,8 +367,7 @@ impl<'vir> NodeState<'vir> {
         self.created.extend(moved);
     }
 
-    /// The nodes of `place` whose predicates are not held at the labels that
-    /// satisfy `is_label`, since they were created after them.
+    /// The nodes of `place` whose predicates are not held at labels matching `is_label`.
     fn nodes_created_after(
         &self,
         place: MaybeLabelledPlace<'vir>,
@@ -1785,8 +1779,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .collect())
     }
 
-    /// The label at the start of the current phase, where the keys of
-    /// current nodes are read.
+    /// The label where the keys of current nodes are read.
     fn phase_start_label(&self) -> Option<BodyLabel> {
         self.phase_start.as_ref().map(|(_, label)| *label)
     }
