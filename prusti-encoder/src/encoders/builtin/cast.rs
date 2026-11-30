@@ -459,12 +459,7 @@ impl TaskEncoder for MirBuiltinCastEnc {
                         let undo_value =
                             vcx.mk_eq_expr(vcx.mk_old_expr(v_snap), value_cast(u_snap));
 
-                        // Names the operand's keys by the result's. It inverts
-                        // `cast` only on the values that `unsize` states it for:
-                        // `cast` is injective on valid references, but not on
-                        // every snapshot (e.g. `metadata_cast(_, [T; N], [T])`
-                        // ignores the metadata), so an inverse axiom for all
-                        // snapshots would be inconsistent.
+                        // Names the operand's keys by the result's; inverts `cast` (see below).
                         let uncast_idn = FunctionIdn::new(
                             vir::vir_format_identifier!(
                                 vcx,
