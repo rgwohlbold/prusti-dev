@@ -312,7 +312,60 @@ pub(crate) struct NodeState<'vir> {
     /// Where the encoder created the predicates of each node, by a fold, an
     /// unfold of its parent, or a call giving them back: their keys are read
     /// there (see `keys_state`).
-    pub(crate) created_at: FxHashMap<NodeLp<'vir>, CreatedAt<'vir>>,
+    created_at: FxHashMap<NodeLp<'vir>, CreatedAt<'vir>>,
+}
+
+impl<'vir> NodeState<'vir> {
+    /// Records that a fold or an unfold created the predicates of `node`
+    /// after `point`.
+    fn created_after(&mut self, node: NodeLp<'vir>, point: ReadPoint<'vir>) {
+        self.created_at.insert(
+            node,
+            CreatedAt {
+                point,
+                after_point: true,
+            },
+        );
+    }
+
+    /// Records that a call gave back the predicates of `node` at `point`.
+    fn given_back_at(&mut self, node: NodeLp<'vir>, point: ReadPoint<'vir>) {
+        self.created_at.insert(
+            node,
+            CreatedAt {
+                point,
+                after_point: false,
+            },
+        );
+    }
+
+    /// Moves the points where the predicates of renamed nodes were created
+    /// to their new names.
+    fn rename(&mut self, renamed: &[NodeReplacement<'vir>]) {
+        let moved = renamed
+            .iter()
+            .filter_map(|replacement| match (replacement.from(), replacement.to()) {
+                (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) => {
+                    let (from, to) = (local_node(from)?, local_node(to)?);
+                    Some((to, self.created_at.remove(&from)?))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        self.created_at.extend(moved);
+    }
+
+    /// The nodes of `place` whose predicates a fold or an unfold created
+    /// after a point, with that point.
+    fn created_after_points(
+        &self,
+        place: MaybeLabelledPlace<'vir>,
+    ) -> impl Iterator<Item = (NodeLp<'vir>, ReadPoint<'vir>)> + '_ {
+        self.created_at
+            .iter()
+            .filter(move |(node, created)| created.after_point && node.base() == place)
+            .map(|(node, created)| (*node, created.point))
+    }
 }
 
 /// The `NodeState` at the current program point and along the CFG edges.
@@ -1166,33 +1219,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             })
             .filter(|node| locals.contains(&node.base().place().local))
             .collect::<Vec<_>>();
-        let created_at = &mut self.indirect_predicate_state.current.created_at;
         for node in nodes {
-            created_at.insert(
-                node,
-                CreatedAt {
-                    point,
-                    after_point: false,
-                },
-            );
+            self.indirect_predicate_state
+                .current
+                .given_back_at(node, point);
         }
-    }
-
-    /// Moves the points where the predicates of renamed nodes were created
-    /// to their new names.
-    fn move_created_at(&mut self, renamed: &[NodeReplacement<'vir>]) {
-        let created_at = &mut self.indirect_predicate_state.current.created_at;
-        let moved = renamed
-            .iter()
-            .filter_map(|replacement| match (replacement.from(), replacement.to()) {
-                (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) => {
-                    let (from, to) = (local_node(from)?, local_node(to)?);
-                    Some((to, created_at.remove(&from)?))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        created_at.extend(moved);
     }
 
     /// Records the renames of an action of the phase (see `phase_renames`).
@@ -1744,12 +1775,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let nodes = self
             .indirect_predicate_state
             .current
-            .created_at
-            .iter()
-            .filter(|(node, created)| {
-                node.base() == place && created.after_point && Some(created.point) == start
-            })
-            .map(|(node, _)| *node)
+            .created_after_points(place)
+            .filter(|&(_, point)| Some(point) == start)
+            .map(|(node, _)| node)
             .collect::<Vec<_>>();
         let mut positions = FxHashSet::default();
         for node in nodes {
@@ -2177,14 +2205,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     let created_since = self
                         .indirect_predicate_state
                         .current
-                        .created_at
-                        .iter()
-                        .filter(|(node, created)| {
-                            created.after_point
-                                && Some(created.point.at) == at
-                                && node.base() == place
-                        })
-                        .map(|(node, _)| *node)
+                        .created_after_points(place)
+                        .filter(|&(_, point)| Some(point.at) == at)
+                        .map(|(node, _)| node)
                         .collect::<Vec<_>>();
                     let mut excluded = Vec::new();
                     for node in created_since {
@@ -2742,13 +2765,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             // The children's predicates are keyed by their parts of `base`'s
             // keys.
             for child in children.iter().filter(|child| child.part != Part::Rest) {
-                self.indirect_predicate_state.current.created_at.insert(
-                    child.node,
-                    CreatedAt {
-                        point,
-                        after_point: true,
-                    },
-                );
+                self.indirect_predicate_state
+                    .current
+                    .created_after(child.node, point);
             }
             let folds = rest_predicates
                 .into_iter()
@@ -2763,13 +2782,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 .collect::<Vec<_>>();
             self.stmts(unfolds);
             self.cast_children(ty, base, &state, &keys, &nodes, children, true)?;
-            self.indirect_predicate_state.current.created_at.insert(
-                base,
-                CreatedAt {
-                    point,
-                    after_point: true,
-                },
-            );
+            self.indirect_predicate_state
+                .current
+                .created_after(base, point);
             let folds = element_predicates
                 .into_iter()
                 .chain(predicates)
@@ -3778,7 +3793,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             BorrowPcgActionKind::Restore(restore) => restore.renamed_nodes(),
             _ => &[],
         };
-        self.move_created_at(renamed);
+        self.indirect_predicate_state.current.rename(renamed);
         self.record_renames(renamed);
         self.fold_from_parts(renamed)?;
         for replacement in renamed {
