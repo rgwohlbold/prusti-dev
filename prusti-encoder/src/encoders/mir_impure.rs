@@ -556,10 +556,10 @@ fn maintained_by_loop(node: NodeLp<'_>) -> bool {
 /// The node of a lifetime projection of a local place.
 /// Whether the encoder plans the operations of each PCG point from the PCG's
 /// graphs before and after the point by default (see `planner_enabled`).
-const PLANNER_BY_DEFAULT: bool = true;
+const PLANNER_BY_DEFAULT: bool = false;
 
 /// Whether the encoder plans the operations of each PCG point from the PCG's
-/// graphs before and after the point (see `planned_actions`), instead of
+/// graphs before and after the point (see `planner`), instead of
 /// following the PCG's actions one by one: as `INDIRECT_PREDICATE_PLANNER`
 /// says (`0` for following the actions, anything else for planning), or by
 /// default.
@@ -573,16 +573,6 @@ fn planner_enabled() -> bool {
 /// A key of a node's predicates: its position, the key, and the IR's name of
 /// the node.
 type NodeKey<'vir> = (LifetimePosition, vir::ExprSnap<'vir>, String);
-
-/// An edge of a PCG graph as the planner sees it: its identity (kind and
-/// nodes, by name, up to the renames of the point) and the nodes of each
-/// side whose predicates it moves.
-struct PlanEdge<'vir> {
-    edge: BorrowPcgEdge<'vir>,
-    key: (String, Vec<String>, Vec<String>),
-    blocked: Vec<String>,
-    blocking: Vec<String>,
-}
 
 pub(crate) fn local_node<'vir>(
     projection: LifetimeProjection<'vir, PcgLifetimeProjectionBase<'vir>>,
@@ -1561,6 +1551,17 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             ])),
             (node, _) => node,
         };
+        self.ref_folds_ipir_as(base, stmts, node)
+    }
+
+    /// As `ref_folds_ipir`, for the `&mut` place `base`, whose predicate is of
+    /// the tag `node` (see `Instance::node`).
+    fn ref_folds_ipir_as(
+        &mut self,
+        base: MaybeLabelledPlace<'vir>,
+        stmts: Vec<vir::Stmt<'vir>>,
+        node: Option<String>,
+    ) -> EncodeResult<'vir, (), E> {
         let referent = base.place().project_deref(self.pcg_ctxt());
         let children = self.ipir_place_nodes(MaybeLabelledPlace::Current(referent))?;
         for stmt in stmts {
@@ -1727,6 +1728,18 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 .mk_bin_op_expr(vir::BinOpKind::Implies, cond, added);
             footprint.parts.push(guarded.downcast_ty());
         }
+        self.emit_under_condition(&cond_conjuncts, stmts);
+        Ok(())
+    }
+
+    /// Emits `stmts`, the encoding of an edge, under the edge's condition,
+    /// whose conjuncts are `cond_conjuncts`.
+    fn emit_under_condition(
+        &mut self,
+        cond_conjuncts: &[vir::ExprBool<'vir>],
+        stmts: Vec<vir::Stmt<'vir>>,
+    ) {
+        let cond = self.vcx.mk_conj(self.vcx.alloc_slice(cond_conjuncts));
         if stmts.is_empty()
             || stmts
                 .iter()
@@ -1753,11 +1766,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 }
             }
             self.stmts(stmts);
-            return Ok(());
+            return;
         }
         let stmts = self.vcx.alloc_slice(&stmts);
         self.stmt(self.vcx.mk_if_stmt(cond, stmts, &[]));
-        Ok(())
     }
 
     /// Records the predicates of the nodes of `locals` as created after the
@@ -4228,279 +4240,22 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         pcg: &Pcg<'_, 'vir>,
         actions: &PcgActions<'vir>,
         edge_to_loop: bool,
-        (before, after): (&BorrowsGraph<'vir>, &BorrowsGraph<'vir>),
+        (before, after, after_effect): (&Pcg<'_, 'vir>, &BorrowsGraph<'vir>, bool),
     ) -> EncodeResult<'vir, (), E> {
         self.phase_renames.clear();
         let actions = actions.iter().collect::<Vec<_>>();
         if planner_enabled() {
-            return self.planned_actions(pcg, &actions, edge_to_loop, before, after);
+            return self.planned_actions(pcg, &actions, edge_to_loop, before, after, after_effect);
         }
         for i in self.fold_order(&actions)? {
             match actions[i] {
-                PcgAction::Borrow(action) => self.borrow_action(pcg, action, edge_to_loop)?,
+                PcgAction::Borrow(action) => {
+                    self.borrow_action(pcg, action, edge_to_loop, false)?
+                }
                 PcgAction::Owned(action) => self.pcg_repack(action.kind())?,
             }
         }
         Ok(())
-    }
-
-    /// The planner's encoding of a point (see `planner_enabled`): from the
-    /// PCG's graph `before` and `after` the point instead of its actions.
-    /// The edges of `before` that `after` lacks (up to the renames of the
-    /// point's labels) are removed, in the order in which they give each
-    /// other's blocking nodes back; then the point's other actions are
-    /// encoded (labels, restores, weakens, repacks), in the PCG's order;
-    /// then the edges of `after` that `before` lacks are added, in the order
-    /// in which they produce each other's blocked nodes. Each edge is
-    /// encoded as the PCG's action of removing or adding it would be.
-    fn planned_actions(
-        &mut self,
-        pcg: &Pcg<'_, 'vir>,
-        actions: &[&PcgAction<'vir>],
-        edge_to_loop: bool,
-        before: &BorrowsGraph<'vir>,
-        after: &BorrowsGraph<'vir>,
-    ) -> EncodeResult<'vir, (), E> {
-        let ctxt = self.pcg_ctxt();
-        // The renames of the point, by the nodes' names, chained.
-        let mut renames: FxHashMap<String, String> = FxHashMap::default();
-        for action in actions {
-            if let PcgAction::Borrow(action) = action {
-                let renamed = match action.kind() {
-                    BorrowPcgActionKind::LabelPlace(label) => label.renamed_nodes(),
-                    BorrowPcgActionKind::LabelLifetimeProjection(label) => label.renamed_nodes(),
-                    BorrowPcgActionKind::Restore(restore) => restore.renamed_nodes(),
-                    _ => &[],
-                };
-                for replacement in renamed {
-                    let from = replacement.from().display_string(ctxt);
-                    let to = replacement.to().display_string(ctxt);
-                    for target in renames.values_mut() {
-                        if *target == from {
-                            *target = to.clone();
-                        }
-                    }
-                    renames.entry(from).or_insert(to);
-                }
-            }
-        }
-        let no_renames = FxHashMap::default();
-        let plan_edge = |edge: BorrowPcgEdge<'vir>, renames: &FxHashMap<String, String>| {
-            let name = |node: String| renames.get(&node).cloned().unwrap_or(node);
-            let mut blocked = edge
-                .blocked_nodes(ctxt)
-                .map(|node| name(node.display_string(ctxt)))
-                .collect::<Vec<_>>();
-            let mut blocking = edge
-                .blocked_by_nodes(ctxt)
-                .map(|node| {
-                    let node: PcgNode<'vir> = node.into();
-                    name(node.display_string(ctxt))
-                })
-                .collect::<Vec<_>>();
-            blocked.sort();
-            blocking.sort();
-            let key = (self.ipir_edge_kind(edge.kind()), blocked, blocking);
-            // The nodes whose predicates the edge moves.
-            let preds_blocked = edge
-                .blocked_nodes(ctxt)
-                .filter_map(|node| match node {
-                    PcgNode::LifetimeProjection(rp) => local_node(rp),
-                    PcgNode::Place(_) => None,
-                })
-                .filter(|&node| self.is_planned_node(node))
-                .map(|node| {
-                    let node: PcgNode<'vir> = node.into();
-                    name(node.display_string(ctxt))
-                })
-                .collect::<Vec<_>>();
-            let preds_blocking = edge
-                .blocked_by_nodes(ctxt)
-                .filter_map(|node| match node {
-                    PcgNode::LifetimeProjection(node) => Some(node),
-                    PcgNode::Place(_) => None,
-                })
-                .filter(|&node| self.is_planned_node(node))
-                .map(|node| {
-                    let node: PcgNode<'vir> = node.into();
-                    name(node.display_string(ctxt))
-                })
-                .collect::<Vec<_>>();
-            PlanEdge {
-                edge,
-                key,
-                blocked: preds_blocked,
-                blocking: preds_blocking,
-            }
-        };
-        let before_edges = before
-            .edges()
-            .map(|edge| plan_edge(edge.to_owned_edge(), &renames))
-            .collect::<Vec<_>>();
-        let after_edges = after
-            .edges()
-            .map(|edge| plan_edge(edge.to_owned_edge(), &no_renames))
-            .collect::<Vec<_>>();
-        let before_keys = before_edges
-            .iter()
-            .map(|e| &e.key)
-            .collect::<FxHashSet<_>>();
-        let after_keys = after_edges.iter().map(|e| &e.key).collect::<FxHashSet<_>>();
-        let removed = before_edges
-            .iter()
-            .filter(|e| !after_keys.contains(&e.key))
-            .collect::<Vec<_>>();
-        let added = after_edges
-            .iter()
-            .filter(|e| !before_keys.contains(&e.key))
-            .collect::<Vec<_>>();
-        // How the diff differs from the edges of the PCG's actions.
-        let action_edges = actions
-            .iter()
-            .filter_map(|action| match action {
-                PcgAction::Borrow(action) => match action.kind() {
-                    BorrowPcgActionKind::AddEdge { edge } => Some((true, edge.clone())),
-                    BorrowPcgActionKind::RemoveEdge(edge) => Some((false, edge.clone())),
-                    _ => None,
-                },
-                PcgAction::Owned(_) => None,
-            })
-            .map(|(add, edge)| {
-                (
-                    add,
-                    plan_edge(edge, if add { &no_renames } else { &renames }).key,
-                )
-            })
-            .collect::<Vec<_>>();
-        let unmatched_actions = action_edges
-            .iter()
-            .filter(|(add, key)| {
-                if *add {
-                    !added.iter().any(|e| e.key == *key)
-                } else {
-                    !removed.iter().any(|e| e.key == *key)
-                }
-            })
-            .count();
-        let unmatched_diff = removed
-            .iter()
-            .filter(|e| !action_edges.iter().any(|(add, key)| !add && *key == e.key))
-            .count()
-            + added
-                .iter()
-                .filter(|e| !action_edges.iter().any(|(add, key)| *add && *key == e.key))
-                .count();
-        let summary = format!(
-            "(planner) removes {} edges, adds {}; {} edges of the actions not in the diff, {} of the diff not in the actions",
-            removed.len(),
-            added.len(),
-            unmatched_actions,
-            unmatched_diff
-        );
-        comment!(self, "{summary}");
-        self.ipir_event(IpirOp::Note(summary));
-        // 1. Remove: an edge gives its blocked nodes back once the edges
-        // giving its blocking nodes back are removed.
-        let order = Self::plan_order(&removed, |e| &e.blocked, |e| &e.blocking, Vec::new());
-        for i in order {
-            let mut to_skip = Vec::new();
-            self.pcs_handle_edge(
-                pcg.borrow_pcg(),
-                &removed[i].edge,
-                EdgeAction::Remove,
-                edge_to_loop,
-                &mut to_skip,
-                None,
-            )?;
-        }
-        // 2. The point's other actions, in the PCG's order.
-        for action in actions {
-            match action {
-                PcgAction::Borrow(action) => match action.kind() {
-                    BorrowPcgActionKind::AddEdge { .. } | BorrowPcgActionKind::RemoveEdge(_) => {}
-                    _ => self.borrow_action(pcg, action, edge_to_loop)?,
-                },
-                PcgAction::Owned(action) => self.pcg_repack(action.kind())?,
-            }
-        }
-        // 3. Add: an edge takes its blocked nodes once the edges producing
-        // them are added, and after the edges into the enclosing positions
-        // of its nodes' place (see `fold_order`).
-        let targets = added
-            .iter()
-            .map(|e| {
-                e.edge
-                    .blocked_by_nodes(ctxt)
-                    .filter_map(|node| match node {
-                        PcgNode::LifetimeProjection(node) => Some(node),
-                        PcgNode::Place(_) => None,
-                    })
-                    .filter(|&node| node.label().is_none() && self.has_own_predicates(node))
-                    .collect()
-            })
-            .collect();
-        let enclosed_by = self.enclosed_by(targets)?;
-        let order = Self::plan_order(&added, |e| &e.blocking, |e| &e.blocked, enclosed_by);
-        for i in order {
-            let mut to_skip = Vec::new();
-            self.pcs_handle_edge(
-                pcg.borrow_pcg(),
-                &added[i].edge,
-                EdgeAction::Add,
-                edge_to_loop,
-                &mut to_skip,
-                None,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Whether the planner follows the predicate of `node`: a local node
-    /// with own predicates that is not a future node.
-    fn is_planned_node(&self, node: NodeLp<'vir>) -> bool {
-        node.label() != Some(LifetimeProjectionLabel::Future) && self.has_own_predicates(node)
-    }
-
-    /// The order of `edges` in which each comes after the edges whose
-    /// `outputs` it takes as `inputs`, and after the edges `after` lists for
-    /// it; edges without outputs (into a place) as late as possible; the
-    /// edges' own order otherwise. A cycle is broken in the edges' order.
-    fn plan_order<'e>(
-        edges: &[&'e PlanEdge<'vir>],
-        outputs: impl Fn(&'e PlanEdge<'vir>) -> &'e Vec<String>,
-        inputs: impl Fn(&'e PlanEdge<'vir>) -> &'e Vec<String>,
-        after: Vec<Vec<usize>>,
-    ) -> Vec<usize> {
-        let n = edges.len();
-        let waits_for = (0..n)
-            .map(|i| {
-                let mut js = (0..n)
-                    .filter(|&j| {
-                        j != i
-                            && outputs(edges[j])
-                                .iter()
-                                .any(|o| inputs(edges[i]).contains(o))
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(more) = after.get(i) {
-                    js.extend(more.iter().copied());
-                }
-                js
-            })
-            .collect::<Vec<_>>();
-        let mut done = vec![false; n];
-        let mut order = Vec::with_capacity(n);
-        while order.len() < n {
-            let ready = |i: usize| !done[i] && waits_for[i].iter().all(|&j| done[j]);
-            let next = (0..n)
-                .find(|&i| ready(i) && !outputs(edges[i]).is_empty())
-                .or_else(|| (0..n).find(|&i| ready(i)))
-                .or_else(|| (0..n).find(|&i| !done[i]))
-                .unwrap();
-            done[next] = true;
-            order.push(next);
-        }
-        order
     }
 
     /// The order in which the `actions` of a phase are encoded: the PCG's,
@@ -4690,8 +4445,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 &cfpcs.actions(phase),
                 false,
                 (
-                    Self::phase_start_state(cfpcs, phase).borrow_pcg().graph(),
+                    Self::phase_start_state(cfpcs, phase),
                     cfpcs.states[phase].borrow_pcg().graph(),
+                    matches!(phase, EvalStmtPhase::PostOperands | EvalStmtPhase::PostMain),
                 ),
             )
         });
@@ -4717,6 +4473,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         pcg: &Pcg<'_, 'vir>,
         action: &BorrowPcgAction<'vir>,
         edge_to_loop: bool,
+        planned: bool,
     ) -> EncodeResult<'vir, (), E> {
         let mut to_skip = Vec::new();
         let renamed = match action.kind() {
@@ -4744,10 +4501,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 _ => {}
             }
         }
-        self.fold_from_parts(renamed)?;
+        // The planner gives a restored node its predicates by the future
+        // edges into it (see `planner`).
+        if !planned {
+            self.fold_from_parts(renamed)?;
+        }
         for replacement in renamed {
-            if let (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) =
-                (replacement.from(), replacement.to())
+            if !planned
+                && let (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) =
+                    (replacement.from(), replacement.to())
                 && let (Some(from), Some(to)) = (local_node(from), local_node(to))
                 && from.label() == Some(LifetimeProjectionLabel::Future)
                 && to.label().is_none()
@@ -4960,7 +4722,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             post_main,
             succ.actions(),
             edge_to_loop,
-            (post_main.borrow_pcg().graph(), succ.entry_graph()),
+            (post_main, succ.entry_graph(), false),
         );
         self.phase_start = None;
         self.indirect_predicate_state
@@ -6604,3 +6366,5 @@ impl<'vir, 'enc, E: TaskEncoder> PureRvalueEnc<'vir> for ImpureEncVisitor<'vir, 
         Ok(self.encode_place_with_snap(place)?.1)
     }
 }
+
+mod planner;
