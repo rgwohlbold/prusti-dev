@@ -3,7 +3,7 @@
 // in the graph, but once after it has been removed.
 fn write_inner<'a, 'b>(x: &'a mut &'b mut i32) {
     // PCG: bb0[1] pre_operands: Weaken x from E to W
-    // ~PCG: bb0[1] pre_operands: Weaken x from e to W
+    // PCG (forbidden): bb0[1] pre_operands: Weaken x from e to W
     **x = 5;
 }
 

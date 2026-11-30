@@ -14,8 +14,8 @@ fn from_nth(r: &mut List, n: usize) -> &mut List {
     // the expansions performed at bb9 are not conditional on bb2 -> bb5.
     // PCG: bb9[0] pre_operands: Add Edge {_4} -> {(*_4)}
     // PCG: bb9[2] pre_operands: Add Edge {_3} -> {(*_3)}
-    // ~PCG: bb9[0] pre_operands: Add Edge {_4} -> {(*_4)} under conditions bb2 -> bb5
-    // ~PCG: bb9[2] pre_operands: Add Edge {_3} -> {(*_3)} under conditions bb2 -> bb5
+    // PCG (forbidden): bb9[0] pre_operands: Add Edge {_4} -> {(*_4)} under conditions bb2 -> bb5
+    // PCG (forbidden): bb9[2] pre_operands: Add Edge {_3} -> {(*_3)} under conditions bb2 -> bb5
     if n == 0 {
         r
     } else {

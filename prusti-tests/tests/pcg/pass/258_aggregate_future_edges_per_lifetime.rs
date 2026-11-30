@@ -23,7 +23,7 @@ fn nested() {
     let mut s2 = S2 { x: &mut s1 };
     // PCG: bb0[26] post_main: s3↓'?23 -> (*_10)↓'?30 FUTURE
     // PCG: bb0[26] post_main: s3↓'?24 -> (*_10)↓'?31 FUTURE
-    // ~PCG: bb0[26] post_main: s3↓'?23 -> (*_10)↓'?31 FUTURE
+    // PCG (forbidden): bb0[26] post_main: s3↓'?23 -> (*_10)↓'?31 FUTURE
     let s3 = S3 { x: &mut s2 };
 }
 
@@ -39,7 +39,7 @@ fn generic() {
     let mut n = 4;
     let mut x = X8 { x: &mut n };
     // PCG: bb0[17] post_main: s1↓'?14 -> (*_7)↓'?18 FUTURE
-    // ~PCG: bb0[17] post_main: s1↓'?13 -> (*_7)↓'?18 FUTURE
+    // PCG (forbidden): bb0[17] post_main: s1↓'?13 -> (*_7)↓'?18 FUTURE
     let mut s1 = S8 { x: &mut x };
     let mut s2 = &mut s1;
 }

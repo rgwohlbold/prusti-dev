@@ -31,12 +31,12 @@ fn partial_pack_in_loop(mut x: X, mut a: u32, b: u32, t: bool) -> u32 {
     // into `x.f` and `x.i`.
     // PCG: bb3[1] pre_operands: x.f: E
     // PCG: bb3[1] pre_operands: x.i: E
-    // ~PCG: bb3[1] pre_operands: x: E
+    // PCG (forbidden): bb3[1] pre_operands: x: E
 
     // bb3[3] is `a = b`; `x` remains expanded across it.
     // PCG: bb3[3] post_main: x.f: E
     // PCG: bb3[3] post_main: x.i: E
-    // ~PCG: bb3[3] post_main: x: E
+    // PCG (forbidden): bb3[3] post_main: x: E
     while t {
         x.f.g = 1;
         a = b;

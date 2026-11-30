@@ -12,7 +12,7 @@ fn snapshot_before_join_weakening(mut node: Node) {
     // We use after bb4 instead of before bb5 because Prusti can refer to the version of `x` after bb4:
     // before bb5, the weaken has already occurred and x is inaccessible.
     // PCG: bb5[0] pre_operands: {*x after bb4} -> {(*x).next after bb4} under conditions bb0 -> bb2
-    // ~PCG: bb5[0] pre_operands: {*x before join bb5} -> {(*x).next before join bb5} under conditions bb0 -> bb2
+    // PCG (forbidden): bb5[0] pre_operands: {*x before join bb5} -> {(*x).next before join bb5} under conditions bb0 -> bb2
     let mut x = &mut node;
     x = match x.next {
         Some(box ref mut next) => next,

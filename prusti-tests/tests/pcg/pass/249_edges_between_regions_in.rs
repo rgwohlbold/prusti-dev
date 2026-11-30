@@ -17,12 +17,12 @@ trait AssocWithoutLifetime {
 fn params<T, U>(x: (T, U)) -> (T, U) {
     // PCG: bb0[0] pre_operands: Remote(_1)↓RegionsIn(T) -> x↓RegionsIn(T)
     // PCG: bb0[0] pre_operands: Remote(_1)↓RegionsIn(U) -> x↓RegionsIn(U)
-    // ~PCG: bb0[0] pre_operands: Remote(_1)↓RegionsIn(T) -> x↓RegionsIn(U)
-    // ~PCG: bb0[0] pre_operands: Remote(_1)↓RegionsIn(U) -> x↓RegionsIn(T)
+    // PCG (forbidden): bb0[0] pre_operands: Remote(_1)↓RegionsIn(T) -> x↓RegionsIn(U)
+    // PCG (forbidden): bb0[0] pre_operands: Remote(_1)↓RegionsIn(U) -> x↓RegionsIn(T)
     // PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(T) -> y↓RegionsIn(T)
     // PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(U) -> y↓RegionsIn(U)
-    // ~PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(T) -> y↓RegionsIn(U)
-    // ~PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(U) -> y↓RegionsIn(T)
+    // PCG (forbidden): bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(T) -> y↓RegionsIn(U)
+    // PCG (forbidden): bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(U) -> y↓RegionsIn(T)
     let y = x;
     y
 }
@@ -30,10 +30,10 @@ fn params<T, U>(x: (T, U)) -> (T, U) {
 fn borrow_pair<T, U>(mut x: (T, U)) -> (T, U) {
     // PCG: bb0[1] post_main: Add Edge x↓RegionsIn(T) before bb0[1]:PostMain -> r↓RegionsIn(T)
     // PCG: bb0[1] post_main: Add Edge x↓RegionsIn(U) before bb0[1]:PostMain -> r↓RegionsIn(U)
-    // ~PCG: bb0[1] post_main: Add Edge x↓RegionsIn(T) before bb0[1]:PostMain -> r↓RegionsIn(U)
-    // ~PCG: bb0[1] post_main: Add Edge x↓RegionsIn(U) before bb0[1]:PostMain -> r↓RegionsIn(T)
-    // ~PCG: bb0[1] post_main: Add Edge r↓RegionsIn(T) -> x↓RegionsIn(U) FUTURE
-    // ~PCG: bb0[1] post_main: Add Edge r↓RegionsIn(U) -> x↓RegionsIn(T) FUTURE
+    // PCG (forbidden): bb0[1] post_main: Add Edge x↓RegionsIn(T) before bb0[1]:PostMain -> r↓RegionsIn(U)
+    // PCG (forbidden): bb0[1] post_main: Add Edge x↓RegionsIn(U) before bb0[1]:PostMain -> r↓RegionsIn(T)
+    // PCG (forbidden): bb0[1] post_main: Add Edge r↓RegionsIn(T) -> x↓RegionsIn(U) FUTURE
+    // PCG (forbidden): bb0[1] post_main: Add Edge r↓RegionsIn(U) -> x↓RegionsIn(T) FUTURE
     let r = &mut x;
     let _ = r;
     x
@@ -42,16 +42,16 @@ fn borrow_pair<T, U>(mut x: (T, U)) -> (T, U) {
 fn assign_pair<T, U>(x: &mut (T, U), y: (T, U)) {
     // PCG: bb0[1] post_main: Add Edge y before bb0[1]:PostOperands↓RegionsIn(T) -> _3↓RegionsIn(T)
     // PCG: bb0[1] post_main: Add Edge y before bb0[1]:PostOperands↓RegionsIn(U) -> _3↓RegionsIn(U)
-    // ~PCG: bb0[1] post_main: Add Edge y before bb0[1]:PostOperands↓RegionsIn(T) -> _3↓RegionsIn(U)
-    // ~PCG: bb0[1] post_main: Add Edge y before bb0[1]:PostOperands↓RegionsIn(U) -> _3↓RegionsIn(T)
+    // PCG (forbidden): bb0[1] post_main: Add Edge y before bb0[1]:PostOperands↓RegionsIn(T) -> _3↓RegionsIn(U)
+    // PCG (forbidden): bb0[1] post_main: Add Edge y before bb0[1]:PostOperands↓RegionsIn(U) -> _3↓RegionsIn(T)
     *x = y;
 }
 
 fn alias_and_param<T: AssocWithoutLifetime>(x: (T, <T as AssocWithoutLifetime>::Out)) -> (T, <T as AssocWithoutLifetime>::Out) {
     // PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(T) -> y↓RegionsIn(T)
     // PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(<T as AssocWithoutLifetime>::Out) -> y↓RegionsIn(<T as AssocWithoutLifetime>::Out)
-    // ~PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(T) -> y↓RegionsIn(<T as AssocWithoutLifetime>::Out)
-    // ~PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(<T as AssocWithoutLifetime>::Out) -> y↓RegionsIn(T)
+    // PCG (forbidden): bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(T) -> y↓RegionsIn(<T as AssocWithoutLifetime>::Out)
+    // PCG (forbidden): bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(<T as AssocWithoutLifetime>::Out) -> y↓RegionsIn(T)
     let y = x;
     y
 }
@@ -59,8 +59,8 @@ fn alias_and_param<T: AssocWithoutLifetime>(x: (T, <T as AssocWithoutLifetime>::
 fn different_aliases<I: Iterator, J: Iterator>(x: (I::Item, J::Item)) -> (I::Item, J::Item) {
     // PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(<I as std::iter::Iterator>::Item) -> y↓RegionsIn(<I as std::iter::Iterator>::Item)
     // PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(<J as std::iter::Iterator>::Item) -> y↓RegionsIn(<J as std::iter::Iterator>::Item)
-    // ~PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(<I as std::iter::Iterator>::Item) -> y↓RegionsIn(<J as std::iter::Iterator>::Item)
-    // ~PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(<J as std::iter::Iterator>::Item) -> y↓RegionsIn(<I as std::iter::Iterator>::Item)
+    // PCG (forbidden): bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(<I as std::iter::Iterator>::Item) -> y↓RegionsIn(<J as std::iter::Iterator>::Item)
+    // PCG (forbidden): bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(<J as std::iter::Iterator>::Item) -> y↓RegionsIn(<I as std::iter::Iterator>::Item)
     let y = x;
     y
 }
@@ -71,8 +71,8 @@ fn aliases_sharing_a_lifetime<'a, T: AssocWithLifetime<'a> + AssocWithTwoLifetim
 ) -> (<T as AssocWithLifetime<'a>>::Out, <T as AssocWithTwoLifetimes<'a, 'a>>::Out) {
     // PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(<T as AssocWithLifetime<'_>>::Out) -> y↓RegionsIn(<T as AssocWithLifetime<'_>>::Out)
     // PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(<T as AssocWithTwoLifetimes<'_, '_>>::Out) -> y↓RegionsIn(<T as AssocWithTwoLifetimes<'_, '_>>::Out)
-    // ~PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(<T as AssocWithLifetime<'_>>::Out) -> y↓RegionsIn(<T as AssocWithTwoLifetimes<'_, '_>>::Out)
-    // ~PCG: bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(<T as AssocWithTwoLifetimes<'_, '_>>::Out) -> y↓RegionsIn(<T as AssocWithLifetime<'_>>::Out)
+    // PCG (forbidden): bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(<T as AssocWithLifetime<'_>>::Out) -> y↓RegionsIn(<T as AssocWithTwoLifetimes<'_, '_>>::Out)
+    // PCG (forbidden): bb0[1] post_main: Add Edge x before bb0[1]:PostOperands↓RegionsIn(<T as AssocWithTwoLifetimes<'_, '_>>::Out) -> y↓RegionsIn(<T as AssocWithLifetime<'_>>::Out)
     let y = x;
     y
 }

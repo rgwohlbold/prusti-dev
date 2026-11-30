@@ -24,8 +24,8 @@ fn local<'a>(t: T<'a>) -> Option<&'a i32> {
     // `u` is W on the `else` branch and read-expanded on the other, so the
     // join leaves it without capability until its StorageDead.
     // PCG: bb3[0] pre_operands: Weaken u from E to W
-    // ~PCG: bb4[0] pre_operands: u: W
-    // ~PCG: bb4[0] pre_operands: u: R
+    // PCG (forbidden): bb4[0] pre_operands: u: W
+    // PCG (forbidden): bb4[0] pre_operands: u: R
     // PCG: bb4[1] pre_main: Restore capability W to u.ctx
     // PCG: bb4[1] pre_main: Restore capability W to u.valid
     let u = t;
@@ -40,7 +40,7 @@ fn written(w: W<'_>, c: bool) {
     // Removing the expansion of `w`'s lifetime projection hands the loans of
     // `w.f` back, so `w.f` is weakened instead of being packed back into `w`.
     // PCG: bb1[1] pre_operands: Weaken w.f from E to W
-    // ~PCG: bb1[1] pre_operands: aggregate
+    // PCG (forbidden): bb1[1] pre_operands: aggregate
     if c {
         *w.f = 1;
     }

@@ -16,7 +16,7 @@ fn client() {
     // PCG: bb0[8] post_operands: f: R
     // PCG: bb0[8] post_operands: f.x: R
     // PCG: bb0[8] post_operands: f.y: R
-    // ~PCG: bb0[8] pre_operands: Collapse(RepackCollapse { to: _1, capability: R, guide: None, _marker: PhantomData<&()> })
+    // PCG (forbidden): bb0[8] pre_operands: Collapse(RepackCollapse { to: _1, capability: R, guide: None, _marker: PhantomData<&()> })
     let f_ref = &f;
     let j = *x_ref;
 }

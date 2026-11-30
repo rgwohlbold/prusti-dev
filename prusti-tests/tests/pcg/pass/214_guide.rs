@@ -67,7 +67,7 @@ fn join_collapses_constant_index_expansion_once(e: E, c: bool) {
         _ => {}
     }
     // PCG: bb7 -> bb8: Collapse(RepackCollapse { to: (_1@A).0, capability: W, guide: Some(ConstantIndex(ConstantIndex { offset: 0, min_length: 2, from_end: false })), _marker: PhantomData<&()> })
-    // ~PCG: bb7 -> bb8: Collapse(RepackCollapse { to: (_1@A).0, capability: W, guide: Some(ConstantIndex(ConstantIndex { offset: 1, min_length: 2, from_end: false })), _marker: PhantomData<&()> })
+    // PCG (forbidden): bb7 -> bb8: Collapse(RepackCollapse { to: (_1@A).0, capability: W, guide: Some(ConstantIndex(ConstantIndex { offset: 1, min_length: 2, from_end: false })), _marker: PhantomData<&()> })
 }
 
 /// Each branch expands `a` for read with a constant-index guide of its own
