@@ -2254,6 +2254,22 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 )),
             };
         }
+        // A box holds its referent in its snapshot, as a struct holds a field.
+        if ty.ty.is_box() {
+            let deref = place.project_deref(ctxt);
+            if !parts.contains(&deref) {
+                return Err(EncodeFullError::unsupported(
+                    format!("INTERNAL ERROR: no referent in the view of `{place:?}`"),
+                    vec![self.current_span()],
+                ));
+            }
+            let pure = self.ty_use_pure(ty.ty).expect_structlike();
+            let referent = pure.box_value_access(snap.downcast_ty());
+            let referent = self.view_value(deref, referent, pcg)?;
+            return Ok(pure
+                .with_box_value(snap.downcast_ty(), referent)
+                .upcast_ty());
+        }
         let fields = place.expand_field(None, ctxt).map_err(|_| {
             EncodeFullError::unsupported(
                 format!("INTERNAL ERROR: no fields in the view of `{place:?}`"),
@@ -2558,7 +2574,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     other => unreachable!("fields of generic type in {other:?}"),
                 };
                 let arg_positions = nodes.arg_positions(arg);
-                let field_keys: Vec<_> = match child_keys(Part::Field(field_idx)) {
+                // The boxed value is the child that dereferences the box.
+                let part = if boxed_value {
+                    Part::Referent
+                } else {
+                    Part::Field(field_idx)
+                };
+                let field_keys: Vec<_> = match child_keys(part) {
                     // Only the field's positions that are `base`'s are cast;
                     // the others belong to other nodes of the value.
                     Some(keys) => keys

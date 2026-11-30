@@ -70,3 +70,20 @@ fn takes_box(b: Box<i32>) {
 fn call_takes_box() {
     takes_box(Box::new(4));
 }
+
+struct Holder<'a> {
+    r: &'a mut i32,
+}
+
+// Reading through the box keeps a view of its referent, which the move reads.
+fn move_after_read_through(b: Box<Holder>) {
+    let v = *b.r;
+    let c = b;
+    prusti_assert!(*c.r == v);
+}
+
+fn move_after_read_through_nested(b: Box<Box<Holder>>) {
+    let v = *b.r;
+    let c = b;
+    prusti_assert!(*c.r == v);
+}
