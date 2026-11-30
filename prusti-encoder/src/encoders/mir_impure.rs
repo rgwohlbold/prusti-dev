@@ -178,7 +178,6 @@ enum StmtPoint {
     Effect(StmtEffect),
 }
 
-/// One of the two effects of a statement in the encoding (see `StmtPoint`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum StmtEffect {
     Operands,
@@ -186,7 +185,6 @@ pub(crate) enum StmtEffect {
 }
 
 impl StmtEffect {
-    /// The phase that starts right after the effect.
     fn following_phase(self) -> EvalStmtPhase {
         match self {
             StmtEffect::Operands => EvalStmtPhase::PostOperands,
@@ -293,22 +291,16 @@ type Coercion<'vir> = (MaybeLabelledPlace<'vir>, MirBuiltinUseCastOutput<'vir>);
 /// Nodes of one place to fold, each from its children.
 type NodeFolds<'vir> = Vec<(NodeLp<'vir>, Vec<Child<'vir>>)>;
 
-/// A label where the encoder reads places: one at a location the PCG names,
-/// or one right after a statement's effect, which the PCG names none for.
+/// A label where the encoder reads places.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum BodyLabel {
-    /// The label of a location the PCG names (see `get_location_label`).
     Snapshot(SnapshotLocation),
-    /// The label right after the operands' or the main effect of the
-    /// statement at the location (`post_operands`, `post_main`). The
-    /// encoding has encoded the effect there, while the PCG's state at its
-    /// location precedes it: the PCG state after the following phase's
-    /// actions, which contains the effect, describes it.
+    /// Right after an effect (`post_operands`, `post_main`), which the PCG
+    /// has no location for.
     AfterEffect(mir::Location, StmtEffect),
 }
 
 impl BodyLabel {
-    /// The label at the start of the actions of `phase` at `location`.
     fn phase_start(location: mir::Location, phase: EvalStmtPhase) -> Self {
         match phase {
             EvalStmtPhase::PostOperands => BodyLabel::AfterEffect(location, StmtEffect::Operands),
@@ -319,8 +311,7 @@ impl BodyLabel {
         }
     }
 
-    /// The PCG's location of the label: for a label right after an effect,
-    /// that of the label before the effect.
+    /// The PCG's location of the label; before the effect for `AfterEffect`.
     fn snapshot_location(self) -> SnapshotLocation {
         match self {
             BodyLabel::Snapshot(at) => at,
@@ -331,34 +322,27 @@ impl BodyLabel {
     }
 }
 
-/// A PCG state, and the label at which the encoded program is in the state it
-/// describes, or `None` where the expression reading it is evaluated in that
-/// state, e.g. in a loop invariant: places read in it are read under the
-/// label.
+/// A PCG state and the label it describes; `None` reads it unlabelled, e.g.
+/// in a loop invariant.
 #[derive(Clone)]
 pub(crate) struct LabelledPcg<'a, 'vir> {
     pcg: Pcg<'a, 'vir>,
     label: Option<BodyLabel>,
 }
 
-/// When the encoder created a node's predicates, relative to a label. Their
-/// keys are the values at the label in either case.
+/// When a node's predicates were created, relative to the label of their keys.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Created {
-    /// Before the label, so the state there holds them: e.g. a call gives
-    /// back its results before the label that follows its effect.
+    /// Held at the label, e.g. a call's results.
     BeforeLabel(BodyLabel),
-    /// After the label, so the state there does not hold them: e.g. a fold
-    /// or an unfold in the phase that starts at the label, or at the label of
-    /// its base's keys.
+    /// Not held at the label, e.g. created by a fold or an unfold after it.
     AfterLabel(BodyLabel),
 }
 
 /// What the encoder tracks about the nodes' predicates along the CFG edges.
 #[derive(Default, Clone)]
 pub(crate) struct NodeState<'vir> {
-    /// When the encoder created the predicates of each node that has them,
-    /// by a fold, an unfold of its parent, or a call giving them back.
+    /// When each node's predicates were created.
     created: FxHashMap<NodeLp<'vir>, Created>,
 }
 
@@ -374,7 +358,6 @@ impl<'vir> NodeState<'vir> {
         self.created.insert(node, Created::AfterLabel(label));
     }
 
-    /// Moves the records of renamed nodes to their new names.
     fn rename(&mut self, renamed: &[NodeReplacement<'vir>]) {
         let moved = renamed
             .iter()
@@ -389,8 +372,8 @@ impl<'vir> NodeState<'vir> {
         self.created.extend(moved);
     }
 
-    /// The nodes of `place` whose predicates were created after a label that
-    /// satisfies `is_label`, so that the state there does not hold them.
+    /// The nodes of `place` whose predicates are not held at the labels that
+    /// satisfy `is_label`, since they were created after them.
     fn nodes_created_after(
         &self,
         place: MaybeLabelledPlace<'vir>,
@@ -1692,8 +1675,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         })
     }
 
-    /// The PCG state that describes the encoded program at `label` (see
-    /// `BodyLabel::AfterEffect`).
+    /// The PCG state at `label`.
     fn pcg_state_of(&mut self, label: BodyLabel) -> Option<Pcg<'enc, 'vir>> {
         match label {
             BodyLabel::Snapshot(at) => self.state_at_label(at),
@@ -4401,8 +4383,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         }
     }
 
-    /// The Viper label of `label`, in the copy of its block that precedes the
-    /// current block (see `labelled_block_pres`).
+    /// The Viper label of `label`.
     fn vir_label(&self, label: BodyLabel) -> vir::OldLabel<'vir> {
         match label {
             BodyLabel::Snapshot(at) => self.get_location_label(at),
