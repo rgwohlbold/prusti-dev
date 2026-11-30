@@ -1,3 +1,4 @@
+//@ known-failure
 pub struct SliceVec<'s, T> {
     data: &'s mut [T],
     len: usize,

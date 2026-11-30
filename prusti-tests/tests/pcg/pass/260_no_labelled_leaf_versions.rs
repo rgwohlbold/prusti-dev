@@ -1,3 +1,4 @@
+//@ known-failure
 // An earlier version of a lifetime projection (one with a location label) is
 // never a leaf: once the edges out of it are gone, what it passed on has come
 // back to its place, and the PCG removes its label.

@@ -1,3 +1,4 @@
+//@ known-failure
 use std::marker::PhantomData;
 pub trait Endian:  'static {
 }

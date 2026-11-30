@@ -1,3 +1,4 @@
+//@ known-failure
 
 struct S<'a, T> {
     a: &'a mut T

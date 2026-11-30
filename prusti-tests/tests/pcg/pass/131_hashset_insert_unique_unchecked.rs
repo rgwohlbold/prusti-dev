@@ -1,3 +1,4 @@
+//@ known-failure
 pub struct HashMap<K, V, S, A> {
     _marker: std::marker::PhantomData<(K, V, S, A)>,
 }

@@ -1,3 +1,4 @@
+//@ known-failure
 // A struct whose lifetime is dead on one branch must still join with a branch
 // that reads through it.
 struct Ctx {

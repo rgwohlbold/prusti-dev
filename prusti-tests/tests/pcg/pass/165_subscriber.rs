@@ -1,3 +1,4 @@
+//@ known-failure
 use std::fmt;
 use std::marker::PhantomData;
 

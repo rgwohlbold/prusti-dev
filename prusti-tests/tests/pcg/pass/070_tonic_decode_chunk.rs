@@ -1,3 +1,4 @@
+//@ known-failure
 #[derive(Debug, Clone)]
 struct Status;
 

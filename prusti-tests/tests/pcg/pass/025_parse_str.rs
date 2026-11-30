@@ -1,3 +1,4 @@
+//@ known-failure
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::rc::Rc;

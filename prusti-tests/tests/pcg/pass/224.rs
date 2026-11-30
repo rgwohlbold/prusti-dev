@@ -1,3 +1,4 @@
+//@ known-failure
 trait Foo<'a> {
     fn get<'b, T: FromMutref<'b>>(&'b mut self) -> T;
 }

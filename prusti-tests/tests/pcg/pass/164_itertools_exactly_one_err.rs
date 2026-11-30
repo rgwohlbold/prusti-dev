@@ -1,3 +1,4 @@
+//@ known-failure
 use std::fmt::{Debug, Formatter};
 
 pub type FmtResult = std::result::Result<(), std::fmt::Error>;

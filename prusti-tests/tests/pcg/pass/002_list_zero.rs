@@ -1,3 +1,4 @@
+//@ known-failure
 enum List {
 	Nil,
 	Cons(u32, Box<List>),

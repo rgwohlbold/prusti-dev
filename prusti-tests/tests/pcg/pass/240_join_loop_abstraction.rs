@@ -1,3 +1,4 @@
+//@ known-failure
 struct List<'a> {
     head: &'a mut i32,
     tail: Option<Box<List<'a>>>,

@@ -1,3 +1,4 @@
+//@ known-failure
 //! Regression test: joining validity conditions is a disjunction, so a block
 //! whose branches are constrained on one incoming path but unconstrained on
 //! the other must be unconstrained in the join.

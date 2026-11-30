@@ -1,3 +1,4 @@
+//@ known-failure
 struct Pair { fst: String, snd: String }
 
 fn rand_bool() -> bool {

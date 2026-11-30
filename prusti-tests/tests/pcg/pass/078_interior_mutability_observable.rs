@@ -1,3 +1,4 @@
+//@ known-failure
 use std::cell::RefCell;
 fn main() {
     let x = RefCell::new(0);

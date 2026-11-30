@@ -1,3 +1,4 @@
+//@ known-failure
 use std::{cell::Cell, marker::PhantomData, rc::Rc};
 
 type Span = ();

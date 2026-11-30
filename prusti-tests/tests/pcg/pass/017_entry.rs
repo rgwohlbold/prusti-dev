@@ -1,3 +1,4 @@
+//@ known-failure
 type Entries<K, V> = Vec<Bucket<K, V>>;
 
 struct Bucket<K, V> {

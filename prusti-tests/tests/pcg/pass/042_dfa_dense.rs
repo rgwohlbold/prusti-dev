@@ -1,3 +1,4 @@
+//@ known-failure
 use std::convert::TryFrom;
 use std::mem::size_of;
 

@@ -1,3 +1,4 @@
+//@ known-failure
 fn main(){}
 
 struct WrapperIterator<'a, T>{

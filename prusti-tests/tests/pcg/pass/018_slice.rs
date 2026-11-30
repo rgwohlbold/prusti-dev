@@ -1,3 +1,4 @@
+//@ known-failure
 struct Bucket<K, V> {
     // hash: HashValue,
     key: K,

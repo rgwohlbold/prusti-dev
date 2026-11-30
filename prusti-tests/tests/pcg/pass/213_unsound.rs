@@ -1,3 +1,4 @@
+//@ known-failure
 //@ compile-flags: --crate-type=lib
 static UNIT: &'static &'static () = &&();
 

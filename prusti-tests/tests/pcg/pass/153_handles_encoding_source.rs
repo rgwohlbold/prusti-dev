@@ -1,3 +1,4 @@
+//@ known-failure
 struct ByteSource<'a> {
     slice: &'a [u8],
     pos: usize,

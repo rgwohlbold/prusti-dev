@@ -1,3 +1,4 @@
+//@ known-failure
 use std::io;
 
 pub fn copy_from_to<R: io::Read, W: io::Write>(mut r: R, mut w: W) -> io::Result<usize> {

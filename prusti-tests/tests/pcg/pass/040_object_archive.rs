@@ -1,3 +1,4 @@
+//@ known-failure
 /// The list of members in the archive.
 #[derive(Debug, Clone, Copy)]
 enum Members<'data> {

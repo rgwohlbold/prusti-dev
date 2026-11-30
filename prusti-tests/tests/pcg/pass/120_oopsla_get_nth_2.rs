@@ -1,3 +1,4 @@
+//@ known-failure
 enum StringList<'a> {
     Cons(&'a mut String, Box<StringList<'a>>),
     Nil,

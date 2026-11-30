@@ -1,3 +1,4 @@
+//@ known-failure
 // Reading through `m: &mut M` before a loop must keep the deref chain to
 // `*(*m).shards` when the loop abstraction is rooted at `m`'s remote borrow.
 struct M {

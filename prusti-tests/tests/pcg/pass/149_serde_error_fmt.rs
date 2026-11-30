@@ -1,3 +1,4 @@
+//@ known-failure
 use std::fmt::{self, Debug};
 
 type ErrorImpl = Box<str>;

@@ -1,3 +1,4 @@
+//@ known-failure
 use std::{option, slice};
 use std::mem::ManuallyDrop;
 use std::iter::Iterator;

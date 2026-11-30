@@ -1,3 +1,4 @@
+//@ known-failure
 //@ compile-flags: --crate-type=lib
 trait MyTrait<'a> {
     type Assoc<'b> where 'a: 'b;

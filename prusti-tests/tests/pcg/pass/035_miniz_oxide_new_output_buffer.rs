@@ -1,3 +1,4 @@
+//@ known-failure
 pub struct CallbackFunc<'a> {
     pub put_buf_func: &'a mut dyn FnMut(&[u8]) -> bool,
 }

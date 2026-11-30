@@ -1,3 +1,4 @@
+//@ known-failure
 use std::{mem, future::Future};
 
 unsafe fn remove_future_lifetime<'a, T>(

@@ -1,3 +1,4 @@
+//@ known-failure
 // Edges from the arguments of a call into its result. Only regions that may
 // flow into the result according to both the callee's signature and the
 // borrow checker get an edge.

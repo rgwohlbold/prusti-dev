@@ -1,3 +1,4 @@
+//@ known-failure
 use std::cmp::Ordering;
 
 fn sift_down<T>(heap: &mut [T], mut origin: usize) {

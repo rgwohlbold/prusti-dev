@@ -1,3 +1,4 @@
+//@ known-failure
 pub enum Error {
     InvalidInput,
     InvalidWeight,

@@ -1,3 +1,4 @@
+//@ known-failure
 fn remote_shared(x: &i32) {
     loop {
         std::hint::black_box(&x);

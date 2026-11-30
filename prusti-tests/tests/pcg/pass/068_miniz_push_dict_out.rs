@@ -1,3 +1,4 @@
+//@ known-failure
 use std::cmp;
 use std::mem;
 

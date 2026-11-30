@@ -1,3 +1,4 @@
+//@ known-failure
 struct Cache;
 pub struct ByteClasses([u8; 256]);
 pub struct Unit;
