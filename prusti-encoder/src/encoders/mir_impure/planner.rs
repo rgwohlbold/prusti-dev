@@ -434,20 +434,23 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         .into_iter()
         .flat_map(|c| before.places_with_capability(c))
         .collect::<FxHashSet<_>>();
+        // Whether the lifetime of `node` lives on in a place inside the
+        // node's (e.g. a dereferenced reference's).
+        let lives_on_inside = |node: &NodeLp<'vir>| {
+            nodes_before.iter().any(|inner| {
+                inner.region_idx() == node.region_idx()
+                    && is_inside(inner.base().place(), node.base().place())
+            })
+        };
         let implicit = nodes
             .iter()
             .filter(|(n, node)| {
                 node.label().is_none()
-                        && node.base().is_current()
-                        && !names_before.contains(*n)
-                        && places.contains(&node.base().place())
-                        && self.is_planned_node(**node)
-                        // The lifetime lives on in a place inside the node's
-                        // (e.g. a dereferenced reference's).
-                        && !nodes_before.iter().any(|inner| {
-                            inner.region_idx() == node.region_idx()
-                                && is_inside(inner.base().place(), node.base().place())
-                        })
+                    && node.base().is_current()
+                    && !names_before.contains(*n)
+                    && places.contains(&node.base().place())
+                    && self.is_planned_node(**node)
+                    && !lives_on_inside(node)
             })
             .map(|(n, _)| n.clone())
             .collect();

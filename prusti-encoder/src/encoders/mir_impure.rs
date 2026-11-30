@@ -3971,9 +3971,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                                 .collect::<Vec<_>>();
                             (!entries.is_empty()).then(|| ipir_one_of(&entries))
                         };
+                        // The places are empty when the IR is not recorded.
                         let sides = IpirSides {
-                            lhs: entries(&places[..1]),
-                            rhs: entries(&places[1..]),
+                            lhs: entries(places.get(..1).unwrap_or_default()),
+                            rhs: entries(places.get(1..).unwrap_or_default()),
                         };
                         self.stmts(before);
                         for wand in call_wands {
