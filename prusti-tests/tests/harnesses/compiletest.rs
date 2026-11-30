@@ -25,8 +25,8 @@ use ui_test::{
     AbortCheck, Args, Config,
 };
 
-/// The test groups, each with `fail`, `pass` and `ui` tests in `prusti-tests/tests/<group>/`, and
-/// the environment that Prusti runs them in.
+/// The test groups, each with `fail`, `pass` and `ui` tests (or some of them) in
+/// `prusti-tests/tests/<group>/`, and the environment that Prusti runs them in.
 const GROUPS: [(&str, &[(&str, &str)]); 5] = [
     // Test the parsing of specifications. This doesn't run the verifier.
     ("parse", &[("PRUSTI_VERIFY_MODE", "compile-only")]),
