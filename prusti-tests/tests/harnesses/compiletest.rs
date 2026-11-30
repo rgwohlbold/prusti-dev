@@ -27,7 +27,7 @@ use ui_test::{
 
 /// The test groups, each with `fail`, `pass` and `ui` tests in `prusti-tests/tests/<group>/`, and
 /// the environment that Prusti runs them in.
-const GROUPS: [(&str, &[(&str, &str)]); 4] = [
+const GROUPS: [(&str, &[(&str, &str)]); 5] = [
     // Test the parsing of specifications. This doesn't run the verifier.
     ("parse", &[("PRUSTI_VERIFY_MODE", "compile-only")]),
     // Test the type-checking of specifications. This doesn't run the verifier.
@@ -36,6 +36,8 @@ const GROUPS: [(&str, &[(&str, &str)]); 4] = [
     ("verify", &[("PRUSTI_CHECK_OVERFLOWS", "false")]),
     // Test the verifier with overflow checks enabled.
     ("verify_overflow", &[]),
+    // Test the verifier on the test programs of the PCG, as `verify` does.
+    ("pcg", &[("PRUSTI_CHECK_OVERFLOWS", "false")]),
 ];
 
 type TestsResult = ui_test::color_eyre::Result<()>;
@@ -163,6 +165,8 @@ pub(crate) fn run() -> TestsResult {
             });
         configs.extend([fail, pass, ui]);
     }
+    // A group need not have all three kinds of tests.
+    configs.retain(|config| config.root_dir.exists());
     for config in &mut configs {
         config.with_args(&args);
         // Only `ui` tests have expected output files; `--bless` would write empty ones next to
