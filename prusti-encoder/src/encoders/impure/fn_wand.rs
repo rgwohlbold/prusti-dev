@@ -541,6 +541,33 @@ impl<'vir> WandEncOutput<'vir> {
             .collect::<Vec<_>>()
             .into_iter();
 
+        // The post-states of arguments on the left side of a wand: the caller
+        // holds them until it gives them up to apply the wand. They are keyed
+        // as an argument given back: by its snapshot before the call, extended
+        // after it.
+        let mut post_states = self
+            .wands
+            .iter()
+            .flat_map(|wand| wand.lhs.iter().copied())
+            .filter(|g| matches!(g.base(), ArgIdxOrResult::Argument(_)))
+            .collect::<Vec<_>>();
+        post_states.sort();
+        post_states.dedup();
+        let post_state_posts = post_states
+            .into_iter()
+            .filter_map(|g| {
+                self.encode_predicates_for_function_shape_node(
+                    vcx,
+                    deps,
+                    g,
+                    None,
+                    |i| vcx.mk_old_expr(local_defs[i].impure_snap),
+                    None,
+                )
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
+
         let output_posts = self.outputs().filter_map(|g| {
             self.encode_predicates_for_function_shape_node(
                 vcx,
@@ -551,7 +578,9 @@ impl<'vir> WandEncOutput<'vir> {
                 None,
             )
         });
-        unblocked_input_posts.chain(output_posts)
+        unblocked_input_posts
+            .chain(post_state_posts)
+            .chain(output_posts)
     }
 
     pub fn wand_posts<'a, E: TaskEncoder>(
@@ -1440,6 +1469,38 @@ mod tests {
         );
     }
 
+    /// Two arguments exchange what is behind them: each one's post-state
+    /// receives the other one's contents, so both are on the left side, and
+    /// the wand gives back both arguments' contents from before the call.
+    #[test]
+    fn swap_arguments() {
+        assert_wands(
+            "fn f<'a, 'b>(x: &'a mut &'b mut i32, y: &'a mut &'b mut i32) { std::mem::swap(x, y) }",
+            r#"
+            p_Ref_mutable_ind(extend_Ref_mutable(old(x), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0()), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
+            p_Ref_mutable_ind(extend_Ref_mutable(old(y), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0()), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
+            --*
+            p_Ref_mutable_ind(old(extend_Ref_mutable(old(x), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
+            p_Ref_mutable_ind(old(extend_Ref_mutable(old(y), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
+            "#,
+        );
+    }
+
+    /// As `swap_arguments`, for a type parameter.
+    #[test]
+    fn swap_type_parameters() {
+        assert_wands(
+            "fn f<T>(x: &mut T, y: &mut T) { std::mem::swap(x, y) }",
+            r#"
+            p_Ref_mutable_ind(extend_Ref_mutable(old(x), T$0, p_Ref_mutable_lft_0()), T$0, p_Ref_mutable_ty_0(p_Param_all()))
+            p_Ref_mutable_ind(extend_Ref_mutable(old(y), T$0, p_Ref_mutable_lft_0()), T$0, p_Ref_mutable_ty_0(p_Param_all()))
+            --*
+            p_Ref_mutable_ind(old(extend_Ref_mutable(old(x), T$0, p_Ref_mutable_lft_0())), T$0, p_Ref_mutable_ty_0(p_Param_all()))
+            p_Ref_mutable_ind(old(extend_Ref_mutable(old(y), T$0, p_Ref_mutable_lft_0())), T$0, p_Ref_mutable_ty_0(p_Param_all()))
+            "#,
+        );
+    }
+
     /// Two values of a type parameter passed by value: the post-states the PCG
     /// gives them are out of the caller's reach, so the result alone is on the
     /// left side, and both are given back once it expires.
@@ -1482,7 +1543,8 @@ mod tests {
         );
     }
 
-    /// The nested lifetimes are given back by the wand, not the postcondition.
+    /// The postcondition gives the caller `**x` after the call, and the wand
+    /// gives back `**x` and `*y` from before it.
     #[test]
     fn contract_store_into_argument() {
         assert_contract(
@@ -1492,12 +1554,13 @@ mod tests {
             requires p_Ref_mutable_ind(extend_Ref_mutable(p_Ref_mutable_snap(_1p, s_Ref_mutable_type(s_Int_i32_type())), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0()), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
             requires p_Ref_mutable_ind(p_Ref_mutable_snap(_2p, s_Int_i32_type()), s_Int_i32_type(), p_Ref_mutable_lft_0())
             ensures p_Ref_mutable_ind(old(p_Ref_mutable_snap(_1p, s_Ref_mutable_type(s_Int_i32_type()))), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())
+            ensures p_Ref_mutable_ind(extend_Ref_mutable(old(p_Ref_mutable_snap(_1p, s_Ref_mutable_type(s_Int_i32_type()))), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0()), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
             "#,
         );
     }
 
-    /// The predicates of `v` are given back by the wand, not the
-    /// postcondition.
+    /// The postcondition gives the caller `*t` after the call, and the wand
+    /// gives back `*t` and `v` from before it.
     #[test]
     fn contract_store_type_parameter_into_argument() {
         assert_contract(
@@ -1508,6 +1571,26 @@ mod tests {
             requires p_Ref_mutable_ind(extend_Ref_mutable(p_Ref_mutable_snap(_1p, s_Two_type(T$0)), s_Two_type(T$0), p_Ref_mutable_lft_0()), s_Two_type(T$0), p_Ref_mutable_ty_0(p_Param_Two(p_Two_ty_0(p_Param_all()))))
             requires p_Param_ind(p_Param_snap(_2p, T$0), T$0, p_Param_all())
             ensures p_Ref_mutable_ind(old(p_Ref_mutable_snap(_1p, s_Two_type(T$0))), s_Two_type(T$0), p_Ref_mutable_lft_0())
+            ensures p_Ref_mutable_ind(extend_Ref_mutable(old(p_Ref_mutable_snap(_1p, s_Two_type(T$0))), s_Two_type(T$0), p_Ref_mutable_lft_0()), s_Two_type(T$0), p_Ref_mutable_ty_0(p_Param_Two(p_Two_ty_0(p_Param_all()))))
+            "#,
+        );
+    }
+
+    /// The post-states of the arguments are given to the caller, which gives
+    /// them up to apply the wand.
+    #[test]
+    fn contract_swap_type_parameters() {
+        assert_contract(
+            "fn f<T>(x: &mut T, y: &mut T) { std::mem::swap(x, y) }",
+            r#"
+            requires p_Ref_mutable_ind(p_Ref_mutable_snap(_1p, T$0), T$0, p_Ref_mutable_lft_0())
+            requires p_Ref_mutable_ind(extend_Ref_mutable(p_Ref_mutable_snap(_1p, T$0), T$0, p_Ref_mutable_lft_0()), T$0, p_Ref_mutable_ty_0(p_Param_all()))
+            requires p_Ref_mutable_ind(p_Ref_mutable_snap(_2p, T$0), T$0, p_Ref_mutable_lft_0())
+            requires p_Ref_mutable_ind(extend_Ref_mutable(p_Ref_mutable_snap(_2p, T$0), T$0, p_Ref_mutable_lft_0()), T$0, p_Ref_mutable_ty_0(p_Param_all()))
+            ensures p_Ref_mutable_ind(old(p_Ref_mutable_snap(_1p, T$0)), T$0, p_Ref_mutable_lft_0())
+            ensures p_Ref_mutable_ind(old(p_Ref_mutable_snap(_2p, T$0)), T$0, p_Ref_mutable_lft_0())
+            ensures p_Ref_mutable_ind(extend_Ref_mutable(old(p_Ref_mutable_snap(_1p, T$0)), T$0, p_Ref_mutable_lft_0()), T$0, p_Ref_mutable_ty_0(p_Param_all()))
+            ensures p_Ref_mutable_ind(extend_Ref_mutable(old(p_Ref_mutable_snap(_2p, T$0)), T$0, p_Ref_mutable_lft_0()), T$0, p_Ref_mutable_ty_0(p_Param_all()))
             "#,
         );
     }
