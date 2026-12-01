@@ -31,6 +31,7 @@ use pcg::{
     utils::{
         AnalysisLocation, CompilerCtxt, HasPlace, Place, PrefixRelation, SnapshotLocation,
         display::DisplayWithCtxt, maybe_old::MaybeLabelledPlace, maybe_remote::MaybeRemotePlace,
+        place::remote::RemotePlace,
     },
 };
 use prusti_interface::PrustiError;
@@ -3316,7 +3317,17 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 // For a borrow e.g. let x = &mut y; the capability to `y` is
                 // folded into the Rvalue `&mut y` that is stored in `x`. This
                 // reverses that effect
-                let assigned = borrow.assigned_ref();
+                let mut assigned = borrow.assigned_ref();
+                // A reference whose lifetime projection is an earlier version
+                // is read at that version's label, e.g. `r` before `f(&mut r)`
+                // changed it.
+                if let MaybeLabelledPlace::Current(place) = assigned
+                    && let Some(PcgNode::LifetimeProjection(node)) =
+                        edge.blocked_by_nodes(self.pcg_ctxt()).next()
+                    && let Some(LifetimeProjectionLabel::Location(at)) = node.label()
+                {
+                    assigned = MaybeLabelledPlace::new(place, Some(at));
+                }
                 let holder_node = borrow.holder().and_then(|_| {
                     edge.blocked_by_nodes(self.pcg_ctxt())
                         .find_map(|node| match node {
@@ -3602,8 +3613,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                             .iter()
                             .map(|&arg| vcx.mk_local_labelled_old_expr(arg, label_pre))
                             .collect::<Vec<_>>();
-                        let before =
-                            wands.before_apply(vcx, self.deps, result, label_post, call_ctx)?;
+                        let before = wands.before_apply(
+                            vcx, self.deps, result, &arg_snaps, label_post, call_ctx,
+                        )?;
                         let after =
                             wands.after_apply(vcx, self.deps, &arg_snaps, label_pre, call_ctx)?;
                         let call_wands =
@@ -3662,6 +3674,21 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
         }
         let is_result_place = |place: Place<'vir>| place.local == mir::RETURN_PLACE;
+        // The nodes a wand gives back, which its package unblocks.
+        let by_wand = self
+            .wands
+            .blocked_inputs()
+            .into_iter()
+            .filter_map(|g| {
+                let region_idx = self.wands.body_region_idx(self.vcx, g.into())?;
+                let node: BlockedNode<'vir> = LifetimeProjection::<'vir, RemotePlace>::from_index(
+                    RemotePlace::new(g.mir_local()),
+                    region_idx,
+                )
+                .into();
+                Some(node)
+            })
+            .collect::<Vec<_>>();
         // The nodes are unblocked together, as in a package: an edge blocking
         // several of them is removed once.
         let mut given_back = Vec::new();
@@ -3669,18 +3696,19 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             let actions = UnblockGraph::for_nodes([node], state, ctxt)
                 .actions(ctxt)
                 .unwrap();
-            let through_result = actions.iter().any(|action| {
-                let edge = action.edge();
-                edge.blocked_by_nodes(ctxt).any(|node| match node {
-                    PcgNode::Place(place) => is_result_place(place.place()),
-                    PcgNode::LifetimeProjection(rp) => is_result_place(rp.base().place()),
-                }) || edge.blocked_nodes(ctxt).any(|node| match node {
-                    PcgNode::Place(place) => is_result_place(place.place()),
-                    PcgNode::LifetimeProjection(rp) => {
-                        local_node(rp).is_some_and(|node| is_result_place(node.base().place()))
-                    }
-                })
-            });
+            let through_result = by_wand.contains(&node)
+                || actions.iter().any(|action| {
+                    let edge = action.edge();
+                    edge.blocked_by_nodes(ctxt).any(|node| match node {
+                        PcgNode::Place(place) => is_result_place(place.place()),
+                        PcgNode::LifetimeProjection(rp) => is_result_place(rp.base().place()),
+                    }) || edge.blocked_nodes(ctxt).any(|node| match node {
+                        PcgNode::Place(place) => is_result_place(place.place()),
+                        PcgNode::LifetimeProjection(rp) => {
+                            local_node(rp).is_some_and(|node| is_result_place(node.base().place()))
+                        }
+                    })
+                });
             comment!(
                 self,
                 "give back {}{}",

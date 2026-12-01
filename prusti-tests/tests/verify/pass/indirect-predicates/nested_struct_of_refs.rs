@@ -25,5 +25,3 @@ fn write_through_inner() {
     *o.inner.right = 20;
     assert!(a == 10 && b == 20);
 }
-
-fn main() {}

@@ -14,8 +14,8 @@ use crate::encoders::{
 };
 use pcg::{
     borrow_pcg::{
-        FunctionData, FunctionShape, FunctionShapeInput, FunctionShapeNode, FunctionShapeOutput,
-        GeneralizedLifetime, MakeFunctionShapeError,
+        ArgIdxOrResult, FunctionData, FunctionShape, FunctionShapeInput, FunctionShapeNode,
+        FunctionShapeOutput, GeneralizedLifetime, MakeFunctionShapeError,
         borrow_pcg_edge::BlockedNode,
         region_projection::{
             ExtractRegionsCtxt, Generalized, LifetimeProjection, LifetimeProjectionIdx,
@@ -242,7 +242,7 @@ impl<'vir> WandEncOutput<'vir> {
     // TODO: once the PCG gives the lifetimes in a type parameter's trait bounds
     // nodes in bodies too (see `FunctionData::shape_node_lifetime`), a shape
     // node's index is the body's, and this translation is unnecessary.
-    fn body_region_idx(
+    pub(crate) fn body_region_idx(
         &self,
         vcx: &'vir vir::VirCtxt<'vir>,
         g: FunctionShapeNode<Generalized>,
@@ -339,9 +339,10 @@ impl<'vir> WandEncOutput<'vir> {
         call_ctx: GArgs<'vir>,
     ) -> Result<Vec<vir::Stmt<'vir>>, EncodeFullError<'vir, E>> {
         let blocked = self.blocked_inputs();
+        let post_states = self.post_state_inputs();
         let inputs = self
             .inputs()
-            .filter(|g| !blocked.contains(g))
+            .filter(|g| !blocked.contains(g) || post_states.contains(g))
             .map(|g| (g.into(), arguments[g.mir_local().as_usize() - 1]));
         let outputs = self
             .outputs()
@@ -371,25 +372,42 @@ impl<'vir> WandEncOutput<'vir> {
         vcx: &'vir vir::VirCtxt<'vir>,
         deps: &mut TaskEncoderDependencies<'vir, E>,
         result: vir::ExprSnap<'vir>,
+        arguments: &[vir::ExprSnap<'vir>],
         label_post: &'vir str,
         call_ctx: GArgs<'vir>,
     ) -> Result<Vec<vir::Stmt<'vir>>, EncodeFullError<'vir, E>> {
-        let mut stmts = Vec::new();
-        for g in self
+        let results = self
             .outputs()
             .filter(|g| g.mir_local() == mir::RETURN_PLACE)
-            .collect::<Vec<_>>()
-        {
+            .map(|g| (g, result));
+        let post_states = self
+            .post_state_inputs()
+            .into_iter()
+            .map(|g| (g.into(), arguments[g.mir_local().as_usize() - 1]));
+        let mut stmts = Vec::new();
+        for (g, snap) in results.chain(post_states).collect::<Vec<_>>() {
             stmts.extend(self.call_adjustments(
                 vcx,
                 deps,
                 g,
-                result,
+                snap,
                 call_ctx,
                 CallSide::Before(Some(label_post)),
             )?);
         }
         Ok(stmts)
+    }
+
+    /// The inputs whose post-states are on the left side of a wand.
+    fn post_state_inputs(&self) -> Vec<FunctionShapeInput<Generalized>> {
+        let targets = self
+            .wands
+            .iter()
+            .flat_map(|wand| wand.lhs.iter().copied())
+            .collect::<FxHashSet<_>>();
+        self.inputs()
+            .filter(|g| targets.contains(&g.to_function_shape_node()))
+            .collect()
     }
 
     /// The statements that turn the predicates the wands of a call give back
@@ -541,6 +559,31 @@ impl<'vir> WandEncOutput<'vir> {
             .collect::<Vec<_>>()
             .into_iter();
 
+        // Post-states on the left side of a wand, which the caller gives up to
+        // apply it.
+        let mut post_states = self
+            .wands
+            .iter()
+            .flat_map(|wand| wand.lhs.iter().copied())
+            .filter(|g| matches!(g.base(), ArgIdxOrResult::Argument(_)))
+            .collect::<Vec<_>>();
+        post_states.sort();
+        post_states.dedup();
+        let post_state_posts = post_states
+            .into_iter()
+            .filter_map(|g| {
+                self.encode_predicates_for_function_shape_node(
+                    vcx,
+                    deps,
+                    g,
+                    None,
+                    |i| vcx.mk_old_expr(local_defs[i].impure_snap),
+                    None,
+                )
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
+
         let output_posts = self.outputs().filter_map(|g| {
             self.encode_predicates_for_function_shape_node(
                 vcx,
@@ -551,7 +594,9 @@ impl<'vir> WandEncOutput<'vir> {
                 None,
             )
         });
-        unblocked_input_posts.chain(output_posts)
+        unblocked_input_posts
+            .chain(post_state_posts)
+            .chain(output_posts)
     }
 
     pub fn wand_posts<'a, E: TaskEncoder>(
@@ -878,39 +923,21 @@ impl TaskEncoder for WandEnc {
                 ));
             }
             let pledges = spec.pledges;
-            let wands: Vec<WandData<'vir>> = coupled_edges
-                .into_iter()
-                .filter_map(|hyper_edge| {
-                    let (sources, mut targets) = hyper_edge.into_tuple();
-                    // The PCG gives an argument's lifetime projection in an
-                    // invariant position an edge to the argument's own
-                    // post-state (e.g. `x|'b -> x|'b` for `x: &'a mut &'b i32`,
-                    // or `x|RegionsIn(T) -> x|RegionsIn(T)` for `x: T`). The
-                    // encoding gives the post-state the predicate of the
-                    // pre-state, so such a target is the source the wand gives
-                    // back: requiring it on the left would make the wand
-                    // unappliable (the argument's predicate was given to the
-                    // callee, e.g. moved into the result). These targets are
-                    // left out, and a wand without other targets is not emitted.
-                    // TODO: we might want to emit these identity wands in the future to attach functional
-                    // specifications to them.
-                    let sources_as_nodes = sources
-                        .iter()
-                        .map(|&s| s.to_function_shape_node())
-                        .collect::<Vec<_>>();
-                    targets.retain(|target| !sources_as_nodes.contains(target));
-                    if targets.is_empty() {
-                        return None;
-                    }
-                    Some(WandData::new(targets, sources, pledges.clone()))
-                })
-                .collect();
-            let mut output: WandEncOutput<'vir> = WandEncOutput {
+            let mut output = WandEncOutput {
                 function_data: task_key.data,
                 inputs,
                 outputs,
                 wands: Vec::new(),
             };
+            let mut wands = Vec::new();
+            for hyper_edge in coupled_edges {
+                let (sources, mut targets) = hyper_edge.into_tuple();
+                targets
+                    .retain(|&target| output.is_wand_target(target, &sources, &edges, vcx, deps));
+                if !targets.is_empty() {
+                    wands.push(WandData::new(targets, sources, pledges.clone()));
+                }
+            }
             output.wands = output
                 .select_wands(wands, !pledges.is_empty(), &edges, vcx, deps)
                 .map_err(|message| EncodeFullError::unsupported(message, Vec::new()))?;
@@ -920,6 +947,35 @@ impl TaskEncoder for WandEnc {
 }
 
 impl<'vir> WandEncOutput<'vir> {
+    /// Whether `target` goes on the left side of the wand of a coupled edge
+    /// from `sources`: the result does; an argument's post-state only if it
+    /// is behind a reference and another argument flows into it (`*x = y`).
+    // TODO: flows through a type parameter's trait bounds have no PCG edges.
+    fn is_wand_target<E: TaskEncoder>(
+        &self,
+        target: FunctionShapeNode<Generalized>,
+        sources: &[FunctionShapeInput<Generalized>],
+        edges: &FxHashSet<(WandRhsKey, WandLhsKey)>,
+        vcx: &'vir vir::VirCtxt<'vir>,
+        deps: &mut TaskEncoderDependencies<'vir, E>,
+    ) -> bool {
+        let ArgIdxOrResult::Argument(arg) = target.base() else {
+            return true;
+        };
+        let reachable = self
+            .node(vcx, deps, target)
+            .is_some_and(|(nodes, lifetime)| {
+                nodes
+                    .positions_of(lifetime)
+                    .iter()
+                    .any(|&p| !nodes.enclosing(p).is_empty())
+            });
+        reachable
+            && sources
+                .iter()
+                .any(|&source| source.base() != arg && edges.contains(&(source, target)))
+    }
+
     /// Selects the wands to emit among those of the coupled edges, rejecting
     /// the shapes that cannot be encoded precisely. Pledges that cannot be
     /// attached to one wand are reported and left out.
@@ -1229,7 +1285,10 @@ mod tests {
         assert_wands(
             "fn f<'a, 'b>(x: &'a mut &'b mut i32) -> &'a mut i32 { *x }",
             r#"
-            error: borrows in the result that expire separately but depend on a common argument are not supported
+            p_Ref_mutable_ind(result, s_Int_i32_type(), p_Ref_mutable_lft_0())
+            --*
+            p_Ref_mutable_ind(old(x), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())
+            p_Ref_mutable_ind(old(extend_Ref_mutable(old(x), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
             "#,
         );
     }
@@ -1240,7 +1299,10 @@ mod tests {
             "struct S<'a> { r: &'a mut i32 }
              fn f<'a, 'b>(s: &'b mut S<'a>) -> &'b mut i32 { s.r }",
             r#"
-            error: borrows in the result that expire separately but depend on a common argument are not supported
+            p_Ref_mutable_ind(result, s_Int_i32_type(), p_Ref_mutable_lft_0())
+            --*
+            p_Ref_mutable_ind(old(s), s_S_type(), p_Ref_mutable_lft_0())
+            p_Ref_mutable_ind(old(extend_Ref_mutable(old(s), s_S_type(), p_Ref_mutable_lft_0())), s_S_type(), p_Ref_mutable_ty_0(p_Param_S(p_S_lft_0())))
             "#,
         );
     }
@@ -1266,7 +1328,6 @@ mod tests {
             --*
             p_Ref_mutable_ind(old(x), s_Option_type(T$0), p_Ref_mutable_lft_0())
 
-            p_Ref_mutable_ind(extend_Ref_mutable(old(x), s_Option_type(T$0), p_Ref_mutable_lft_0()), s_Option_type(T$0), p_Ref_mutable_ty_0(p_Param_Option(p_Option_ty_0(p_Param_all()))))
             p_Option_ind(extend_Option(result, s_Ref_mutable_type(T$0), p_Option_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0()))), s_Ref_mutable_type(T$0), p_Option_ty_0(p_Param_Ref_mutable(p_Ref_mutable_ty_0(p_Param_all()))))
             --*
             p_Ref_mutable_ind(old(extend_Ref_mutable(old(x), s_Option_type(T$0), p_Ref_mutable_lft_0())), s_Option_type(T$0), p_Ref_mutable_ty_0(p_Param_Option(p_Option_ty_0(p_Param_all()))))
@@ -1351,6 +1412,89 @@ mod tests {
     }
 
     #[test]
+    fn store_into_struct_passed_by_value() {
+        assert_wands(
+            "struct S<'a, 'b> { r: &'a mut &'b mut i32 }
+             fn f<'a, 'b>(s: S<'a, 'b>, y: &'b mut i32) { *s.r = y; }",
+            r#"
+            p_S_ind(extend_S(old(s), p_S_lft_0()), p_S_lft_1())
+            --*
+            p_S_ind(old(extend_S(old(s), p_S_lft_0())), p_S_lft_1())
+            p_Ref_mutable_ind(old(y), s_Int_i32_type(), p_Ref_mutable_lft_0())
+            "#,
+        );
+    }
+
+    #[test]
+    fn store_type_parameter_into_argument() {
+        assert_wands(
+            "struct Two<T> { first: T, second: T }
+             fn f<T>(t: &mut Two<T>, v: T) { t.first = v; }",
+            r#"
+            p_Ref_mutable_ind(extend_Ref_mutable(old(t), s_Two_type(T$0), p_Ref_mutable_lft_0()), s_Two_type(T$0), p_Ref_mutable_ty_0(p_Param_Two(p_Two_ty_0(p_Param_all()))))
+            --*
+            p_Ref_mutable_ind(old(extend_Ref_mutable(old(t), s_Two_type(T$0), p_Ref_mutable_lft_0())), s_Two_type(T$0), p_Ref_mutable_ty_0(p_Param_Two(p_Two_ty_0(p_Param_all()))))
+            p_Param_ind(old(v), T$0, p_Param_all())
+            "#,
+        );
+    }
+
+    #[test]
+    fn store_type_parameter_through_struct() {
+        assert_wands(
+            "struct C<'a, T> { r: &'a mut T }
+             fn f<'a, T>(c: C<'a, T>, v: T) { *c.r = v; }",
+            r#"
+            p_C_ind(extend_C(old(c), T$0, p_C_lft_0()), T$0, p_C_ty_0(p_Param_all()))
+            --*
+            p_C_ind(old(extend_C(old(c), T$0, p_C_lft_0())), T$0, p_C_ty_0(p_Param_all()))
+            p_Param_ind(old(v), T$0, p_Param_all())
+            "#,
+        );
+    }
+
+    #[test]
+    fn swap_arguments() {
+        assert_wands(
+            "fn f<'a, 'b>(x: &'a mut &'b mut i32, y: &'a mut &'b mut i32) { std::mem::swap(x, y) }",
+            r#"
+            p_Ref_mutable_ind(extend_Ref_mutable(old(x), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0()), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
+            p_Ref_mutable_ind(extend_Ref_mutable(old(y), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0()), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
+            --*
+            p_Ref_mutable_ind(old(extend_Ref_mutable(old(x), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
+            p_Ref_mutable_ind(old(extend_Ref_mutable(old(y), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
+            "#,
+        );
+    }
+
+    #[test]
+    fn swap_type_parameters() {
+        assert_wands(
+            "fn f<T>(x: &mut T, y: &mut T) { std::mem::swap(x, y) }",
+            r#"
+            p_Ref_mutable_ind(extend_Ref_mutable(old(x), T$0, p_Ref_mutable_lft_0()), T$0, p_Ref_mutable_ty_0(p_Param_all()))
+            p_Ref_mutable_ind(extend_Ref_mutable(old(y), T$0, p_Ref_mutable_lft_0()), T$0, p_Ref_mutable_ty_0(p_Param_all()))
+            --*
+            p_Ref_mutable_ind(old(extend_Ref_mutable(old(x), T$0, p_Ref_mutable_lft_0())), T$0, p_Ref_mutable_ty_0(p_Param_all()))
+            p_Ref_mutable_ind(old(extend_Ref_mutable(old(y), T$0, p_Ref_mutable_lft_0())), T$0, p_Ref_mutable_ty_0(p_Param_all()))
+            "#,
+        );
+    }
+
+    #[test]
+    fn type_parameter_passed_by_value() {
+        assert_wands(
+            "fn f<T>(x: T, y: T) -> T { x }",
+            r#"
+            p_Param_ind(result, T$0, p_Param_all())
+            --*
+            p_Param_ind(old(x), T$0, p_Param_all())
+            p_Param_ind(old(y), T$0, p_Param_all())
+            "#,
+        );
+    }
+
+    #[test]
     fn contract_reborrow() {
         assert_contract(
             "fn f<'a>(x: &'a mut i32) -> &'a mut i32 { x }",
@@ -1376,7 +1520,6 @@ mod tests {
         );
     }
 
-    /// The nested lifetimes are given back by the wand, not the postcondition.
     #[test]
     fn contract_store_into_argument() {
         assert_contract(
@@ -1386,6 +1529,50 @@ mod tests {
             requires p_Ref_mutable_ind(extend_Ref_mutable(p_Ref_mutable_snap(_1p, s_Ref_mutable_type(s_Int_i32_type())), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0()), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
             requires p_Ref_mutable_ind(p_Ref_mutable_snap(_2p, s_Int_i32_type()), s_Int_i32_type(), p_Ref_mutable_lft_0())
             ensures p_Ref_mutable_ind(old(p_Ref_mutable_snap(_1p, s_Ref_mutable_type(s_Int_i32_type()))), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())
+            ensures p_Ref_mutable_ind(extend_Ref_mutable(old(p_Ref_mutable_snap(_1p, s_Ref_mutable_type(s_Int_i32_type()))), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0()), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
+            "#,
+        );
+    }
+
+    #[test]
+    fn contract_store_type_parameter_into_argument() {
+        assert_contract(
+            "struct Two<T> { first: T, second: T }
+             fn f<T>(t: &mut Two<T>, v: T) { t.first = v; }",
+            r#"
+            requires p_Ref_mutable_ind(p_Ref_mutable_snap(_1p, s_Two_type(T$0)), s_Two_type(T$0), p_Ref_mutable_lft_0())
+            requires p_Ref_mutable_ind(extend_Ref_mutable(p_Ref_mutable_snap(_1p, s_Two_type(T$0)), s_Two_type(T$0), p_Ref_mutable_lft_0()), s_Two_type(T$0), p_Ref_mutable_ty_0(p_Param_Two(p_Two_ty_0(p_Param_all()))))
+            requires p_Param_ind(p_Param_snap(_2p, T$0), T$0, p_Param_all())
+            ensures p_Ref_mutable_ind(old(p_Ref_mutable_snap(_1p, s_Two_type(T$0))), s_Two_type(T$0), p_Ref_mutable_lft_0())
+            ensures p_Ref_mutable_ind(extend_Ref_mutable(old(p_Ref_mutable_snap(_1p, s_Two_type(T$0))), s_Two_type(T$0), p_Ref_mutable_lft_0()), s_Two_type(T$0), p_Ref_mutable_ty_0(p_Param_Two(p_Two_ty_0(p_Param_all()))))
+            "#,
+        );
+    }
+
+    #[test]
+    fn contract_swap_type_parameters() {
+        assert_contract(
+            "fn f<T>(x: &mut T, y: &mut T) { std::mem::swap(x, y) }",
+            r#"
+            requires p_Ref_mutable_ind(p_Ref_mutable_snap(_1p, T$0), T$0, p_Ref_mutable_lft_0())
+            requires p_Ref_mutable_ind(extend_Ref_mutable(p_Ref_mutable_snap(_1p, T$0), T$0, p_Ref_mutable_lft_0()), T$0, p_Ref_mutable_ty_0(p_Param_all()))
+            requires p_Ref_mutable_ind(p_Ref_mutable_snap(_2p, T$0), T$0, p_Ref_mutable_lft_0())
+            requires p_Ref_mutable_ind(extend_Ref_mutable(p_Ref_mutable_snap(_2p, T$0), T$0, p_Ref_mutable_lft_0()), T$0, p_Ref_mutable_ty_0(p_Param_all()))
+            ensures p_Ref_mutable_ind(old(p_Ref_mutable_snap(_1p, T$0)), T$0, p_Ref_mutable_lft_0())
+            ensures p_Ref_mutable_ind(old(p_Ref_mutable_snap(_2p, T$0)), T$0, p_Ref_mutable_lft_0())
+            ensures p_Ref_mutable_ind(extend_Ref_mutable(old(p_Ref_mutable_snap(_1p, T$0)), T$0, p_Ref_mutable_lft_0()), T$0, p_Ref_mutable_ty_0(p_Param_all()))
+            ensures p_Ref_mutable_ind(extend_Ref_mutable(old(p_Ref_mutable_snap(_2p, T$0)), T$0, p_Ref_mutable_lft_0()), T$0, p_Ref_mutable_ty_0(p_Param_all()))
+            "#,
+        );
+    }
+
+    #[test]
+    fn contract_type_parameter_passed_by_value() {
+        assert_contract(
+            "fn f<T>(x: T) {}",
+            r#"
+            requires p_Param_ind(p_Param_snap(_1p, T$0), T$0, p_Param_all())
+            ensures p_Param_ind(old(p_Param_snap(_1p, T$0)), T$0, p_Param_all())
             "#,
         );
     }
