@@ -1,4 +1,3 @@
-//@ known-failure
 struct F {
     g: u32,
     h: u32,

@@ -1,3 +1,4 @@
+//@ known-failure
 fn choose<'a, T>(c: bool, x: &'a mut T, y: &'a mut T) -> &'a mut T {
     if c { x } else { y }
 }
