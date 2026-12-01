@@ -1,6 +1,5 @@
-// A chain of nodes, each holding a reborrow of the next one through a
-// lifetime that also appears in the referent's type, so the predicate of a
-// node's lifetime holds those of all the nodes behind it.
+// Chains of nodes, each holding a reborrow of the next one through a lifetime
+// of the referent's type, and writes through nested references.
 
 use prusti_contracts::*;
 
