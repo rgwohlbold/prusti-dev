@@ -275,6 +275,14 @@ where
     /// redirects them, without the redirected sources: what they say, the
     /// removed edge's addition did.
     pub phase_replacements: FxHashSet<BorrowPcgEdgeKind<'vir>>,
+    /// The targets of the aggregate edges whose removal in the phase unfolds
+    /// them (see `aggregate_removal_unfolds`).
+    pub phase_unfolded_aggregates: FxHashSet<NodeLp<'vir>>,
+    /// For each node, by its name at the start of the phase, on the way from
+    /// a holder to a reference whose borrow the phase removes: the first such
+    /// removal in the PCG's order, which unfolds it, and its parts toward all
+    /// those references (see `holder_unfolds`).
+    pub phase_holder_unfolds: FxHashMap<NodeLp<'vir>, (BorrowPcgEdgeKind<'vir>, Vec<Child<'vir>>)>,
     /// The future nodes that an action of the phase makes current, by their
     /// names in `phase_start`'s graph, with their current names: what flows
     /// into such a node is taken from it (see `future_borrowers`).
@@ -3047,15 +3055,97 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// hold their contents.
     fn unfold_holder(
         &mut self,
+        edge: &BorrowPcgEdgeKind<'vir>,
         holder: NodeLp<'vir>,
         assigned: MaybeLabelledPlace<'vir>,
     ) -> EncodeResult<'vir, (), E> {
-        for (node, child) in self.holder_path(holder, assigned) {
-            if !self.expanded_at_phase_start(node) {
-                self.fold_or_unfold_node(node, &[child], FoldOrUnfold::Unfold)?;
-            }
+        for (node, children) in self.holder_unfolds(edge, holder, assigned) {
+            self.fold_or_unfold_node(node, &children, FoldOrUnfold::Unfold)?;
         }
         Ok(())
+    }
+
+    /// The unfolds of the removal of `edge`, a borrow whose reference
+    /// `assigned` `holder` holds, on the way from `holder` to the reference:
+    /// a node is unfolded once in the phase, by the first removal of a borrow
+    /// through it, into the parts toward all the phase's removed borrows
+    /// through it. A node that the phase's removal of an aggregate edge
+    /// unfolds, or that the graph at the start of the phase expands, is not.
+    pub(super) fn holder_unfolds(
+        &self,
+        edge: &BorrowPcgEdgeKind<'vir>,
+        holder: NodeLp<'vir>,
+        assigned: MaybeLabelledPlace<'vir>,
+    ) -> Vec<(NodeLp<'vir>, Vec<Child<'vir>>)> {
+        let mut unfolds = Vec::new();
+        for (node, child) in self.holder_path(holder, assigned) {
+            if self.expanded_at_phase_start(node) || self.aggregate_removal_unfolds(node) {
+                continue;
+            }
+            let start_name = self
+                .phase_renames
+                .iter()
+                .find_map(|(from, to)| (*to == node).then_some(*from))
+                .unwrap_or(node);
+            match self.phase_holder_unfolds.get(&start_name) {
+                Some((first, children)) if first == edge => {
+                    let children = children
+                        .iter()
+                        .map(|child| Child {
+                            node: self
+                                .phase_renames
+                                .get(&child.node)
+                                .copied()
+                                .unwrap_or(child.node),
+                            part: child.part,
+                        })
+                        .collect();
+                    unfolds.push((node, children));
+                }
+                Some(_) => {}
+                None => unfolds.push((node, vec![child])),
+            }
+        }
+        unfolds
+    }
+
+    /// Whether the phase's removal of an aggregate edge into `node` (or into
+    /// the node an earlier action of the phase renamed to it) unfolds it.
+    fn aggregate_removal_unfolds(&self, node: NodeLp<'vir>) -> bool {
+        self.phase_unfolded_aggregates
+            .iter()
+            .any(|target| *target == node || self.phase_renames.get(target) == Some(&node))
+    }
+
+    /// The parts of `target`, a node of a place that holds the references of
+    /// borrows, toward each of them (see `holder_path`): when the phase removes
+    /// the aggregate edge into `target`, that removal unfolds `target` into
+    /// them too, since the PCG took the references out of the edge, unless it
+    /// moves a borrow back to the edge's operand.
+    fn held_reference_parts(&self, target: NodeLp<'vir>) -> Vec<Child<'vir>> {
+        let Some((pcg, _)) = self.phase_start.as_ref() else {
+            return Vec::new();
+        };
+        let mut parts: Vec<Child<'vir>> = Vec::new();
+        for edge in pcg.borrow_pcg().graph().edges() {
+            let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind() else {
+                continue;
+            };
+            // A borrow the phase moves back to the operand of the aggregate
+            // edge is given back by the operand (see `phase_redirected`).
+            if !borrow.is_mut()
+                || borrow.holder().map(|holder| holder.place()) != Some(target.base().place())
+                || self.phase_redirected.contains(edge.kind())
+            {
+                continue;
+            }
+            if let Some((_, child)) = self.holder_path(target, borrow.assigned_ref()).first()
+                && !parts.iter().any(|part| part.node == child.node)
+            {
+                parts.push(*child);
+            }
+        }
+        parts
     }
 
     /// The nodes from `holder` toward the reference `assigned`, a part of
@@ -3267,7 +3357,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     // The reference is a part of its holder's place: its
                     // predicate is held inside the holder's, and its value is
                     // a part of the holder's (see `place_read_in`).
-                    self.unfold_holder(holder_node, assigned)?;
+                    self.unfold_holder(edge.kind(), holder_node, assigned)?;
                     // A labelled reference is read as the current place it
                     // was in the state at its label, e.g. before the holder
                     // was moved.
@@ -3384,7 +3474,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 if !self.aggregate_moves_predicates(target, edge_action) {
                     return Ok(());
                 }
-                let sources = self.aggregate_parts(aggregate, target);
+                let mut sources = self.aggregate_parts(aggregate, target);
+                if edge_action.is_remove() {
+                    sources.extend(self.held_reference_parts(target));
+                }
                 self.fold_or_unfold_node(
                     target,
                     &sources,
@@ -3826,6 +3919,24 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     ) -> EncodeResult<'vir, (), E> {
         let actions = actions.iter().collect::<Vec<_>>();
         (self.phase_redirected, self.phase_replacements) = redirected_edges(&actions);
+        self.phase_unfolded_aggregates = actions
+            .iter()
+            .filter_map(|action| match action {
+                PcgAction::Borrow(action) => match action.kind() {
+                    BorrowPcgActionKind::RemoveEdge(edge)
+                        if !self.phase_redirected.contains(edge.kind()) =>
+                    {
+                        match edge.kind() {
+                            BorrowPcgEdgeKind::Aggregate(aggregate) => Some(aggregate.target()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                },
+                PcgAction::Owned(_) => None,
+            })
+            .filter(|target| self.aggregate_moves_predicates(*target, EdgeAction::Remove))
+            .collect();
         self.phase_applied_calls.clear();
         let (order, mut renames_before) = self.phase_order(&actions, after)?;
         for i in order {
@@ -3838,6 +3949,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
         }
         self.phase_currents.clear();
+        self.phase_unfolded_aggregates.clear();
+        self.phase_holder_unfolds.clear();
         Ok(())
     }
 
