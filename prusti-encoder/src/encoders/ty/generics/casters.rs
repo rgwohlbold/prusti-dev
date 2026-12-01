@@ -190,13 +190,8 @@ impl TaskEncoder for CastersEnc<Pure> {
             let p = vcx.mk_local_ex(p_decl);
             let mc_p = make_concrete_destr.call()(p);
             let typ_p = typ_idn(p);
-            // The trigger names the type, so that a param fires only the
-            // bridge of its own type, once: every typed param has
-            // `s_Param_has_typ(p, s_Param_typ(p))`. It needs no reconstruction
-            // term, which a param read only through its type, e.g. as the
-            // generic payload of an extended snapshot, may not have. A param
-            // of a zero-field type is never read and is rebuilt from the
-            // type's single value.
+            // Triggered on the type, so a param fires only its own type's bridge, even
+            // without a `make_concrete` term; a zero-field param is rebuilt from its value.
             let payload = match unit_value {
                 Some(unit_value) => unit_value,
                 None => mc_p,

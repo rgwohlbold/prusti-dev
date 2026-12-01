@@ -1,10 +1,5 @@
-// A chain of nodes, each holding a reborrow of the previous one through a
-// lifetime that also appears in the referent's type. All loans end at
-// `StorageDead(_10)`, and their edges expire in that step. When the future
-// node of a dereferenced reference was kept, it blocked the future node of
-// its referent, which in turn blocked the node holding the reborrow: the
-// edges stayed a step longer than the loans, while `n1` and `n2` already had
-// their capability back.
+// A chain of nodes, each reborrowing the previous one through a lifetime of
+// the referent's type; all loans and their edges end at `StorageDead(_10)`.
 struct Node<'a> {
     val: i32,
     next: Option<&'a mut Node<'a>>,
