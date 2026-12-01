@@ -617,10 +617,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     part: super::Part::Referent,
                 };
                 let ty = borrower.base().place().ty(self.pcg_ctxt()).ty;
-                if !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut))
-                    && self.holder_aggregate(borrower).is_some()
-                {
+                let not_ref = !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut));
+                if not_ref && self.holder_aggregate(borrower).is_some() {
                     effects.extend(self.hand_back_effects(borrower, lender)?);
+                } else if let Some(held) = not_ref
+                    .then(|| self.held_reference_effects(borrower, from, lender))
+                    .transpose()?
+                    .flatten()
+                {
+                    effects.extend(held);
                 } else {
                     effects.extend(self.node_effects(borrower, &[lender], FoldOrUnfold::Unfold)?);
                 }
@@ -825,15 +830,25 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                             }
                         }
                     } else {
+                        let lent = lender;
                         let lender = Child {
                             node: lender,
                             part: super::Part::Referent,
                         };
-                        effects.extend(self.node_effects(
-                            borrower,
-                            &[lender],
-                            FoldOrUnfold::Unfold,
-                        )?);
+                        let ty = borrower.base().place().ty(self.pcg_ctxt()).ty;
+                        let held = if matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut)) {
+                            None
+                        } else {
+                            self.held_reference_effects(borrower, lent, lender)?
+                        };
+                        match held {
+                            Some(held) => effects.extend(held),
+                            None => effects.extend(self.node_effects(
+                                borrower,
+                                &[lender],
+                                FoldOrUnfold::Unfold,
+                            )?),
+                        }
                     }
                 }
             }
@@ -952,6 +967,30 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
         }
         children
+    }
+
+    /// The effects of giving `lender` back what `holder` holds of it through
+    /// the reference it holds (see `hand_back_through_held_reference`), if
+    /// it holds the reference of the borrow of `lent`'s place.
+    fn held_reference_effects(
+        &mut self,
+        holder: NodeLp<'vir>,
+        lent: NodeLp<'vir>,
+        lender: Child<'vir>,
+    ) -> EncodeResult<'vir, Option<Effects<Resource<'vir>>>, E> {
+        let Some(path) = self.path_to_held_reference(holder, lent) else {
+            return Ok(None);
+        };
+        let mut effects = Effects::default();
+        let reference = path.last().map(|(_, child)| child.node);
+        for (node, child) in path {
+            effects.extend(self.node_effects(node, &[child], FoldOrUnfold::Unfold)?);
+        }
+        if let Some(reference) = reference {
+            effects.extend(self.node_effects(reference, &[lender], FoldOrUnfold::Unfold)?);
+        }
+        effects.cancel_passed_on();
+        Ok(Some(effects))
     }
 
     /// The effects of giving `lender` back what `holder` holds of it through
@@ -1086,6 +1125,25 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     fn holds_predicates(&self, node: NodeLp<'vir>) -> bool {
         let place = node.base().place();
         !(place.is_shared_ref(self.pcg_ctxt()) || place.projects_shared_ref(self.pcg_ctxt()))
+    }
+}
+
+impl<R: PartialEq> Effects<R> {
+    /// Drops what the steps of one action produce and then consume.
+    fn cancel_passed_on(&mut self) {
+        let produced = std::mem::take(&mut self.produces);
+        for resource in produced {
+            match self
+                .consumes
+                .iter()
+                .position(|consumed| *consumed == resource)
+            {
+                Some(i) => {
+                    self.consumes.remove(i);
+                }
+                None => self.produces.push(resource),
+            }
+        }
     }
 }
 

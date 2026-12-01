@@ -1363,14 +1363,72 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 self.undo_unsize_once(operand, borrower.base(), cast, None)?;
             }
             let ty = borrower.base().place().ty(self.pcg_ctxt()).ty;
-            if !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut))
-                && self.hand_back_through_parts(borrower, lender)?
-            {
-                continue;
+            if !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut)) {
+                if self.hand_back_through_parts(borrower, lender)? {
+                    continue;
+                }
+                if self.hand_back_through_held_reference(borrower, node, lender)? {
+                    continue;
+                }
             }
             self.fold_or_unfold_node_as(borrower, &[lender], FoldOrUnfold::Unfold, coercion)?;
         }
         Ok(())
+    }
+
+    /// Gives `lender` back what `holder`, a node of a place that holds the
+    /// reference of the borrow of `lent`'s place as a part, holds of it: unfolds
+    /// `holder` down to the reference's node (see `holder_path`), and that into
+    /// `lender`. Returns whether `holder` holds such a reference.
+    fn hand_back_through_held_reference(
+        &mut self,
+        holder: NodeLp<'vir>,
+        lent: NodeLp<'vir>,
+        lender: Child<'vir>,
+    ) -> EncodeResult<'vir, bool, E> {
+        let Some(path) = self.path_to_held_reference(holder, lent) else {
+            return Ok(false);
+        };
+        let reference = path.last().map(|(_, child)| child.node);
+        for (node, child) in path {
+            self.fold_or_unfold_node(node, &[child], FoldOrUnfold::Unfold)?;
+        }
+        if let Some(reference) = reference {
+            self.fold_or_unfold_node(reference, &[lender], FoldOrUnfold::Unfold)?;
+        }
+        Ok(true)
+    }
+
+    /// If `holder` is a node of a place that holds the reference of the
+    /// borrow of `lent`'s place as a part, by the PCG state at the start of the
+    /// phase, the nodes from `holder` to the reference's (see `holder_path`).
+    pub(super) fn path_to_held_reference(
+        &self,
+        holder: NodeLp<'vir>,
+        lent: NodeLp<'vir>,
+    ) -> Option<Vec<(NodeLp<'vir>, Child<'vir>)>> {
+        let (pcg, _) = self.phase_start.as_ref()?;
+        let assigned = pcg
+            .borrow_pcg()
+            .graph()
+            .edges()
+            .find_map(|edge| match edge.kind() {
+                BorrowPcgEdgeKind::Borrow(borrow)
+                    if borrow.is_mut()
+                        && borrow.blocked_place() == lent.base()
+                        && borrow
+                            .holder()
+                            .is_some_and(|h| h.place() == holder.base().place()) =>
+                {
+                    Some(borrow.assigned_ref())
+                }
+                _ => None,
+            })?;
+        let assigned = MaybeLabelledPlace::new(
+            assigned.place(),
+            pcg::pcg::MaybeHasLocation::location(&holder.base()),
+        );
+        Some(self.holder_path(holder, assigned))
     }
 
     /// The borrowers whose `FromBorrow` edges lead into `node`, a future node,
@@ -3465,6 +3523,16 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         node: borrow_flow.short(),
                         part: Part::Referent,
                     };
+                    let ty = borrower.base().place().ty(self.pcg_ctxt()).ty;
+                    if !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut))
+                        && self.hand_back_through_held_reference(
+                            borrower,
+                            borrow_flow.short(),
+                            lender,
+                        )?
+                    {
+                        return Ok(());
+                    }
                     self.fold_or_unfold_node(borrower, &[lender], FoldOrUnfold::Unfold)?;
                 }
             }
