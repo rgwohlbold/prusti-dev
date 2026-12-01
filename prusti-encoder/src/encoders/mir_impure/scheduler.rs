@@ -38,7 +38,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use task_encoder::{EncodeFullError, TaskEncoder};
 
 use super::{
-    Child, EdgeAction, FoldOrUnfold, ImpureEncVisitor, NodeLp, ReturnedBy, aggregated_into,
+    BodyLabel, Child, EdgeAction, FoldOrUnfold, ImpureEncVisitor, NodeLp, ReturnedBy, StmtEffect,
     local_node,
 };
 use crate::encoders::{
@@ -256,6 +256,10 @@ struct Available<'vir> {
     /// The places and lifetimes of the future nodes in the graph.
     futures: FxHashSet<(MaybeLabelledPlace<'vir>, LifetimeProjectionIdx)>,
     wands: FxHashSet<mir::BasicBlock>,
+    /// The place an assignment wrote right before the phase: its nodes get
+    /// their predicates by the phase's actions, or after them (see
+    /// `fold_unproduced_nodes`).
+    written: Option<Place<'vir>>,
 }
 
 impl<'vir> Available<'vir> {
@@ -265,6 +269,9 @@ impl<'vir> Available<'vir> {
             Resource::Place(MaybeLabelledPlace::Labelled(_)) => false,
             Resource::Ind(node, _) => {
                 node.label() != Some(LifetimeProjectionLabel::Future)
+                    && self
+                        .written
+                        .is_none_or(|written| node.base() != written.into())
                     && (self.leaves.contains(node)
                         || (node.label().is_none()
                             && !self.in_graph.contains(node)
@@ -355,6 +362,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 }
             }
         }
+        self.record_holder_unfolds(actions, &renames_before);
         let mut held = Held {
             available: &available,
             consumed: FxHashSet::default(),
@@ -419,6 +427,48 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         Ok((order, renames_before))
     }
 
+    /// Records, for each node on the way from a holder to a reference whose
+    /// borrow an action of the phase removes, the first such removal and the
+    /// parts toward all of them, by their names at the start of the phase
+    /// (see `holder_unfolds`).
+    fn record_holder_unfolds(
+        &mut self,
+        actions: &[&PcgAction<'vir>],
+        renames_before: &[Renames<'vir>],
+    ) {
+        self.phase_holder_unfolds.clear();
+        for (action, renames) in actions.iter().zip(renames_before) {
+            let PcgAction::Borrow(action) = action else {
+                continue;
+            };
+            let BorrowPcgActionKind::RemoveEdge(edge) = action.kind() else {
+                continue;
+            };
+            let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind() else {
+                continue;
+            };
+            if !borrow.is_mut() || self.phase_redirected.contains(edge.kind()) {
+                continue;
+            }
+            let Some(holder) = self.borrow_holder(edge, borrow.holder().is_some()) else {
+                continue;
+            };
+            let start_name = renames
+                .iter()
+                .find_map(|(from, to)| (*to == holder).then_some(*from))
+                .unwrap_or(holder);
+            for (node, child) in self.holder_path(start_name, borrow.assigned_ref()) {
+                let (_, children) = self
+                    .phase_holder_unfolds
+                    .entry(node)
+                    .or_insert_with(|| (edge.kind().clone(), Vec::new()));
+                if !children.iter().any(|known| known.node == child.node) {
+                    children.push(child);
+                }
+            }
+        }
+    }
+
     /// For each block that `action`'s edge is only valid if control flow
     /// continues from it to some of its successors, those successors.
     fn branch_choices(
@@ -450,10 +500,19 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             in_graph: FxHashSet::default(),
             futures: FxHashSet::default(),
             wands: FxHashSet::default(),
+            written: None,
         };
-        let Some((pcg, _)) = self.phase_start.as_ref() else {
+        let Some((pcg, label)) = self.phase_start.as_ref() else {
             return available;
         };
+        if let BodyLabel::AfterEffect(location, StmtEffect::Main) = *label
+            && let Some(statement) = self.body[location.block]
+                .statements
+                .get(location.statement_index)
+            && let mir::StatementKind::Assign(box (dest, _)) = &statement.kind
+        {
+            available.written = Some(Place::from(*dest));
+        }
         let ctxt = self.pcg_ctxt();
         available.places = [
             CapabilityKind::Exclusive,
@@ -704,31 +763,24 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             // position, which gives back the lent place.
             BorrowPcgEdgeKind::Borrow(borrow) if borrow.is_mut() && edge_action.is_remove() => {
                 let assigned = borrow.assigned_ref();
-                let reference =
-                    if let Some(holder) = self.borrow_holder(edge, borrow.holder().is_some()) {
-                        let path = self.holder_path(holder, assigned);
-                        let reference = path.last().map(|(_, child)| child.node);
-                        for (node, child) in path {
-                            if !self.expanded_at_phase_start(node) {
-                                effects.extend(self.node_effects(
-                                    node,
-                                    &[child],
-                                    FoldOrUnfold::Unfold,
-                                )?);
-                            }
-                        }
-                        reference
-                    } else if let MaybeLabelledPlace::Labelled(_) = assigned
-                        && self.phase_start.as_ref().is_some_and(|(pcg, _)| {
-                            aggregated_into(pcg.borrow_pcg().graph(), assigned).is_some()
-                        })
-                    {
-                        // A reference moved into an aggregate is unfolded by its
-                        // value (see `pcs_handle_edge_conditionless`).
-                        None
-                    } else {
-                        self.borrow_holder(edge, true)
-                    };
+                let reference = if let Some(holder) =
+                    self.borrow_holder(edge, borrow.holder().is_some())
+                {
+                    let reference = self
+                        .holder_path(holder, assigned)
+                        .last()
+                        .map(|(_, child)| child.node);
+                    for (node, children) in self.holder_unfolds(edge.kind(), holder, assigned) {
+                        effects.extend(self.node_effects(node, &children, FoldOrUnfold::Unfold)?);
+                    }
+                    reference
+                } else {
+                    // A reference moved into an aggregate is unfolded by its
+                    // value too (see `pcs_handle_edge_conditionless`), once the
+                    // removal of the aggregate edge, if in the phase, gives it
+                    // its predicate.
+                    self.borrow_holder(edge, true)
+                };
                 if let Some(reference) = reference {
                     effects.consumes.extend(self.top_level(reference)?);
                 }
@@ -739,7 +791,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             BorrowPcgEdgeKind::Aggregate(aggregate) => {
                 let target = aggregate.target();
                 if self.aggregate_moves_predicates(target, edge_action) {
-                    let parts = self.aggregate_operand_nodes(aggregate, target);
+                    let mut parts = self.aggregate_operand_nodes(aggregate, target);
+                    if edge_action.is_remove() {
+                        parts.extend(self.held_reference_parts(target));
+                    }
                     effects.extend(self.node_effects(
                         target,
                         &parts,
