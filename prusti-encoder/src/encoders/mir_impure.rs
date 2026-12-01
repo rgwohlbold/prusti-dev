@@ -3482,14 +3482,16 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .wands
             .blocked_inputs()
             .into_iter()
-            .filter_map(|g| {
-                let region_idx = self.wands.body_region_idx(self.vcx, g.into())?;
-                let node: BlockedNode<'vir> = LifetimeProjection::<'vir, RemotePlace>::from_index(
-                    RemotePlace::new(g.mir_local()),
-                    region_idx,
-                )
-                .into();
-                Some(node)
+            .flat_map(|g| {
+                self.wands
+                    .body_region_idxs(self.vcx, g.into())
+                    .into_iter()
+                    .map(move |region_idx| {
+                        BlockedNode::from(LifetimeProjection::<'vir, RemotePlace>::from_index(
+                            RemotePlace::new(g.mir_local()),
+                            region_idx,
+                        ))
+                    })
             })
             .collect::<Vec<_>>();
         // The nodes are unblocked together, as in a package: an edge blocking
