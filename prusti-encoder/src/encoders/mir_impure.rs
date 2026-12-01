@@ -3459,6 +3459,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         let call_wands =
                             wands.call_wands(&wand_args, label_pre, label_post, call_ctx, self)?;
                         self.stmts(before);
+                        let applied = !call_wands.is_empty();
                         for wand in call_wands {
                             if let Some(footprint) = &mut footprint {
                                 footprint.parts.push(self.vcx.mk_wand_expr(wand));
@@ -3466,14 +3467,17 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                             self.stmt(self.vcx.mk_apply_stmt(wand));
                         }
                         self.stmts(after);
-                        let inputs = edge
-                            .blocked_nodes(self.pcg_ctxt())
-                            .filter_map(|node| match node {
-                                PcgNode::LifetimeProjection(node) => local_node(node),
-                                PcgNode::Place(_) => None,
-                            })
-                            .collect::<Vec<_>>();
-                        self.phase_from_wands.extend(inputs);
+                        // Without a wand, nothing was given back.
+                        if applied {
+                            let inputs = edge
+                                .blocked_nodes(self.pcg_ctxt())
+                                .filter_map(|node| match node {
+                                    PcgNode::LifetimeProjection(node) => local_node(node),
+                                    PcgNode::Place(_) => None,
+                                })
+                                .collect::<Vec<_>>();
+                            self.phase_from_wands.extend(inputs);
+                        }
                     }
                     _ => unreachable!(),
                 }
