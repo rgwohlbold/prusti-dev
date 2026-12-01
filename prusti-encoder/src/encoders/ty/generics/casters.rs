@@ -202,20 +202,13 @@ impl TaskEncoder for CastersEnc<Pure> {
                 None => mc_p,
             };
             let ty = (ty_constructor.ty_constructor)(&tys, &consts);
-            let bridge_qvars = std::iter::once(p_decl.as_dyn())
-                .chain(generics.ty_decls().iter().map(|d| d.as_dyn()))
-                .chain(generics.const_decls().iter().map(|d| d.as_dyn()))
-                .collect::<Vec<vir::LocalDeclDyn<'vir>>>();
-            let bridge = vcx.mk_forall_expr(
-                vcx.alloc_slice(&bridge_qvars),
-                vcx.alloc_slice(&[vcx.mk_trigger(&[(param_typ.has_typ)(p, ty)])]),
-                vcx.mk_bin_op_expr(
-                    vir::BinOpKind::Implies,
-                    vcx.mk_eq_expr(typ_p, ty),
-                    vcx.mk_eq_expr(make_generic_ident(payload, &tys, &consts), p),
-                )
-                .downcast_ty(),
-            );
+            let has_typ = (param_typ.has_typ)(p, ty);
+            let rebuilt = make_generic_ident(payload, &tys, &consts);
+            let bridge = vir::expr! { vcx;
+                forall [p_decl], ..[generics.ty_decls()], ..[generics.const_decls()]
+                    :: { [has_typ] }
+                    (([typ_p]) == ([ty])) ==> (([rebuilt]) == ([p]))
+            };
             axioms.push(vcx.mk_domain_axiom(
                 vir::vir_format_identifier!(vcx, "{}_variant_{}", typ_idn.name(), constructor.name),
                 bridge,

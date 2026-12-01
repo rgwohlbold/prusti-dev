@@ -38,7 +38,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use task_encoder::{EncodeFullError, TaskEncoder};
 
 use super::{
-    Child, EdgeAction, FoldOrUnfold, ImpureEncVisitor, NodeLp, TakeSource, aggregated_into,
+    Child, EdgeAction, FoldOrUnfold, ImpureEncVisitor, NodeLp, ReturnedBy, aggregated_into,
     local_node,
 };
 use crate::encoders::{
@@ -554,8 +554,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
             for source in self.future_borrowers(from) {
                 let borrower = match source {
-                    TakeSource::Borrower(borrower) => borrower,
-                    TakeSource::Referent(referent) => {
+                    ReturnedBy::Borrower(borrower) => borrower,
+                    ReturnedBy::Referent(referent) => {
                         // The referent's predicates become `to`'s.
                         let referent = self.borrower_name(referent);
                         if self.holds_predicates(referent) {
@@ -941,10 +941,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         if base.label() == Some(LifetimeProjectionLabel::Future) || !self.holds_predicates(base) {
             return Ok(effects);
         }
-        let Some(step) = self.node_step(base, children)? else {
+        let Some(folded) = self.folded_positions(base, children)? else {
             return Ok(effects);
         };
-        let of_base = step
+        let of_base = folded
             .positions
             .iter()
             .map(|&p| Resource::Ind(base, p))
@@ -954,7 +954,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             if !self.holds_predicates(child.node) {
                 continue;
             }
-            for q in self.child_positions(&step, base, child)? {
+            for q in self.child_positions(&folded, base, child)? {
                 of_children.push(Resource::Ind(child.node, q));
             }
         }
@@ -967,7 +967,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 effects.consumes = of_children;
                 effects.produces = of_base;
                 if base.label().is_none() {
-                    effects.requires = self.enclosing_resources(base, &step)?;
+                    effects.requires = self.enclosing_resources(base, &folded)?;
                 }
             }
         }
@@ -975,22 +975,22 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     }
 
     /// The predicates of the other nodes of `base`'s place at the positions
-    /// enclosing those of `step`.
+    /// enclosing those of `folded`.
     fn enclosing_resources(
         &mut self,
         base: NodeLp<'vir>,
-        step: &super::NodeStep<'vir>,
+        folded: &super::FoldedPositions<'vir>,
     ) -> EncodeResult<'vir, Vec<Resource<'vir>>, E> {
-        let enclosing = step
+        let enclosing = folded
             .positions
             .iter()
-            .flat_map(|&p| step.nodes.enclosing(p).iter().copied())
+            .flat_map(|&p| folded.nodes.enclosing(p).iter().copied())
             .collect::<FxHashSet<_>>();
         if enclosing.is_empty() {
             return Ok(Vec::new());
         }
         let ctxt = self.pcg_ctxt();
-        let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> = ctxt.extract_regions(step.ty);
+        let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> = ctxt.extract_regions(folded.ty);
         let mut resources = Vec::new();
         for lifetime in lifetimes {
             let Some(node) = LifetimeProjection::new(base.base(), lifetime, base.label(), ctxt)
