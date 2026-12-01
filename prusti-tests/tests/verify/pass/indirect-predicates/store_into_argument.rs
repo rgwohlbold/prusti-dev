@@ -22,5 +22,3 @@ fn store_reborrow_of_field<'a, 'b>(x: &'a mut &'b mut i32, y: &'b mut (i32, i32)
 fn store_in_enum<'a, 'b>(x: &'a mut Option<&'b mut i32>, y: &'b mut i32) {
     *x = Some(y);
 }
-
-fn main() {}

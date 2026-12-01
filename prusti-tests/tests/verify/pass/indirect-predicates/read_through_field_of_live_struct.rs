@@ -17,5 +17,3 @@ fn read_back() {
     *p.left = 50;
     assert!(*p.left == 50);
 }
-
-fn main() {}

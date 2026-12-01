@@ -8,5 +8,3 @@ struct Pair<'b> {
 fn store<'a, 'b>(p: &'a mut Pair<'b>, y: &'b mut i32) {
     p.left = y;
 }
-
-fn main() {}

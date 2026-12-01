@@ -7,5 +7,3 @@ fn store<'a, 'b>(x: &'a mut &'b mut i32, y: &'b mut i32) {
 fn pass_on<'a, 'b>(x: &'a mut &'b mut i32, y: &'b mut i32) {
     store(x, y);
 }
-
-fn main() {}
