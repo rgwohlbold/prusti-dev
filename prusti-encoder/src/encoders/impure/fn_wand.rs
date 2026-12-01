@@ -14,8 +14,8 @@ use crate::encoders::{
 };
 use pcg::{
     borrow_pcg::{
-        FunctionData, FunctionShape, FunctionShapeInput, FunctionShapeNode, FunctionShapeOutput,
-        GeneralizedLifetime, MakeFunctionShapeError,
+        ArgIdxOrResult, FunctionData, FunctionShape, FunctionShapeInput, FunctionShapeNode,
+        FunctionShapeOutput, GeneralizedLifetime, MakeFunctionShapeError,
         borrow_pcg_edge::BlockedNode,
         region_projection::{
             ExtractRegionsCtxt, Generalized, LifetimeProjection, LifetimeProjectionIdx,
@@ -878,39 +878,21 @@ impl TaskEncoder for WandEnc {
                 ));
             }
             let pledges = spec.pledges;
-            let wands: Vec<WandData<'vir>> = coupled_edges
-                .into_iter()
-                .filter_map(|hyper_edge| {
-                    let (sources, mut targets) = hyper_edge.into_tuple();
-                    // The PCG gives an argument's lifetime projection in an
-                    // invariant position an edge to the argument's own
-                    // post-state (e.g. `x|'b -> x|'b` for `x: &'a mut &'b i32`,
-                    // or `x|RegionsIn(T) -> x|RegionsIn(T)` for `x: T`). The
-                    // encoding gives the post-state the predicate of the
-                    // pre-state, so such a target is the source the wand gives
-                    // back: requiring it on the left would make the wand
-                    // unappliable (the argument's predicate was given to the
-                    // callee, e.g. moved into the result). These targets are
-                    // left out, and a wand without other targets is not emitted.
-                    // TODO: we might want to emit these identity wands in the future to attach functional
-                    // specifications to them.
-                    let sources_as_nodes = sources
-                        .iter()
-                        .map(|&s| s.to_function_shape_node())
-                        .collect::<Vec<_>>();
-                    targets.retain(|target| !sources_as_nodes.contains(target));
-                    if targets.is_empty() {
-                        return None;
-                    }
-                    Some(WandData::new(targets, sources, pledges.clone()))
-                })
-                .collect();
-            let mut output: WandEncOutput<'vir> = WandEncOutput {
+            let mut output = WandEncOutput {
                 function_data: task_key.data,
                 inputs,
                 outputs,
                 wands: Vec::new(),
             };
+            let mut wands = Vec::new();
+            for hyper_edge in coupled_edges {
+                let (sources, mut targets) = hyper_edge.into_tuple();
+                targets
+                    .retain(|&target| output.is_wand_target(target, &sources, &edges, vcx, deps));
+                if !targets.is_empty() {
+                    wands.push(WandData::new(targets, sources, pledges.clone()));
+                }
+            }
             output.wands = output
                 .select_wands(wands, !pledges.is_empty(), &edges, vcx, deps)
                 .map_err(|message| EncodeFullError::unsupported(message, Vec::new()))?;
@@ -920,6 +902,55 @@ impl TaskEncoder for WandEnc {
 }
 
 impl<'vir> WandEncOutput<'vir> {
+    /// Whether `target`, a target of a coupled edge from `sources`, belongs on
+    /// the left side of the edge's wand: the wand gives the sources back once
+    /// the caller gives up what the targets hold.
+    ///
+    /// The result's lifetime projections do. The PCG also gives an argument's
+    /// lifetime projection an edge to its own post-state, which the encoding
+    /// represents by the argument's predicate given back after the call: the
+    /// keys of the positions behind a reference are read after the call, so it
+    /// already holds what the callee left there. Such a post-state is only a
+    /// target if the caller can still reach it after the call, i.e. one of its
+    /// positions is behind a reference in the argument's type (e.g. `**x` for
+    /// `x: &mut &'b mut i32`, also in a struct passed by value), and a lifetime
+    /// projection of another argument flows into it (e.g. for `*x = y`).
+    /// Otherwise the argument is given back by itself: the post-state of a
+    /// value passed by value (e.g. `x|RegionsIn(T)` for `x: T`) is out of the
+    /// caller's reach, and requiring it on the left would make the wand
+    /// unappliable.
+    ///
+    /// The enclosure of positions is read off the outlives requirements, so a
+    /// position behind a shared reference in a struct also counts as
+    /// reachable; its wand then gives the caller less than it could.
+    // TODO: a type parameter's trait bounds can also let the callee store
+    // another argument's contents in a value passed by value; the PCG gives
+    // no edges for that.
+    fn is_wand_target<E: TaskEncoder>(
+        &self,
+        target: FunctionShapeNode<Generalized>,
+        sources: &[FunctionShapeInput<Generalized>],
+        edges: &FxHashSet<(WandRhsKey, WandLhsKey)>,
+        vcx: &'vir vir::VirCtxt<'vir>,
+        deps: &mut TaskEncoderDependencies<'vir, E>,
+    ) -> bool {
+        let ArgIdxOrResult::Argument(arg) = target.base() else {
+            return true;
+        };
+        let reachable = self
+            .node(vcx, deps, target)
+            .is_some_and(|(nodes, lifetime)| {
+                nodes
+                    .positions_of(lifetime)
+                    .iter()
+                    .any(|&p| !nodes.enclosing(p).is_empty())
+            });
+        reachable
+            && sources
+                .iter()
+                .any(|&source| source.base() != arg && edges.contains(&(source, target)))
+    }
+
     /// Selects the wands to emit among those of the coupled edges, rejecting
     /// the shapes that cannot be encoded precisely. Pledges that cannot be
     /// attached to one wand are reported and left out.
@@ -1224,23 +1255,32 @@ mod tests {
         );
     }
 
+    /// `*x` and `**x` come back once the result expires. Only `x` flows into
+    /// the post-state of `x|'b`, so it is not on the left side.
     #[test]
     fn nested_references_reborrow() {
         assert_wands(
             "fn f<'a, 'b>(x: &'a mut &'b mut i32) -> &'a mut i32 { *x }",
             r#"
-            error: borrows in the result that expire separately but depend on a common argument are not supported
+            p_Ref_mutable_ind(result, s_Int_i32_type(), p_Ref_mutable_lft_0())
+            --*
+            p_Ref_mutable_ind(old(x), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())
+            p_Ref_mutable_ind(old(extend_Ref_mutable(old(x), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
             "#,
         );
     }
 
+    /// As `nested_references_reborrow`, for a reference in a struct.
     #[test]
     fn lifetime_in_struct() {
         assert_wands(
             "struct S<'a> { r: &'a mut i32 }
              fn f<'a, 'b>(s: &'b mut S<'a>) -> &'b mut i32 { s.r }",
             r#"
-            error: borrows in the result that expire separately but depend on a common argument are not supported
+            p_Ref_mutable_ind(result, s_Int_i32_type(), p_Ref_mutable_lft_0())
+            --*
+            p_Ref_mutable_ind(old(s), s_S_type(), p_Ref_mutable_lft_0())
+            p_Ref_mutable_ind(old(extend_Ref_mutable(old(s), s_S_type(), p_Ref_mutable_lft_0())), s_S_type(), p_Ref_mutable_ty_0(p_Param_S(p_S_lft_0())))
             "#,
         );
     }
@@ -1257,6 +1297,8 @@ mod tests {
         );
     }
 
+    /// Only `x` flows into the post-state of `x|T`, so it is not on the left
+    /// side of the second wand.
     #[test]
     fn reborrow_into_adt() {
         assert_wands(
@@ -1266,7 +1308,6 @@ mod tests {
             --*
             p_Ref_mutable_ind(old(x), s_Option_type(T$0), p_Ref_mutable_lft_0())
 
-            p_Ref_mutable_ind(extend_Ref_mutable(old(x), s_Option_type(T$0), p_Ref_mutable_lft_0()), s_Option_type(T$0), p_Ref_mutable_ty_0(p_Param_Option(p_Option_ty_0(p_Param_all()))))
             p_Option_ind(extend_Option(result, s_Ref_mutable_type(T$0), p_Option_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0()))), s_Ref_mutable_type(T$0), p_Option_ty_0(p_Param_Ref_mutable(p_Ref_mutable_ty_0(p_Param_all()))))
             --*
             p_Ref_mutable_ind(old(extend_Ref_mutable(old(x), s_Option_type(T$0), p_Ref_mutable_lft_0())), s_Option_type(T$0), p_Ref_mutable_ty_0(p_Param_Option(p_Option_ty_0(p_Param_all()))))
@@ -1350,6 +1391,71 @@ mod tests {
         );
     }
 
+    /// As `store_into_argument`, for a struct passed by value: the caller
+    /// still reaches `**s.r` through what `s.r` borrows.
+    #[test]
+    fn store_into_struct_passed_by_value() {
+        assert_wands(
+            "struct S<'a, 'b> { r: &'a mut &'b mut i32 }
+             fn f<'a, 'b>(s: S<'a, 'b>, y: &'b mut i32) { *s.r = y; }",
+            r#"
+            p_S_ind(extend_S(old(s), p_S_lft_0()), p_S_lft_1())
+            --*
+            p_S_ind(old(extend_S(old(s), p_S_lft_0())), p_S_lft_1())
+            p_Ref_mutable_ind(old(y), s_Int_i32_type(), p_Ref_mutable_lft_0())
+            "#,
+        );
+    }
+
+    /// As `store_into_argument`, for a type parameter: `v` ends up in `*t`,
+    /// whose post-state the caller reaches. That of `v`, passed by value, is
+    /// left out.
+    #[test]
+    fn store_type_parameter_into_argument() {
+        assert_wands(
+            "struct Two<T> { first: T, second: T }
+             fn f<T>(t: &mut Two<T>, v: T) { t.first = v; }",
+            r#"
+            p_Ref_mutable_ind(extend_Ref_mutable(old(t), s_Two_type(T$0), p_Ref_mutable_lft_0()), s_Two_type(T$0), p_Ref_mutable_ty_0(p_Param_Two(p_Two_ty_0(p_Param_all()))))
+            --*
+            p_Ref_mutable_ind(old(extend_Ref_mutable(old(t), s_Two_type(T$0), p_Ref_mutable_lft_0())), s_Two_type(T$0), p_Ref_mutable_ty_0(p_Param_Two(p_Two_ty_0(p_Param_all()))))
+            p_Param_ind(old(v), T$0, p_Param_all())
+            "#,
+        );
+    }
+
+    /// As `store_type_parameter_into_argument`, through a reference in a
+    /// struct passed by value.
+    #[test]
+    fn store_type_parameter_through_struct() {
+        assert_wands(
+            "struct C<'a, T> { r: &'a mut T }
+             fn f<'a, T>(c: C<'a, T>, v: T) { *c.r = v; }",
+            r#"
+            p_C_ind(extend_C(old(c), T$0, p_C_lft_0()), T$0, p_C_ty_0(p_Param_all()))
+            --*
+            p_C_ind(old(extend_C(old(c), T$0, p_C_lft_0())), T$0, p_C_ty_0(p_Param_all()))
+            p_Param_ind(old(v), T$0, p_Param_all())
+            "#,
+        );
+    }
+
+    /// Two values of a type parameter passed by value: the post-states the PCG
+    /// gives them are out of the caller's reach, so the result alone is on the
+    /// left side, and both are given back once it expires.
+    #[test]
+    fn type_parameter_passed_by_value() {
+        assert_wands(
+            "fn f<T>(x: T, y: T) -> T { x }",
+            r#"
+            p_Param_ind(result, T$0, p_Param_all())
+            --*
+            p_Param_ind(old(x), T$0, p_Param_all())
+            p_Param_ind(old(y), T$0, p_Param_all())
+            "#,
+        );
+    }
+
     #[test]
     fn contract_reborrow() {
         assert_contract(
@@ -1386,6 +1492,35 @@ mod tests {
             requires p_Ref_mutable_ind(extend_Ref_mutable(p_Ref_mutable_snap(_1p, s_Ref_mutable_type(s_Int_i32_type())), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0()), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
             requires p_Ref_mutable_ind(p_Ref_mutable_snap(_2p, s_Int_i32_type()), s_Int_i32_type(), p_Ref_mutable_lft_0())
             ensures p_Ref_mutable_ind(old(p_Ref_mutable_snap(_1p, s_Ref_mutable_type(s_Int_i32_type()))), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())
+            "#,
+        );
+    }
+
+    /// The predicates of `v` are given back by the wand, not the
+    /// postcondition.
+    #[test]
+    fn contract_store_type_parameter_into_argument() {
+        assert_contract(
+            "struct Two<T> { first: T, second: T }
+             fn f<T>(t: &mut Two<T>, v: T) { t.first = v; }",
+            r#"
+            requires p_Ref_mutable_ind(p_Ref_mutable_snap(_1p, s_Two_type(T$0)), s_Two_type(T$0), p_Ref_mutable_lft_0())
+            requires p_Ref_mutable_ind(extend_Ref_mutable(p_Ref_mutable_snap(_1p, s_Two_type(T$0)), s_Two_type(T$0), p_Ref_mutable_lft_0()), s_Two_type(T$0), p_Ref_mutable_ty_0(p_Param_Two(p_Two_ty_0(p_Param_all()))))
+            requires p_Param_ind(p_Param_snap(_2p, T$0), T$0, p_Param_all())
+            ensures p_Ref_mutable_ind(old(p_Ref_mutable_snap(_1p, s_Two_type(T$0))), s_Two_type(T$0), p_Ref_mutable_lft_0())
+            "#,
+        );
+    }
+
+    /// A value of a type parameter passed by value is given back by the
+    /// postcondition.
+    #[test]
+    fn contract_type_parameter_passed_by_value() {
+        assert_contract(
+            "fn f<T>(x: T) {}",
+            r#"
+            requires p_Param_ind(p_Param_snap(_1p, T$0), T$0, p_Param_all())
+            ensures p_Param_ind(old(p_Param_snap(_1p, T$0)), T$0, p_Param_all())
             "#,
         );
     }
