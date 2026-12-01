@@ -3385,6 +3385,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                             return Ok(());
                         }
                         let (_, caller_substs) = self.get_call_data(func);
+                        self.gather_call_post_states(edge, destination.local)?;
 
                         let (_, dest_snap, _, _) =
                             self.encode_place_with_snap((*destination).into())?;
@@ -3440,6 +3441,74 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             "(PCG) handled edge {edge_action:?}: {}",
             edge.to_short_string(self.pcg_ctxt())
         );
+        Ok(())
+    }
+
+    /// Folds the post-states of a call's arguments, the left side of its
+    /// wands, back from the nodes that hold them when the call's edge is
+    /// removed, e.g. `r` for the post-state of `&mut r` that `r` took over
+    /// when the reborrow ended.
+    fn gather_call_post_states(
+        &mut self,
+        call_edge: &BorrowPcgEdge<'vir>,
+        destination: mir::Local,
+    ) -> EncodeResult<'vir, (), E> {
+        let ctxt = self.pcg_ctxt();
+        // The nodes the post-states flow into, which the phase's earlier
+        // actions may have removed.
+        let Some((start, _)) = self.phase_start.clone() else {
+            return Ok(());
+        };
+        let graph = start.borrow_pcg().graph();
+        let post_states = call_edge
+            .blocked_by_nodes(ctxt)
+            .filter_map(|node| match node {
+                PcgNode::LifetimeProjection(node) => Some(node),
+                PcgNode::Place(_) => None,
+            })
+            .filter(|node| node.base().place().local != destination)
+            .collect::<Vec<_>>();
+        for post_state in post_states {
+            // The leaves the post-state flows into.
+            let mut holders = Vec::new();
+            let mut todo = vec![post_state];
+            let mut seen = FxHashSet::default();
+            while let Some(node) = todo.pop() {
+                if !seen.insert(node) {
+                    continue;
+                }
+                let next = graph
+                    .edges()
+                    .filter(|edge| {
+                        edge.blocked_nodes(ctxt).any(|blocked| {
+                            matches!(blocked, PcgNode::LifetimeProjection(blocked)
+                                if local_node(blocked) == Some(node))
+                        })
+                    })
+                    .flat_map(|edge| edge.blocked_by_nodes(ctxt).collect::<Vec<_>>())
+                    .filter_map(|node| match node {
+                        PcgNode::LifetimeProjection(node) => Some(node),
+                        PcgNode::Place(_) => None,
+                    })
+                    .collect::<Vec<_>>();
+                if next.is_empty() && node != post_state {
+                    holders.push(node);
+                }
+                todo.extend(next);
+            }
+            let [holder] = holders[..] else {
+                continue;
+            };
+            let holder = self.phase_renames.get(&holder).copied().unwrap_or(holder);
+            if holder.label().is_some() || !holder.base().is_current() {
+                continue;
+            }
+            let child = Child {
+                node: holder,
+                part: Part::Referent,
+            };
+            self.fold_or_unfold_node(post_state, &[child], FoldOrUnfold::Fold)?;
+        }
         Ok(())
     }
 
