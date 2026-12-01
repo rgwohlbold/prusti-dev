@@ -275,8 +275,9 @@ where
     /// removed edge's addition did.
     pub phase_replacements: FxHashSet<BorrowPcgEdgeKind<'vir>>,
     /// The future nodes that an action of the phase makes current, by their
-    /// names in `phase_start`'s graph, with their current names: what flows
-    /// into such a node is taken from it (see `future_borrowers`).
+    /// names in `phase_start`'s graph, with their current names: a node that
+    /// takes from such a node, or is folded from it, does so once it is
+    /// current.
     pub phase_currents: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
     /// The calls whose wands an action of the phase applied: the PCG removes
     /// each edge of a call's result, and the first removal applies all the
@@ -580,25 +581,6 @@ fn local_node<'vir>(
         PlaceOrConst::Place(MaybeRemotePlace::Local(place)) => Some(projection.with_base(place)),
         _ => None,
     }
-}
-
-/// Whether `place` is the referent of the reference `reference`.
-fn is_referent_of<'tcx>(place: Place<'tcx>, reference: Place<'tcx>) -> bool {
-    place.local == reference.local
-        && place.projection.len() == reference.projection.len() + 1
-        && place.projection.starts_with(reference.projection)
-        && matches!(place.projection.last(), Some(mir::ProjectionElem::Deref))
-}
-
-/// What returns a lender's predicates when the lender's future node becomes
-/// current (see `future_borrowers`).
-#[derive(Clone, Copy)]
-pub(crate) enum ReturnedBy<'vir> {
-    /// A borrower, whose predicates at its referent's positions are the
-    /// lender's.
-    Borrower(NodeLp<'vir>),
-    /// The referent of a borrower, whose predicates are the lender's.
-    Referent(NodeLp<'vir>),
 }
 
 /// Whether `prefix` is `place` or a place `place` is a part of.
@@ -1338,7 +1320,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .unwrap_or_default();
         parts
             .into_iter()
-            .map(|part| self.phase_renames.get(&part).copied().unwrap_or(part))
+            .map(|part| self.borrower_name(part))
             .filter(|part| part.label() != Some(LifetimeProjectionLabel::Future))
             .filter_map(|part| Child::of_place(to, part))
             .collect()
@@ -1356,12 +1338,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         node: NodeLp<'vir>,
         current: NodeLp<'vir>,
     ) -> EncodeResult<'vir, (), E> {
-        for source in self.future_borrowers(node) {
-            let borrower = match source {
-                ReturnedBy::Borrower(borrower) => borrower,
-                // The referent's predicates are `current`'s, as they are.
-                ReturnedBy::Referent(_) => continue,
-            };
+        for borrower in self.future_borrowers(node) {
             // A coercion's result gives back its borrows once undone.
             let coercion = self.coercion_of(borrower.base())?;
             let borrower = self.borrower_name(borrower);
@@ -1373,68 +1350,78 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 self.undo_unsize_once(operand, borrower.base(), cast, None)?;
             }
             let ty = borrower.base().place().ty(self.pcg_ctxt()).ty;
-            if !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut))
-                && self.hand_back_through_parts(borrower, lender)?
-            {
-                continue;
+            if !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut)) {
+                if self.hand_back_through_parts(borrower, lender)? {
+                    continue;
+                }
+                if let Some(path) = self.path_to_held_reference(borrower, node) {
+                    let reference = path.last().map(|(_, child)| child.node);
+                    for (node, child) in path {
+                        self.fold_or_unfold_node(node, &[child], FoldOrUnfold::Unfold)?;
+                    }
+                    if let Some(reference) = reference {
+                        self.fold_or_unfold_node(reference, &[lender], FoldOrUnfold::Unfold)?;
+                    }
+                    continue;
+                }
             }
             self.fold_or_unfold_node_as(borrower, &[lender], FoldOrUnfold::Unfold, coercion)?;
         }
         Ok(())
     }
 
-    /// What `node`, a future node, takes the predicates of when it becomes
-    /// current (see `take_from_borrowers`), by their names in the PCG state
-    /// at the start of the phase: the sources of the future edges into it,
-    /// one hop at a time. A future node that the phase makes current holds
-    /// what flowed into it once it is current, and is taken from as it is,
-    /// whether it becomes current before or after `node` in the PCG's order;
-    /// what flows into one that stays a future node in the phase flows on
-    /// into `node`, so the sources of its future edges are taken from in
-    /// turn.
-    fn future_borrowers(&self, node: NodeLp<'vir>) -> Vec<ReturnedBy<'vir>> {
-        let mut sources = Vec::new();
-        if let Some((pcg, _)) = self.phase_start.as_ref() {
-            let graph = pcg.borrow_pcg().graph();
-            let mut todo = vec![(node, false)];
-            let mut seen = FxHashSet::default();
-            while let Some((target, transit)) = todo.pop() {
-                if !seen.insert(target) {
-                    continue;
+    /// If `holder` is a node of a place that holds the reference of the
+    /// borrow of `lender`'s place (a future node) as a part, the nodes from
+    /// `holder` to the reference's (see `holder_path`): the lender takes
+    /// back what the reference holds.
+    fn path_to_held_reference(
+        &self,
+        holder: NodeLp<'vir>,
+        lender: NodeLp<'vir>,
+    ) -> Option<Vec<(NodeLp<'vir>, Child<'vir>)>> {
+        let (pcg, _) = self.phase_start.as_ref()?;
+        let assigned = pcg
+            .borrow_pcg()
+            .graph()
+            .edges()
+            .find_map(|edge| match edge.kind() {
+                BorrowPcgEdgeKind::Borrow(borrow)
+                    if borrow.is_mut()
+                        && borrow.blocked_place() == lender.base()
+                        && borrow
+                            .holder()
+                            .is_some_and(|h| h.place() == holder.base().place()) =>
+                {
+                    Some(borrow.assigned_ref())
                 }
-                for edge in graph.edges() {
-                    let BorrowPcgEdgeKind::BorrowFlow(borrow_flow) = edge.kind() else {
-                        continue;
-                    };
-                    let kind = borrow_flow.kind();
-                    if borrow_flow.short() != target
-                        || !(kind.is_future_from_borrow()
-                            || transit && kind.is_future_from_expansion())
-                    {
-                        continue;
-                    }
-                    let Some(source) = local_node(borrow_flow.long()) else {
-                        continue;
-                    };
-                    if source.label() == Some(LifetimeProjectionLabel::Future)
-                        && !self.phase_currents.contains_key(&source)
-                    {
-                        todo.push((source, true));
-                    } else if kind.is_future_from_expansion()
-                        && is_referent_of(source.base().place(), target.base().place())
-                    {
-                        // What flows from the referent of a reference into
-                        // the reference's future node, which stays a future
-                        // node, flows on into `node` as the reference's
-                        // referent: the referent's predicates are `node`'s.
-                        sources.push(ReturnedBy::Referent(source));
-                    } else {
-                        sources.push(ReturnedBy::Borrower(source));
-                    }
+                _ => None,
+            })?;
+        let assigned = MaybeLabelledPlace::new(
+            assigned.place(),
+            pcg::pcg::MaybeHasLocation::location(&holder.base()),
+        );
+        Some(self.holder_path(holder, assigned))
+    }
+
+    /// The borrowers whose `FromBorrow` edges lead into `node`, a future node,
+    /// by their names at the start of the phase (see `take_from_borrowers`).
+    fn future_borrowers(&self, node: NodeLp<'vir>) -> Vec<NodeLp<'vir>> {
+        let Some((pcg, _)) = self.phase_start.as_ref() else {
+            return Vec::new();
+        };
+        pcg.borrow_pcg()
+            .graph()
+            .edges()
+            .filter_map(|edge| match edge.kind() {
+                BorrowPcgEdgeKind::BorrowFlow(borrow_flow)
+                    if borrow_flow.kind().is_future_from_borrow()
+                        && borrow_flow.short() == node =>
+                {
+                    local_node(borrow_flow.long())
                 }
-            }
-        }
-        sources
+                _ => None,
+            })
+            .collect()
     }
 
     /// The name of `borrower`, a node of the PCG state at the start of the

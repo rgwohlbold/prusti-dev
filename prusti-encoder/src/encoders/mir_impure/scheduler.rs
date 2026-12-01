@@ -38,8 +38,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use task_encoder::{EncodeFullError, TaskEncoder};
 
 use super::{
-    Child, EdgeAction, FoldOrUnfold, ImpureEncVisitor, NodeLp, ReturnedBy, aggregated_into,
-    local_node,
+    Child, EdgeAction, FoldOrUnfold, ImpureEncVisitor, NodeLp, aggregated_into, local_node,
 };
 use crate::encoders::{
     mir_shared::{EncodeResult, PureRvalueEnc},
@@ -552,32 +551,35 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             if !parts.is_empty() {
                 effects.extend(self.node_effects(to, &parts, FoldOrUnfold::Fold)?);
             }
-            for source in self.future_borrowers(from) {
-                let borrower = match source {
-                    ReturnedBy::Borrower(borrower) => borrower,
-                    ReturnedBy::Referent(referent) => {
-                        // The referent's predicates become `to`'s.
-                        let referent = self.borrower_name(referent);
-                        if self.holds_predicates(referent) {
-                            let (_, _, positions) = self.node_positions(referent)?;
-                            for p in positions {
-                                effects.consumes.push(Resource::Ind(referent, p));
-                                effects.produces.push(Resource::Ind(to, p));
-                            }
-                        }
-                        continue;
-                    }
-                };
+            for borrower in self.future_borrowers(from) {
                 let borrower = self.borrower_name(borrower);
                 let lender = Child {
                     node: to,
                     part: super::Part::Referent,
                 };
                 let ty = borrower.base().place().ty(self.pcg_ctxt()).ty;
-                if !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut))
-                    && self.holder_aggregate(borrower).is_some()
-                {
+                let not_ref = !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut));
+                if not_ref && self.holder_aggregate(borrower).is_some() {
                     effects.extend(self.hand_back_effects(borrower, lender)?);
+                } else if let Some(path) = not_ref
+                    .then(|| self.path_to_held_reference(borrower, from))
+                    .flatten()
+                {
+                    // Through the parts of the holder down to the reference.
+                    let mut steps = Effects::default();
+                    let reference = path.last().map(|(_, child)| child.node);
+                    for (node, child) in path {
+                        steps.extend(self.node_effects(node, &[child], FoldOrUnfold::Unfold)?);
+                    }
+                    if let Some(reference) = reference {
+                        steps.extend(self.node_effects(
+                            reference,
+                            &[lender],
+                            FoldOrUnfold::Unfold,
+                        )?);
+                    }
+                    steps.cancel_passed_on();
+                    effects.extend(steps);
                 } else {
                     effects.extend(self.node_effects(borrower, &[lender], FoldOrUnfold::Unfold)?);
                 }
@@ -1030,6 +1032,25 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     fn holds_predicates(&self, node: NodeLp<'vir>) -> bool {
         let place = node.base().place();
         !(place.is_shared_ref(self.pcg_ctxt()) || place.projects_shared_ref(self.pcg_ctxt()))
+    }
+}
+
+impl<R: PartialEq> Effects<R> {
+    /// Drops what the steps of one action produce and then consume.
+    fn cancel_passed_on(&mut self) {
+        let produced = std::mem::take(&mut self.produces);
+        for resource in produced {
+            match self
+                .consumes
+                .iter()
+                .position(|consumed| *consumed == resource)
+            {
+                Some(i) => {
+                    self.consumes.remove(i);
+                }
+                None => self.produces.push(resource),
+            }
+        }
     }
 }
 
