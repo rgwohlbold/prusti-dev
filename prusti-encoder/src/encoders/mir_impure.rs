@@ -280,9 +280,6 @@ where
     /// The nodes that hold what a call's wand applied in the phase gave back,
     /// which the removals of the reborrows into them pass on to their lenders.
     pub phase_from_wands: FxHashSet<NodeLp<'vir>>,
-    /// The calls whose wands the phase applied: removing any edge of a call
-    /// applies all of them.
-    pub phase_applied_calls: FxHashSet<mir::BasicBlock>,
     /// The post-states of calls' arguments in the PCG state at the start of
     /// the phase, and the nodes they handed their contents down to, which get
     /// them back when the phase removes the links between them.
@@ -3435,9 +3432,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 // We may be encoding multiple edges as a single wand, skip
                 // further edge removals. This is a hack to get around the fact
                 // that Viper doesn't support hyperwands.
-                if to_skip.contains(&call.location().block)
-                    || !self.phase_applied_calls.insert(call.location().block)
-                {
+                if to_skip.contains(&call.location().block) {
                     return Ok(());
                 }
                 to_skip.push(call.location().block);
@@ -3824,12 +3819,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         (self.phase_redirected, self.phase_replacements) = redirected_edges(&actions);
         self.phase_unfolded.clear();
         self.phase_from_wands.clear();
-        self.phase_applied_calls.clear();
         self.phase_post_state_chains = self.post_state_chains(pcg);
+        // A call whose edges the phase removes has its wands applied once.
+        let mut to_skip = Vec::new();
         for i in self.fold_order(&actions)? {
             match actions[i] {
                 PcgAction::Borrow(action) => {
-                    self.borrow_action(pcg, action, after, edge_to_loop)?
+                    self.borrow_action(pcg, action, after, edge_to_loop, &mut to_skip)?
                 }
                 PcgAction::Owned(action) => self.pcg_repack(action.kind())?,
             }
@@ -3981,8 +3977,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         action: &BorrowPcgAction<'vir>,
         after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
+        to_skip: &mut Vec<mir::BasicBlock>,
     ) -> EncodeResult<'vir, (), E> {
-        let mut to_skip = Vec::new();
         let renamed = match action.kind() {
             BorrowPcgActionKind::LabelPlace(label) => label.renamed_nodes(),
             BorrowPcgActionKind::LabelLifetimeProjection(label) => label.renamed_nodes(),
@@ -4020,7 +4016,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 EdgeAction::Remove,
                 Some(after),
                 edge_to_loop,
-                &mut to_skip,
+                to_skip,
                 None,
             ),
             BorrowPcgActionKind::AddEdge { edge }
@@ -4034,7 +4030,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 EdgeAction::Add,
                 Some(after),
                 edge_to_loop,
-                &mut to_skip,
+                to_skip,
                 None,
             ),
             BorrowPcgActionKind::Weaken(weaken)
