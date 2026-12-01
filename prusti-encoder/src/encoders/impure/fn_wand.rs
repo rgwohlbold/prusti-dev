@@ -242,7 +242,7 @@ impl<'vir> WandEncOutput<'vir> {
     // TODO: once the PCG gives the lifetimes in a type parameter's trait bounds
     // nodes in bodies too (see `FunctionData::shape_node_lifetime`), a shape
     // node's index is the body's, and this translation is unnecessary.
-    fn body_region_idx(
+    pub(crate) fn body_region_idx(
         &self,
         vcx: &'vir vir::VirCtxt<'vir>,
         g: FunctionShapeNode<Generalized>,
