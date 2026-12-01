@@ -6,13 +6,16 @@ use prusti_rustc_interface::{
 use task_encoder::{EncodeFullError, TaskEncoder, TaskEncoderDependencies};
 use vir::CastType;
 
+use crate::encoders::Pure;
+
 use super::{
-    RustTyDecomposition,
+    RustTyDecomposition, RustTyNormalized,
     generics::{
-        GArgsTyEnc, GParams,
+        GArgsCastEnc, GArgsTyEnc, GParams, IndirectCastersEnc, TyExprEnc,
         lifetime_position::{
             EnclosureGraph, GeneralizedLifetime, LifetimePosition, LifetimePositionEnc,
         },
+        selector::SelectorEnc,
     },
     indirect_pred::{IndirectPredEnc, IndirectPredRef, LifetimePositionBlock},
 };
@@ -21,6 +24,8 @@ use super::{
 /// occurrence of the node's generalized lifetime in the type.
 #[derive(Debug, Clone)]
 pub struct NodePredicates<'vir> {
+    /// The type the predicates are for.
+    ty: RustTyDecomposition<'vir>,
     graph: EnclosureGraph<'vir>,
     /// The lifetime of each position, against which the PCG's lifetimes are
     /// matched.
@@ -39,6 +44,7 @@ impl<'vir> NodePredicates<'vir> {
         let args = deps.require_dep::<GArgsTyEnc>(ty.args)?;
         let graph = deps.require_dep::<LifetimePositionEnc>(ty)?;
         Ok(Self {
+            ty,
             lifetimes: graph.positions().map(|p| graph.lifetime(p)).collect(),
             graph,
             context: ty.args.context(),
@@ -102,19 +108,55 @@ impl<'vir> NodePredicates<'vir> {
             .collect()
     }
 
-    /// For a type parameter, the statements giving a copy of the value
-    /// `snap` its predicates (see `IndirectPredRef::copy`); none for other
-    /// types.
-    pub fn copy(&self, snap: vir::ExprSnap<'vir>) -> Vec<vir::Stmt<'vir>> {
-        let Some(copy) = self.ind.copy else {
-            return Vec::new();
-        };
+    /// The statements giving a copy of the value `snap` its predicates: those of
+    /// `copy_ind_Param`, instantiated with the type and cast to it if concrete.
+    pub fn copy<E: TaskEncoder>(
+        &self,
+        snap: vir::ExprSnap<'vir>,
+        deps: &mut TaskEncoderDependencies<'vir, E>,
+    ) -> Result<Vec<vir::Stmt<'vir>>, EncodeFullError<'vir, E>> {
+        if self.graph.is_empty() {
+            return Ok(Vec::new());
+        }
         let block = self.block(snap);
-        block
-            .positions()
-            .into_iter()
-            .map(|p| copy(block.key(p), self.tys, self.consts, self.graph.selector(p)).alloc())
-            .collect()
+        if let Some(copy) = self.ind.copy {
+            return Ok(block
+                .positions()
+                .into_iter()
+                .map(|p| copy(block.key(p), self.tys, self.consts, self.graph.selector(p)).alloc())
+                .collect());
+        }
+        let param = RustTyDecomposition::param();
+        let copy = deps
+            .require_ref::<IndirectPredEnc>(param)?
+            .copy
+            .expect("a type parameter's predicate has a copy");
+        let snap_cast = deps.require_dep::<GArgsCastEnc<Pure>>(Some(RustTyNormalized {
+            param,
+            concrete: self.ty,
+        }))?;
+        let casters = deps.require_ref::<IndirectCastersEnc>((param, self.ty.ty))?;
+        let sel_casts = deps
+            .require_ref::<SelectorEnc>(self.ty.ty)?
+            .casts
+            .expect("a concrete type's selector has casts");
+        let ty = deps.require_dep::<TyExprEnc>(self.ty)?;
+        Ok(vir::with_vcx(|vcx| {
+            let ty = vcx.alloc_slice(&[ty]);
+            block
+                .positions()
+                .into_iter()
+                .flat_map(|p| {
+                    let key = block.key(p);
+                    let sel = self.graph.selector(p);
+                    let generic_sel = vir::expr! { vcx; [sel_casts.make_generic](sel) };
+                    [
+                        copy(snap_cast.cast_to_callee_ctx(key), ty, &[], generic_sel).alloc(),
+                        (casters.make_concrete)(key, self.tys, self.consts, sel).alloc(),
+                    ]
+                })
+                .collect()
+        }))
     }
 
     /// Whether the node of `lifetime` has any predicates.
@@ -341,6 +383,7 @@ mod tests {
                 .unwrap();
             let (pure, _, _) = TyPureEnc::encode(ty.ty, true, DUMMY_SP).unwrap().unwrap();
             let nodes = NodePredicates {
+                ty,
                 lifetimes: graph.positions().map(|p| graph.lifetime(p)).collect(),
                 context: ty.args.context(),
                 graph,
