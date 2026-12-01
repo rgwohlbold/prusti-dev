@@ -488,8 +488,8 @@ pub(crate) struct Child<'vir> {
 }
 
 /// The positions of a node that a fold or unfold of it covers (see
-/// `node_step`), with the node's type and its predicates.
-pub(crate) struct NodeStep<'vir> {
+/// `folded_positions`), with the node's type and its predicates.
+pub(crate) struct FoldedPositions<'vir> {
     ty: ty::Ty<'vir>,
     nodes: NodePredicates<'vir>,
     positions: Vec<LifetimePosition>,
@@ -590,10 +590,10 @@ fn is_referent_of<'tcx>(place: Place<'tcx>, reference: Place<'tcx>) -> bool {
         && matches!(place.projection.last(), Some(mir::ProjectionElem::Deref))
 }
 
-/// What a future node that becomes current takes from (see
-/// `future_borrowers`).
+/// What returns a lender's predicates when the lender's future node becomes
+/// current (see `future_borrowers`).
 #[derive(Clone, Copy)]
-pub(crate) enum TakeSource<'vir> {
+pub(crate) enum ReturnedBy<'vir> {
     /// A borrower, whose predicates at its referent's positions are the
     /// lender's.
     Borrower(NodeLp<'vir>),
@@ -1358,9 +1358,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     ) -> EncodeResult<'vir, (), E> {
         for source in self.future_borrowers(node) {
             let borrower = match source {
-                TakeSource::Borrower(borrower) => borrower,
+                ReturnedBy::Borrower(borrower) => borrower,
                 // The referent's predicates are `current`'s, as they are.
-                TakeSource::Referent(_) => continue,
+                ReturnedBy::Referent(_) => continue,
             };
             // A coercion's result gives back its borrows once undone.
             let coercion = self.coercion_of(borrower.base())?;
@@ -1392,7 +1392,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// what flows into one that stays a future node in the phase flows on
     /// into `node`, so the sources of its future edges are taken from in
     /// turn.
-    fn future_borrowers(&self, node: NodeLp<'vir>) -> Vec<TakeSource<'vir>> {
+    fn future_borrowers(&self, node: NodeLp<'vir>) -> Vec<ReturnedBy<'vir>> {
         let mut sources = Vec::new();
         if let Some((pcg, _)) = self.phase_start.as_ref() {
             let graph = pcg.borrow_pcg().graph();
@@ -1427,9 +1427,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         // the reference's future node, which stays a future
                         // node, flows on into `node` as the reference's
                         // referent: the referent's predicates are `node`'s.
-                        sources.push(TakeSource::Referent(source));
+                        sources.push(ReturnedBy::Referent(source));
                     } else {
-                        sources.push(TakeSource::Borrower(source));
+                        sources.push(ReturnedBy::Borrower(source));
                     }
                 }
             }
@@ -2780,11 +2780,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             return Ok(());
         }
         let unfold = matches!(fold_or_unfold, FoldOrUnfold::Unfold);
-        let Some(NodeStep {
+        let Some(FoldedPositions {
             ty,
             nodes,
             positions,
-        }) = self.node_step(base, children)?
+        }) = self.folded_positions(base, children)?
         else {
             return Ok(());
         };
@@ -2866,17 +2866,17 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// The positions of `base` that a fold or unfold of it toward or from the
     /// `children` covers; `None` if it does nothing: none of the node's
     /// positions take part in the edge.
-    fn node_step(
+    fn folded_positions(
         &mut self,
         base: NodeLp<'vir>,
         children: &[Child<'vir>],
-    ) -> EncodeResult<'vir, Option<NodeStep<'vir>>, E> {
+    ) -> EncodeResult<'vir, Option<FoldedPositions<'vir>>, E> {
         let (ty, nodes, positions) = self.node_positions(base)?;
         let toward = self.positions_toward(ty, &nodes, &positions, children)?;
         if toward.is_empty() && !positions.is_empty() {
             return Ok(None);
         }
-        Ok(Some(NodeStep {
+        Ok(Some(FoldedPositions {
             ty,
             nodes,
             positions: toward,
@@ -2884,14 +2884,14 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     }
 
     /// The positions of `child` that a fold or unfold of its parent `base` by
-    /// `step` covers. A referent's of a `&mut` are those of the reference's
-    /// positions in `step`; a variant and the rest of the place have the
+    /// `folded` covers. A referent's of a `&mut` are those of the reference's
+    /// positions in `folded`; a variant and the rest of the place have the
     /// parent's type and positions. Of another part, a field, an array's
     /// element or a box's contents, they are those that have the parent
     /// node's lifetime in the part's type as it is in the parent's.
     fn child_positions(
         &mut self,
-        step: &NodeStep<'vir>,
+        folded: &FoldedPositions<'vir>,
         base: NodeLp<'vir>,
         child: Child<'vir>,
     ) -> EncodeResult<'vir, Vec<LifetimePosition>, E> {
@@ -2901,25 +2901,25 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             Part::Rest | Part::Variant => {
                 return Ok(of_child
                     .into_iter()
-                    .filter(|q| step.positions.contains(q))
+                    .filter(|q| folded.positions.contains(q))
                     .collect());
             }
-            Part::Referent if matches!(step.ty.kind(), ty::Ref(_, _, mir::Mutability::Mut)) => {
-                let in_referent = step.nodes.referent_positions();
+            Part::Referent if matches!(folded.ty.kind(), ty::Ref(_, _, mir::Mutability::Mut)) => {
+                let in_referent = folded.nodes.referent_positions();
                 return Ok(of_child
                     .into_iter()
                     .filter(|q| {
                         in_referent
                             .get(q.index())
-                            .is_some_and(|p| step.positions.contains(p))
+                            .is_some_and(|p| folded.positions.contains(p))
                     })
                     .collect());
             }
-            Part::Referent => step.ty.builtin_deref(true),
-            Part::Index(_) => step.ty.builtin_index(),
+            Part::Referent => folded.ty.builtin_deref(true),
+            Part::Index(_) => folded.ty.builtin_index(),
             Part::Field(field) => {
                 let variant = base.base().place().ty(self.pcg_ctxt()).variant_index;
-                let variants = match (variant, step.ty.kind()) {
+                let variants = match (variant, folded.ty.kind()) {
                     (None, ty::Adt(adt, _)) if adt.is_enum() => adt
                         .variants()
                         .iter_enumerated()
@@ -2929,7 +2929,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     _ => vec![variant],
                 };
                 variants.into_iter().next().map(|variant| {
-                    mir::PlaceTy::field_ty(tcx, step.ty, variant, field).skip_normalization()
+                    mir::PlaceTy::field_ty(tcx, folded.ty, variant, field).skip_normalization()
                 })
             }
         };
@@ -2937,7 +2937,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             return Ok(Vec::new());
         };
         let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> =
-            self.pcg_ctxt().extract_regions(step.ty);
+            self.pcg_ctxt().extract_regions(folded.ty);
         let part_nodes = NodePredicates::new(
             RustTyDecomposition::from_ty(part_ty, self.def_id),
             self.deps,
