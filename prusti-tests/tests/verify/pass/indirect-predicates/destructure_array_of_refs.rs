@@ -10,5 +10,3 @@ fn destructure() {
     *q = 4;
     assert!(x == 3 && y == 4);
 }
-
-fn main() {}
