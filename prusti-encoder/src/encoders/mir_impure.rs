@@ -70,6 +70,8 @@ use crate::encoders::{
 
 use super::WandEncOutput;
 
+mod scheduler;
+
 #[derive(Clone, Copy)]
 struct FromToVar<'vir> {
     decl: vir::LocalDeclBool<'vir>,
@@ -260,8 +262,9 @@ where
     /// The PCG state at the start of the phase whose actions are encoded,
     /// and the label there.
     pub phase_start: Option<(Pcg<'enc, 'vir>, BodyLabel)>,
-    /// The new names of the nodes the actions encoded so far in the phase
-    /// renamed, by their names in `phase_start`'s graph.
+    /// The new names of the nodes that the actions of the phase before the
+    /// encoded one in the PCG's order renamed, by their names in
+    /// `phase_start`'s graph (see `phase_order`).
     pub phase_renames: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
     /// The edges whose removal in the phase redirects them rather than ends
     /// them: a borrow the phase also adds assigned to another reference (the
@@ -272,11 +275,14 @@ where
     /// redirects them, without the redirected sources: what they say, the
     /// removed edge's addition did.
     pub phase_replacements: FxHashSet<BorrowPcgEdgeKind<'vir>>,
-    /// The predicates the phase unfolded by an aggregate edge's removal or
-    /// toward a borrow's reference (see `unfold_holder`), by their place and
-    /// positions: nodes of a place whose regions are equal, or one node
-    /// before and after a relabelling, have the same predicates.
-    pub phase_unfolded: FxHashSet<(MaybeLabelledPlace<'vir>, Vec<LifetimePosition>)>,
+    /// The future nodes that an action of the phase makes current, by their
+    /// names in `phase_start`'s graph, with their current names: what flows
+    /// into such a node is taken from it (see `future_borrowers`).
+    pub phase_currents: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
+    /// The calls whose wands an action of the phase applied: the PCG removes
+    /// each edge of a call's result, and the first removal applies all the
+    /// call's wands.
+    pub phase_applied_calls: Vec<mir::BasicBlock>,
     /// The results of the `&mut` unsizing coercions undone so far.
     pub undone_coercions: FxHashSet<mir::Local>,
 
@@ -482,14 +488,12 @@ pub(crate) struct Child<'vir> {
     part: Part,
 }
 
-/// Which of a node's positions a fold or unfold covers.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Positions {
-    All,
-    /// Those that no other position of the node's place encloses.
-    TopLevel,
-    /// Those behind a reference in the node's place.
-    Enclosed,
+/// The positions of a node that a fold or unfold of it covers (see
+/// `node_step`), with the node's type and its predicates.
+pub(crate) struct NodeStep<'vir> {
+    ty: ty::Ty<'vir>,
+    nodes: NodePredicates<'vir>,
+    positions: Vec<LifetimePosition>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -577,6 +581,25 @@ fn local_node<'vir>(
         PlaceOrConst::Place(MaybeRemotePlace::Local(place)) => Some(projection.with_base(place)),
         _ => None,
     }
+}
+
+/// Whether `place` is the referent of the reference `reference`.
+fn is_referent_of<'tcx>(place: Place<'tcx>, reference: Place<'tcx>) -> bool {
+    place.local == reference.local
+        && place.projection.len() == reference.projection.len() + 1
+        && place.projection.starts_with(reference.projection)
+        && matches!(place.projection.last(), Some(mir::ProjectionElem::Deref))
+}
+
+/// What a future node that becomes current takes from (see
+/// `future_borrowers`).
+#[derive(Clone, Copy)]
+pub(crate) enum TakeSource<'vir> {
+    /// A borrower, whose predicates at its referent's positions are the
+    /// lender's.
+    Borrower(NodeLp<'vir>),
+    /// The referent of a borrower, whose predicates are the lender's.
+    Referent(NodeLp<'vir>),
 }
 
 /// Whether `prefix` is `place` or a place `place` is a part of.
@@ -681,18 +704,17 @@ fn redirected_edges<'vir>(actions: &[&PcgAction<'vir>]) -> Redirected<'vir> {
     (removed_edges, added_edges)
 }
 
-/// The current place that `place` was moved into as the operand of an
-/// aggregate, with the assigned variant if it is an enum and the operand's
-/// index, by the aggregate edges of `graph`.
+/// The place that `place` was moved into as the operand of an aggregate,
+/// with the assigned variant if it is an enum and the operand's index, by
+/// the aggregate edges of `graph`. The place may have been moved on itself,
+/// e.g. `_4` for `_5` by `_4 = Some(move _5); n2 = Node { next: move _4 }`.
 fn aggregated_into<'vir>(
     graph: &BorrowsGraph<'vir>,
     place: MaybeLabelledPlace<'vir>,
-) -> Option<(Place<'vir>, Option<abi::VariantIdx>, usize)> {
+) -> Option<(MaybeLabelledPlace<'vir>, Option<abi::VariantIdx>, usize)> {
     graph.edges().find_map(|edge| match edge.kind() {
         BorrowPcgEdgeKind::Aggregate(aggregate) => {
-            let MaybeLabelledPlace::Current(target) = aggregate.target().base() else {
-                return None;
-            };
+            let target = aggregate.target().base();
             aggregate
                 .sources_with_operand_indices()
                 .find_map(|(source, index)| {
@@ -1275,32 +1297,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             if from.label() != Some(LifetimeProjectionLabel::Future) || to.label().is_some() {
                 continue;
             }
-            let parts = self
-                .phase_start
-                .as_ref()
-                .map(|(pcg, _)| {
-                    pcg.borrow_pcg()
-                        .graph()
-                        .edges()
-                        .filter_map(|edge| match edge.kind() {
-                            BorrowPcgEdgeKind::BorrowFlow(borrow_flow)
-                                if borrow_flow.kind().is_future_from_expansion()
-                                    && borrow_flow.short() == from =>
-                            {
-                                local_node(borrow_flow.long())
-                            }
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            // A part that is still a future node has not given anything back.
-            let children = parts
-                .into_iter()
-                .map(|part| self.phase_renames.get(&part).copied().unwrap_or(part))
-                .filter(|part| part.label() != Some(LifetimeProjectionLabel::Future))
-                .filter_map(|part| Child::of_place(to, part))
-                .collect::<Vec<_>>();
+            let children = self.expansion_parts_of_future(from, to);
             if children.is_empty() {
                 continue;
             }
@@ -1317,6 +1314,37 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         Ok(())
     }
 
+    /// The parts of `to` whose `FromExpansion` edges lead into `from`, the
+    /// future node that becomes current as `to`, under their current names.
+    /// A part that is still a future node has not given anything back.
+    fn expansion_parts_of_future(&self, from: NodeLp<'vir>, to: NodeLp<'vir>) -> Vec<Child<'vir>> {
+        let parts = self
+            .phase_start
+            .as_ref()
+            .map(|(pcg, _)| {
+                pcg.borrow_pcg()
+                    .graph()
+                    .edges()
+                    .filter_map(|edge| match edge.kind() {
+                        BorrowPcgEdgeKind::BorrowFlow(borrow_flow)
+                            if borrow_flow.kind().is_future_from_expansion()
+                                && borrow_flow.short() == from =>
+                        {
+                            local_node(borrow_flow.long())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        parts
+            .into_iter()
+            .map(|part| self.phase_renames.get(&part).copied().unwrap_or(part))
+            .filter(|part| part.label() != Some(LifetimeProjectionLabel::Future))
+            .filter_map(|part| Child::of_place(to, part))
+            .collect()
+    }
+
     /// Gives `node`, a future node that becomes current under the name
     /// `current`, the predicates of the borrowers whose `FromBorrow` edges
     /// lead into it: once a borrow expires, the lender's nested lifetime
@@ -1329,7 +1357,44 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         node: NodeLp<'vir>,
         current: NodeLp<'vir>,
     ) -> EncodeResult<'vir, (), E> {
-        let mut borrowers = Vec::new();
+        for source in self.future_borrowers(node) {
+            let borrower = match source {
+                TakeSource::Borrower(borrower) => borrower,
+                // The referent's predicates are `current`'s, as they are.
+                TakeSource::Referent(_) => continue,
+            };
+            // A coercion's result gives back its borrows once undone.
+            let coercion = self.coercion_of(borrower.base())?;
+            let borrower = self.borrower_name(borrower);
+            let lender = Child {
+                node: current,
+                part: Part::Referent,
+            };
+            if let Some((operand, cast)) = coercion {
+                self.undo_unsize_once(operand, borrower.base(), cast, None)?;
+            }
+            let ty = borrower.base().place().ty(self.pcg_ctxt()).ty;
+            if !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut))
+                && self.hand_back_through_parts(borrower, lender)?
+            {
+                continue;
+            }
+            self.fold_or_unfold_node_as(borrower, &[lender], FoldOrUnfold::Unfold, coercion)?;
+        }
+        Ok(())
+    }
+
+    /// What `node`, a future node, takes the predicates of when it becomes
+    /// current (see `take_from_borrowers`), by their names in the PCG state
+    /// at the start of the phase: the sources of the future edges into it,
+    /// one hop at a time. A future node that the phase makes current holds
+    /// what flowed into it once it is current, and is taken from as it is,
+    /// whether it becomes current before or after `node` in the PCG's order;
+    /// what flows into one that stays a future node in the phase flows on
+    /// into `node`, so the sources of its future edges are taken from in
+    /// turn.
+    fn future_borrowers(&self, node: NodeLp<'vir>) -> Vec<TakeSource<'vir>> {
+        let mut sources = Vec::new();
         if let Some((pcg, _)) = self.phase_start.as_ref() {
             let graph = pcg.borrow_pcg().graph();
             let mut todo = vec![(node, false)];
@@ -1352,48 +1417,37 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     let Some(source) = local_node(borrow_flow.long()) else {
                         continue;
                     };
-                    // A future node that became current earlier in the
-                    // phase holds what flowed into it.
                     if source.label() == Some(LifetimeProjectionLabel::Future)
-                        && !self.phase_renames.contains_key(&source)
+                        && !self.phase_currents.contains_key(&source)
                     {
                         todo.push((source, true));
+                    } else if kind.is_future_from_expansion()
+                        && is_referent_of(source.base().place(), target.base().place())
+                    {
+                        // What flows from the referent of a reference into
+                        // the reference's future node, which stays a future
+                        // node, flows on into `node` as the reference's
+                        // referent: the referent's predicates are `node`'s.
+                        sources.push(TakeSource::Referent(source));
                     } else {
-                        borrowers.push(source);
+                        sources.push(TakeSource::Borrower(source));
                     }
                 }
             }
         }
-        for borrower in borrowers {
-            // A coercion's result gives back its borrows once undone.
-            let coercion = self.coercion_of(borrower.base())?;
-            let borrower = self
-                .phase_renames
-                .get(&borrower)
-                .copied()
-                .unwrap_or(borrower);
-            let lender = Child {
-                node: current,
-                part: Part::Referent,
-            };
-            if let Some((operand, cast)) = coercion {
-                self.undo_unsize_once(operand, borrower.base(), cast, None)?;
-            }
-            let ty = borrower.base().place().ty(self.pcg_ctxt()).ty;
-            if !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut))
-                && self.hand_back_through_parts(borrower, lender)?
-            {
-                continue;
-            }
-            self.fold_or_unfold_node_as(
-                borrower,
-                &[lender],
-                FoldOrUnfold::Unfold,
-                coercion,
-                Positions::All,
-            )?;
-        }
-        Ok(())
+        sources
+    }
+
+    /// The name of `borrower`, a node of the PCG state at the start of the
+    /// phase, when the take from it is encoded: its current name if the
+    /// phase makes it current, else its name after the actions of the phase
+    /// before the encoded one.
+    fn borrower_name(&self, borrower: NodeLp<'vir>) -> NodeLp<'vir> {
+        self.phase_currents
+            .get(&borrower)
+            .or_else(|| self.phase_renames.get(&borrower))
+            .copied()
+            .unwrap_or(borrower)
     }
 
     /// The `&mut` unsizing coercion whose result `result` is, if any, in the
@@ -1744,8 +1798,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// A key read through the predicate of an enclosing position that an
     /// action of the current phase created is read where it is used instead:
     /// the predicate is not held at the start of the phase, and the value is
-    /// the same, since it only changes between the phases. The folds of a
-    /// phase create enclosing positions first (see `fold_order`), so the
+    /// the same, since it only changes between the phases. A fold requires
+    /// the predicates of the enclosing positions (see `phase_order`), so the
     /// predicate is held where the key is used.
     fn place_keys(
         &mut self,
@@ -2249,17 +2303,17 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// enum whose variant is not known.
     fn operand_value_in(
         &mut self,
-        target: Place<'vir>,
+        target: MaybeLabelledPlace<'vir>,
         variant: Option<abi::VariantIdx>,
         index: usize,
         pcg: &Pcg<'_, 'vir>,
         at: Option<SnapshotLocation>,
     ) -> EncodeResult<'vir, Option<vir::ExprSnap<'vir>>, E> {
-        let ty = target.ty(self.pcg_ctxt());
+        let ty = target.place().ty(self.pcg_ctxt());
         if ty.ty.is_enum() && variant.is_none() {
             return Ok(None);
         }
-        let value = self.place_value_in(target.into(), pcg, at)?.downcast_ty();
+        let value = self.place_value_in(target, pcg, at)?.downcast_ty();
         let pure = self.ty_use_pure(ty.ty);
         Ok(Some(if ty.ty.is_array() {
             let index = self.usize_const_snap(index as u64);
@@ -2719,19 +2773,17 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         children: &[Child<'vir>],
         fold_or_unfold: FoldOrUnfold,
     ) -> EncodeResult<'vir, (), E> {
-        self.fold_or_unfold_node_as(base, children, fold_or_unfold, None, Positions::All)
+        self.fold_or_unfold_node_as(base, children, fold_or_unfold, None)
     }
 
     /// As `fold_or_unfold_node`; for the result `base` of an undone
-    /// `coercion`, with the operand's predicates, keyed by `uncast`. Only
-    /// the positions of `base` that `which` selects take part.
+    /// `coercion`, with the operand's predicates, keyed by `uncast`.
     fn fold_or_unfold_node_as(
         &mut self,
         base: NodeLp<'vir>,
         children: &[Child<'vir>],
         fold_or_unfold: FoldOrUnfold,
         coercion: Option<Coercion<'vir>>,
-        which: Positions,
     ) -> EncodeResult<'vir, (), E> {
         if base.label() == Some(LifetimeProjectionLabel::Future) {
             return Err(EncodeFullError::unsupported(
@@ -2747,22 +2799,14 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             return Ok(());
         }
         let unfold = matches!(fold_or_unfold, FoldOrUnfold::Unfold);
-        let (ty, nodes, positions) = self.node_positions(base)?;
-        let toward = self
-            .positions_toward(ty, &nodes, &positions, children)?
-            .into_iter()
-            .filter(|&p| match which {
-                Positions::All => true,
-                Positions::TopLevel => nodes.enclosing(p).is_empty(),
-                Positions::Enclosed => !nodes.enclosing(p).is_empty(),
-            })
-            .collect::<Vec<_>>();
-        // An edge that none of the node's positions take part in does
-        // nothing.
-        if toward.is_empty() && !positions.is_empty() {
+        let Some(NodeStep {
+            ty,
+            nodes,
+            positions,
+        }) = self.node_step(base, children)?
+        else {
             return Ok(());
-        }
-        let positions = toward;
+        };
         let (state, point) = self.keys_state(base)?;
         let keys = self.place_keys(place, &nodes, &positions, &state)?;
         let (ty, nodes, keys) = match coercion {
@@ -2836,6 +2880,93 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             self.stmts(folds);
         }
         Ok(())
+    }
+
+    /// The positions of `base` that a fold or unfold of it toward or from the
+    /// `children` covers; `None` if it does nothing: none of the node's
+    /// positions take part in the edge.
+    fn node_step(
+        &mut self,
+        base: NodeLp<'vir>,
+        children: &[Child<'vir>],
+    ) -> EncodeResult<'vir, Option<NodeStep<'vir>>, E> {
+        let (ty, nodes, positions) = self.node_positions(base)?;
+        let toward = self.positions_toward(ty, &nodes, &positions, children)?;
+        if toward.is_empty() && !positions.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(NodeStep {
+            ty,
+            nodes,
+            positions: toward,
+        }))
+    }
+
+    /// The positions of `child` that a fold or unfold of its parent `base` by
+    /// `step` covers. A referent's of a `&mut` are those of the reference's
+    /// positions in `step`; a variant and the rest of the place have the
+    /// parent's type and positions. Of another part, a field, an array's
+    /// element or a box's contents, they are those that have the parent
+    /// node's lifetime in the part's type as it is in the parent's.
+    fn child_positions(
+        &mut self,
+        step: &NodeStep<'vir>,
+        base: NodeLp<'vir>,
+        child: Child<'vir>,
+    ) -> EncodeResult<'vir, Vec<LifetimePosition>, E> {
+        let (_, _, of_child) = self.node_positions(child.node)?;
+        let tcx = self.vcx.tcx();
+        let part_ty = match child.part {
+            Part::Rest | Part::Variant => {
+                return Ok(of_child
+                    .into_iter()
+                    .filter(|q| step.positions.contains(q))
+                    .collect());
+            }
+            Part::Referent if matches!(step.ty.kind(), ty::Ref(_, _, mir::Mutability::Mut)) => {
+                let in_referent = step.nodes.referent_positions();
+                return Ok(of_child
+                    .into_iter()
+                    .filter(|q| {
+                        in_referent
+                            .get(q.index())
+                            .is_some_and(|p| step.positions.contains(p))
+                    })
+                    .collect());
+            }
+            Part::Referent => step.ty.builtin_deref(true),
+            Part::Index(_) => step.ty.builtin_index(),
+            Part::Field(field) => {
+                let variant = base.base().place().ty(self.pcg_ctxt()).variant_index;
+                let variants = match (variant, step.ty.kind()) {
+                    (None, ty::Adt(adt, _)) if adt.is_enum() => adt
+                        .variants()
+                        .iter_enumerated()
+                        .filter(|(_, def)| field.index() < def.fields.len())
+                        .map(|(v, _)| Some(v))
+                        .collect(),
+                    _ => vec![variant],
+                };
+                variants.into_iter().next().map(|variant| {
+                    mir::PlaceTy::field_ty(tcx, step.ty, variant, field).skip_normalization()
+                })
+            }
+        };
+        let Some(part_ty) = part_ty else {
+            return Ok(Vec::new());
+        };
+        let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> =
+            self.pcg_ctxt().extract_regions(step.ty);
+        let part_nodes = NodePredicates::new(
+            RustTyDecomposition::from_ty(part_ty, self.def_id),
+            self.deps,
+        )?
+        .in_ty(part_ty);
+        let of_lifetime = part_nodes.positions_of(lifetimes[base.region_idx()]);
+        Ok(of_child
+            .into_iter()
+            .filter(|q| of_lifetime.contains(q))
+            .collect())
     }
 
     /// Of the `positions` of a node of a `&mut` place of type `ty`, those that
@@ -2919,12 +3050,29 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         holder: NodeLp<'vir>,
         assigned: MaybeLabelledPlace<'vir>,
     ) -> EncodeResult<'vir, (), E> {
+        for (node, child) in self.holder_path(holder, assigned) {
+            if !self.expanded_at_phase_start(node) {
+                self.fold_or_unfold_node(node, &[child], FoldOrUnfold::Unfold)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The nodes from `holder` toward the reference `assigned`, a part of
+    /// `holder`'s place, each with its child on the way, down to the node of
+    /// the reference's own lifetime (see `unfold_holder`).
+    fn holder_path(
+        &self,
+        holder: NodeLp<'vir>,
+        assigned: MaybeLabelledPlace<'vir>,
+    ) -> Vec<(NodeLp<'vir>, Child<'vir>)> {
         let ctxt = self.pcg_ctxt();
         let ty::Ref(region, _, _) = assigned.place().ty(ctxt).ty.kind() else {
-            return Ok(());
+            return Vec::new();
         };
         let lifetime: GeneralizedLifetime<'vir> = (*region).into();
         let place = assigned.place();
+        let mut path = Vec::new();
         let mut node = holder;
         for len in holder.base().place().projection.len() + 1..=place.projection.len() {
             let part = MaybeLabelledPlace::new(
@@ -2932,17 +3080,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 pcg::pcg::MaybeHasLocation::location(&assigned),
             );
             let Some(part) = LifetimeProjection::new(part, lifetime, holder.label(), ctxt) else {
-                return Ok(());
+                break;
             };
             let Some(child) = Child::of_place(node, part) else {
-                return Ok(());
+                break;
             };
-            if self.mark_unfolded(node)? && !self.expanded_at_phase_start(node) {
-                self.fold_or_unfold_node(node, &[child], FoldOrUnfold::Unfold)?;
-            }
+            path.push((node, child));
             node = part;
         }
-        Ok(())
+        path
     }
 
     /// Whether `place` is the operand of an aggregate whose edge out of it
@@ -2955,13 +3101,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
             _ => false,
         })
-    }
-
-    /// Records that the phase unfolds the predicates of `node`; whether it
-    /// had not yet (see `phase_unfolded`).
-    fn mark_unfolded(&mut self, node: NodeLp<'vir>) -> EncodeResult<'vir, bool, E> {
-        let (_, _, positions) = self.node_positions(node)?;
-        Ok(self.phase_unfolded.insert((node.base(), positions)))
     }
 
     /// Whether the PCG state at the start of the phase expands `node` (or the
@@ -2987,53 +3126,28 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// Gives `lender` back what `holder`, a node of a place that is not a
     /// `&mut`, holds of it, if `holder` got it by an aggregate edge in the PCG
     /// state at the start of the phase: the aggregate's parts passed their
-    /// future edges into `lender` on to it. Unfolds `holder`'s positions
-    /// behind a reference into the parts' nodes (its top-level ones go back
-    /// to the parts when the aggregate edge is removed), and each part in
-    /// turn: a borrow gives `lender` its referent's positions, an aggregate
-    /// recurses. Returns whether `holder` got its contents by an aggregate.
+    /// future edges into `lender` on to it. Unfolds `holder` into the parts'
+    /// nodes, and each part in turn: a borrow gives `lender` its referent's
+    /// positions, an aggregate recurses. Returns whether `holder` got its
+    /// contents by an aggregate.
     fn hand_back_through_parts(
         &mut self,
         holder: NodeLp<'vir>,
         lender: Child<'vir>,
     ) -> EncodeResult<'vir, bool, E> {
-        let Some((pcg, _)) = self.phase_start.as_ref() else {
-            return Ok(false);
-        };
-        let aggregate = pcg
-            .borrow_pcg()
-            .graph()
-            .edges()
-            .find_map(|edge| match edge.kind() {
-                BorrowPcgEdgeKind::Aggregate(aggregate)
-                    if aggregate.target() == holder
-                        || self.phase_renames.get(&aggregate.target()) == Some(&holder) =>
-                {
-                    Some(aggregate.clone())
-                }
-                _ => None,
-            });
-        let Some(aggregate) = aggregate else {
+        let Some(aggregate) = self.holder_aggregate(holder) else {
             return Ok(false);
         };
         let parts = self.aggregate_parts(&aggregate, holder);
-        self.fold_or_unfold_node_as(
-            holder,
-            &parts,
-            FoldOrUnfold::Unfold,
-            None,
-            Positions::Enclosed,
-        )?;
+        // A holder that the phase's removal of the aggregate edge unfolds
+        // is not unfolded again: the parts hold its contents.
+        if !self.aggregate_moves_predicates(holder, EdgeAction::Remove) {
+            self.fold_or_unfold_node(holder, &parts, FoldOrUnfold::Unfold)?;
+        }
         for part in parts {
             let ty = part.node.base().place().ty(self.pcg_ctxt()).ty;
             if matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut)) {
-                self.fold_or_unfold_node_as(
-                    part.node,
-                    &[lender],
-                    FoldOrUnfold::Unfold,
-                    None,
-                    Positions::All,
-                )?;
+                self.fold_or_unfold_node(part.node, &[lender], FoldOrUnfold::Unfold)?;
             } else {
                 self.hand_back_through_parts(part.node, lender)?;
             }
@@ -3041,26 +3155,23 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         Ok(true)
     }
 
-    /// Whether a `FromBorrow` future edge leads out of `node` in the PCG
-    /// state at the start of the phase, also under a name that an earlier
-    /// action of the phase renamed to `node` (e.g. its future node, which
-    /// became current when a borrow of it ended).
-    fn returns_to_lender(&self, node: NodeLp<'vir>) -> bool {
-        let Some((pcg, _)) = self.phase_start.as_ref() else {
-            return false;
-        };
+    /// The aggregate edge into `holder` in the PCG state at the start of the
+    /// phase, also under a name that the phase renames to `holder` (see
+    /// `borrower_name`), e.g. the future node of a lent place, which an
+    /// aggregate edge leads into while the place is lent.
+    fn holder_aggregate(&self, holder: NodeLp<'vir>) -> Option<AggregateEdge<'vir>> {
+        let (pcg, _) = self.phase_start.as_ref()?;
         pcg.borrow_pcg()
             .graph()
             .edges()
-            .any(|edge| match edge.kind() {
-                BorrowPcgEdgeKind::BorrowFlow(borrow_flow)
-                    if borrow_flow.kind().is_future_from_borrow() =>
+            .find_map(|edge| match edge.kind() {
+                BorrowPcgEdgeKind::Aggregate(aggregate)
+                    if aggregate.target() == holder
+                        || self.borrower_name(aggregate.target()) == holder =>
                 {
-                    local_node(borrow_flow.long()).is_some_and(|long| {
-                        long == node || self.phase_renames.get(&long) == Some(&node)
-                    })
+                    Some(aggregate.clone())
                 }
-                _ => false,
+                _ => None,
             })
     }
 
@@ -3076,6 +3187,43 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 place.projection.last(),
                 Some(mir::ProjectionElem::Downcast(..))
             ))
+    }
+
+    /// Whether adding or removing an aggregate edge into `target` folds or
+    /// unfolds its predicates.
+    fn aggregate_moves_predicates(&self, target: NodeLp<'vir>, edge_action: EdgeAction) -> bool {
+        // A labelled target holds no predicates: a target with a
+        // version label was expanded since, and its parts' nodes hold
+        // them; one whose place is labelled passed them on with its
+        // value, e.g. when it was moved into another place. A future
+        // node holds none either: an aggregate is moved to it when
+        // its target is lent or expanded, and takes its predicates
+        // once it becomes current.
+        !(target.label() == Some(LifetimeProjectionLabel::Future)
+            || (edge_action.is_remove()
+                && (target.label().is_some() || !target.base().is_current())))
+    }
+
+    /// Whether adding or removing an expansion of the lifetime projection
+    /// `base` unfolds or folds its predicates (see the expansion's arm in
+    /// `pcs_handle_edge_conditionless`).
+    fn expansion_moves_predicates(
+        &self,
+        base: NodeLp<'vir>,
+        edge_action: EdgeAction,
+        after: Option<&BorrowsGraph<'vir>>,
+    ) -> bool {
+        edge_action.is_add()
+            || base.label().is_none()
+            || base.label() != Some(LifetimeProjectionLabel::Future)
+                && after.is_some_and(|after| {
+                    after.edges().any(|edge| {
+                        edge.blocked_nodes(self.pcg_ctxt()).any(|node| {
+                            matches!(node, PcgNode::LifetimeProjection(node)
+                                if local_node(node) == Some(base))
+                        })
+                    })
+                })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3233,48 +3381,14 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             // packed, and removing it splits them again.
             BorrowPcgEdgeKind::Aggregate(aggregate) => {
                 let target = aggregate.target();
-                // A labelled target holds no predicates: a target with a
-                // version label was expanded since, and its parts' nodes hold
-                // them; one whose place is labelled passed them on with its
-                // value, e.g. when it was moved into another place. A future
-                // node holds none either: an aggregate is moved to it when
-                // its target is lent or expanded, and takes its predicates
-                // once it becomes current.
-                if target.label() == Some(LifetimeProjectionLabel::Future)
-                    || (edge_action.is_remove()
-                        && (target.label().is_some() || !target.base().is_current()))
-                {
+                if !self.aggregate_moves_predicates(target, edge_action) {
                     return Ok(());
                 }
                 let sources = self.aggregate_parts(aggregate, target);
-                // A target whose contents return to a lender along its future
-                // edge (see `take_from_borrowers`) gives the parts back only
-                // its top-level positions: those of the parts' own
-                // references, which the parts' borrows give back. What is
-                // behind them returns to the lender, to which the parts
-                // passed that edge on when they were moved into the
-                // aggregate; aggregates add no enclosure, so it is behind a
-                // reference in the target too.
-                let which = if edge_action.is_remove() && self.returns_to_lender(target) {
-                    Positions::TopLevel
-                } else {
-                    Positions::All
-                };
-                // The target's predicates are unfolded once in a phase: by
-                // this removal or for a borrow it holds, which a redirect took
-                // out of the edge (see `unfold_holder`), in either order.
-                if edge_action.is_remove()
-                    && which == Positions::All
-                    && !self.mark_unfolded(target)?
-                {
-                    return Ok(());
-                }
-                self.fold_or_unfold_node_as(
+                self.fold_or_unfold_node(
                     target,
                     &sources,
                     FoldOrUnfold::for_joining_action(edge_action),
-                    None,
-                    which,
                 )?;
             }
             // An equals edge from a referent's node to a reborrow's node of the
@@ -3340,17 +3454,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             // ended, e.g. `*x` when `x` is put back together.
             BorrowPcgEdgeKind::BorrowPcgExpansion(expansion)
                 if let PcgNode::LifetimeProjection(base) = expansion.base()
-                    && (edge_action.is_add()
-                        || base.label().is_none()
-                        || base.label() != Some(LifetimeProjectionLabel::Future)
-                            && after.is_some_and(|after| {
-                                after.edges().any(|edge| {
-                                    edge.blocked_nodes(self.pcg_ctxt()).any(|node| {
-                                        matches!(node, PcgNode::LifetimeProjection(node)
-                                            if local_node(node) == Some(base))
-                                    })
-                                })
-                            })) =>
+                    && self.expansion_moves_predicates(base, edge_action, after) =>
             {
                 let children = expansion
                     .expansion()
@@ -3711,7 +3815,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         )
     }
 
-    /// Encodes the analysis's `actions` in `pcg`, which they turn into `after`.
+    /// Encodes the analysis's `actions` in `pcg`, which they turn into `after`,
+    /// in the order of their effects (see `phase_order`).
     fn pcg_actions(
         &mut self,
         pcg: &Pcg<'_, 'vir>,
@@ -3719,108 +3824,21 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, (), E> {
-        self.phase_renames.clear();
         let actions = actions.iter().collect::<Vec<_>>();
         (self.phase_redirected, self.phase_replacements) = redirected_edges(&actions);
-        self.phase_unfolded.clear();
-        // A call whose edges the phase removes has its wands applied once.
-        let mut to_skip = Vec::new();
-        for i in self.fold_order(&actions)? {
+        self.phase_applied_calls.clear();
+        let (order, mut renames_before) = self.phase_order(&actions, after)?;
+        for i in order {
+            self.phase_renames = std::mem::take(&mut renames_before[i]);
             match actions[i] {
                 PcgAction::Borrow(action) => {
-                    self.borrow_action(pcg, action, after, edge_to_loop, &mut to_skip)?
+                    self.borrow_action(pcg, action, after, edge_to_loop)?
                 }
                 PcgAction::Owned(action) => self.pcg_repack(action.kind())?,
             }
         }
+        self.phase_currents.clear();
         Ok(())
-    }
-
-    /// The order in which the `actions` of a phase are encoded: the PCG's,
-    /// except that an edge added into a node comes after the edges the phase
-    /// adds into the nodes of the same place at positions enclosing the
-    /// node's. The node's predicates are folded when the edge is added, and
-    /// their keys read through the predicates of the enclosing positions,
-    /// which the PCG may add later in the phase (it adds the edges into a
-    /// place's nodes in the order of the lifetimes in the place's type).
-    fn fold_order(&mut self, actions: &[&PcgAction<'vir>]) -> EncodeResult<'vir, Vec<usize>, E> {
-        let ctxt = self.pcg_ctxt();
-        let targets = actions
-            .iter()
-            .map(|action| match action {
-                PcgAction::Borrow(action) => match action.kind() {
-                    BorrowPcgActionKind::AddEdge { edge } => edge
-                        .blocked_by_nodes(ctxt)
-                        .filter_map(|node| match node {
-                            PcgNode::LifetimeProjection(node) => Some(node),
-                            PcgNode::Place(_) => None,
-                        })
-                        .filter(|&node| node.label().is_none() && self.has_own_predicates(node))
-                        .collect(),
-                    _ => Vec::new(),
-                },
-                PcgAction::Owned(_) => Vec::new(),
-            })
-            .collect::<Vec<_>>();
-        // Only the nodes of a place that the phase adds edges into more than
-        // one node of can enclose each other.
-        let mut per_place: FxHashMap<_, FxHashSet<NodeLp<'vir>>> = FxHashMap::default();
-        for &node in targets.iter().flatten() {
-            per_place.entry(node.base()).or_default().insert(node);
-        }
-        let targets = targets
-            .into_iter()
-            .map(|nodes| {
-                nodes
-                    .into_iter()
-                    .filter(|node| per_place[&node.base()].len() > 1)
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        // For each target node, its own positions and the positions enclosing
-        // them.
-        let mut positions = FxHashMap::default();
-        for &node in targets.iter().flatten() {
-            if let std::collections::hash_map::Entry::Vacant(entry) = positions.entry(node) {
-                let (_, nodes, own) = self.node_positions(node)?;
-                let enclosing = own
-                    .iter()
-                    .flat_map(|&p| nodes.enclosing(p).iter().copied())
-                    .collect::<FxHashSet<_>>();
-                entry.insert((own, enclosing));
-            }
-        }
-        let encloses = |outer: NodeLp<'vir>, inner: NodeLp<'vir>| {
-            outer.base() == inner.base()
-                && positions[&outer]
-                    .0
-                    .iter()
-                    .any(|p| positions[&inner].1.contains(p))
-        };
-        // The later actions each action waits for.
-        let waits_for = (0..actions.len())
-            .map(|i| {
-                (i + 1..actions.len())
-                    .filter(|&j| {
-                        targets[i]
-                            .iter()
-                            .any(|&inner| targets[j].iter().any(|&outer| encloses(outer, inner)))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        // Take the first action in the PCG's order whose awaited actions are
-        // all encoded.
-        let mut done = vec![false; actions.len()];
-        let mut order = Vec::with_capacity(actions.len());
-        while order.len() < actions.len() {
-            let next = (0..actions.len())
-                .find(|&i| !done[i] && waits_for[i].iter().all(|&j| done[j]))
-                .expect("an action only waits for later ones");
-            done[next] = true;
-            order.push(next);
-        }
-        Ok(order)
     }
 
     /// Emit the repacks of `phase` at `location`.
@@ -3880,8 +3898,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         action: &BorrowPcgAction<'vir>,
         after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
-        to_skip: &mut Vec<mir::BasicBlock>,
     ) -> EncodeResult<'vir, (), E> {
+        let mut to_skip = std::mem::take(&mut self.phase_applied_calls);
         let renamed = match action.kind() {
             BorrowPcgActionKind::LabelPlace(label) => label.renamed_nodes(),
             BorrowPcgActionKind::LabelLifetimeProjection(label) => label.renamed_nodes(),
@@ -3901,7 +3919,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 self.take_from_borrowers(from, to)?;
             }
         }
-        match action.kind() {
+        let result = match action.kind() {
             //Restore(RestoreCapability<'tcx>),
             //MakePlaceOld(Place<'tcx>),
             //SetLatest(Place<'tcx>, Location),
@@ -3919,7 +3937,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 EdgeAction::Remove,
                 Some(after),
                 edge_to_loop,
-                to_skip,
+                &mut to_skip,
                 None,
             ),
             BorrowPcgActionKind::AddEdge { edge }
@@ -3933,7 +3951,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 EdgeAction::Add,
                 Some(after),
                 edge_to_loop,
-                to_skip,
+                &mut to_skip,
                 None,
             ),
             BorrowPcgActionKind::Weaken(weaken)
@@ -3952,7 +3970,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 comment!(self, "(ignoring) {other:?}");
                 Ok(())
             }
-        }
+        };
+        self.phase_applied_calls = to_skip;
+        result
     }
 
     fn pcg_repack(&mut self, repack_op: &RepackOp<'vir>) -> EncodeResult<'vir, (), E> {
