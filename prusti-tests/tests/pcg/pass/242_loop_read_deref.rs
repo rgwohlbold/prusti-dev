@@ -1,4 +1,3 @@
-//@ known-failure
 fn f(x: &mut &i32) {
     // Reading through `*x` must neither add future edges for `x` nor label
     // the lifetime projections of `x`.
