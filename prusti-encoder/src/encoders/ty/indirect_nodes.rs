@@ -108,11 +108,8 @@ impl<'vir> NodePredicates<'vir> {
             .collect()
     }
 
-    /// The statements giving a copy of the value `snap` its predicates. MIR
-    /// copies only values of `Copy` types, whose predicates hold no
-    /// permissions (see `IndirectPredRef::copy`). The predicates of a type
-    /// parameter come from `copy_ind_Param`; those of a concrete type `X`
-    /// from `copy_ind_Param` instantiated with `X`, cast to `X`.
+    /// The statements giving a copy of the value `snap` its predicates: those of
+    /// `copy_ind_Param`, instantiated with the type and cast to it if concrete.
     pub fn copy<E: TaskEncoder>(
         &self,
         snap: vir::ExprSnap<'vir>,
@@ -144,23 +141,22 @@ impl<'vir> NodePredicates<'vir> {
             .casts
             .expect("a concrete type's selector has casts");
         let ty = deps.require_dep::<TyExprEnc>(self.ty)?;
-        let ty = vir::with_vcx(|vcx| vcx.alloc_slice(&[ty]));
-        let mut stmts = Vec::new();
-        for p in block.positions() {
-            let key = block.key(p);
-            let sel = self.graph.selector(p);
-            stmts.push(
-                copy(
-                    snap_cast.cast_to_callee_ctx(key),
-                    ty,
-                    &[],
-                    sel_casts.make_generic.call()(sel),
-                )
-                .alloc(),
-            );
-            stmts.push((casters.make_concrete)(key, self.tys, self.consts, sel).alloc());
-        }
-        Ok(stmts)
+        Ok(vir::with_vcx(|vcx| {
+            let ty = vcx.alloc_slice(&[ty]);
+            block
+                .positions()
+                .into_iter()
+                .flat_map(|p| {
+                    let key = block.key(p);
+                    let sel = self.graph.selector(p);
+                    let generic_sel = vir::expr! { vcx; [sel_casts.make_generic](sel) };
+                    [
+                        copy(snap_cast.cast_to_callee_ctx(key), ty, &[], generic_sel).alloc(),
+                        (casters.make_concrete)(key, self.tys, self.consts, sel).alloc(),
+                    ]
+                })
+                .collect()
+        }))
     }
 
     /// Whether the node of `lifetime` has any predicates.
