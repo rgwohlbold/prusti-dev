@@ -277,9 +277,6 @@ where
     /// positions: nodes of a place whose regions are equal, or one node
     /// before and after a relabelling, have the same predicates.
     pub phase_unfolded: FxHashSet<(MaybeLabelledPlace<'vir>, Vec<LifetimePosition>)>,
-    /// The nodes that hold what a call's wand applied in the phase gave back,
-    /// which the removals of the reborrows into them pass on to their lenders.
-    pub phase_from_wands: FxHashSet<NodeLp<'vir>>,
     /// The results of the `&mut` unsizing coercions undone so far.
     pub undone_coercions: FxHashSet<mir::Local>,
 
@@ -3083,13 +3080,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 // folded into the Rvalue `&mut y` that is stored in `x`. This
                 // reverses that effect
                 let mut assigned = borrow.assigned_ref();
-                // A reference whose earlier version holds what a call's wand
-                // gave back is read at that version's label, e.g. `r` before
-                // `f(&mut r)` changed it.
+                // A reference whose lifetime projection is an earlier version
+                // is read at that version's label, e.g. `r` before `f(&mut r)`
+                // changed it.
                 if let MaybeLabelledPlace::Current(place) = assigned
                     && let Some(PcgNode::LifetimeProjection(node)) =
                         edge.blocked_by_nodes(self.pcg_ctxt()).next()
-                    && self.phase_from_wands.contains(&node)
                     && let Some(LifetimeProjectionLabel::Location(at)) = node.label()
                 {
                     assigned = MaybeLabelledPlace::new(place, Some(at));
@@ -3286,26 +3282,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     .collect::<Vec<_>>();
                 self.fold_or_unfold_node(borrow_flow.short(), &sources, FoldOrUnfold::Fold)?;
             }
-            // Removing it after a call's wand gave the reborrow's node back
-            // passes that on to the referent (see `phase_from_wands`).
-            BorrowPcgEdgeKind::BorrowFlow(borrow_flow)
-                if matches!(
-                    borrow_flow.kind(),
-                    BorrowFlowEdgeKind::BorrowOutlives {
-                        regions_equal: true
-                    }
-                ) && edge_action.is_remove()
-                    && self.phase_from_wands.contains(&borrow_flow.short()) =>
-            {
-                if let Some(referent) = local_node(borrow_flow.long()) {
-                    let child = Child {
-                        node: referent,
-                        part: Part::Referent,
-                    };
-                    self.fold_or_unfold_node(borrow_flow.short(), &[child], FoldOrUnfold::Unfold)?;
-                    self.phase_from_wands.insert(referent);
-                }
-            }
             // A borrow's future edge into a node that is not a future node,
             // e.g. `y|'a -> (*x)|'a`, gives the lender back what the borrower
             // holds, as the edge into the future node does once that becomes
@@ -3347,10 +3323,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             BorrowPcgEdgeKind::BorrowPcgExpansion(expansion)
                 if let PcgNode::LifetimeProjection(base) = expansion.base()
                     && (edge_action.is_add()
-                        || expansion.expansion().into_iter().any(|child| {
-                            matches!(child, PcgNode::LifetimeProjection(child)
-                                if self.phase_from_wands.contains(&child))
-                        })
                         || base.label().is_none()
                         || base.label() != Some(LifetimeProjectionLabel::Future)
                             && after.is_some_and(|after| {
@@ -3371,13 +3343,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     })
                     .collect::<Vec<_>>();
                 self.fold_or_unfold_node(base, &children, FoldOrUnfold::for_action(edge_action))?;
-                if edge_action.is_remove()
-                    && children
-                        .iter()
-                        .any(|child| self.phase_from_wands.contains(&child.node))
-                {
-                    self.phase_from_wands.insert(base);
-                }
             }
             BorrowPcgEdgeKind::BorrowPcgExpansion(expansion)
                 if let PcgNode::Place(base) = expansion.base() =>
@@ -3459,7 +3424,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         let call_wands =
                             wands.call_wands(&wand_args, label_pre, label_post, call_ctx, self)?;
                         self.stmts(before);
-                        let applied = !call_wands.is_empty();
                         for wand in call_wands {
                             if let Some(footprint) = &mut footprint {
                                 footprint.parts.push(self.vcx.mk_wand_expr(wand));
@@ -3467,17 +3431,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                             self.stmt(self.vcx.mk_apply_stmt(wand));
                         }
                         self.stmts(after);
-                        // Without a wand, nothing was given back.
-                        if applied {
-                            let inputs = edge
-                                .blocked_nodes(self.pcg_ctxt())
-                                .filter_map(|node| match node {
-                                    PcgNode::LifetimeProjection(node) => local_node(node),
-                                    PcgNode::Place(_) => None,
-                                })
-                                .collect::<Vec<_>>();
-                            self.phase_from_wands.extend(inputs);
-                        }
                     }
                     _ => unreachable!(),
                 }
@@ -3750,7 +3703,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let actions = actions.iter().collect::<Vec<_>>();
         (self.phase_redirected, self.phase_replacements) = redirected_edges(&actions);
         self.phase_unfolded.clear();
-        self.phase_from_wands.clear();
         // A call whose edges the phase removes has its wands applied once.
         let mut to_skip = Vec::new();
         for i in self.fold_order(&actions)? {
