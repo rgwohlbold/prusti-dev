@@ -38,8 +38,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use task_encoder::{EncodeFullError, TaskEncoder};
 
 use super::{
-    BodyLabel, Child, EdgeAction, FoldOrUnfold, ImpureEncVisitor, NodeLp, ReturnedBy, StmtEffect,
-    local_node,
+    BodyLabel, Child, EdgeAction, FoldOrUnfold, ImpureEncVisitor, NodeLp, StmtEffect, local_node,
 };
 use crate::encoders::{
     mir_shared::{EncodeResult, PureRvalueEnc},
@@ -611,22 +610,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             if !parts.is_empty() {
                 effects.extend(self.node_effects(to, &parts, FoldOrUnfold::Fold)?);
             }
-            for source in self.future_borrowers(from) {
-                let borrower = match source {
-                    ReturnedBy::Borrower(borrower) => borrower,
-                    ReturnedBy::Referent(referent) => {
-                        // The referent's predicates become `to`'s.
-                        let referent = self.borrower_name(referent);
-                        if self.holds_predicates(referent) {
-                            let (_, _, positions) = self.node_positions(referent)?;
-                            for p in positions {
-                                effects.consumes.push(Resource::Ind(referent, p));
-                                effects.produces.push(Resource::Ind(to, p));
-                            }
-                        }
-                        continue;
-                    }
-                };
+            for borrower in self.future_borrowers(from) {
                 let borrower = self.borrower_name(borrower);
                 let lender = Child {
                     node: to,
@@ -829,11 +813,28 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     && edge_action.is_add() =>
             {
                 if let Some(borrower) = local_node(borrow_flow.long()) {
-                    let lender = Child {
-                        node: borrow_flow.short(),
-                        part: super::Part::Referent,
-                    };
-                    effects.extend(self.node_effects(borrower, &[lender], FoldOrUnfold::Unfold)?);
+                    let borrower = self.borrower_name(borrower);
+                    let lender = borrow_flow.short();
+                    if super::is_referent(borrower.base().place()) {
+                        // The referent's predicates become the lender's.
+                        if self.holds_predicates(borrower) {
+                            let (_, _, positions) = self.node_positions(borrower)?;
+                            for p in positions {
+                                effects.consumes.push(Resource::Ind(borrower, p));
+                                effects.produces.push(Resource::Ind(lender, p));
+                            }
+                        }
+                    } else {
+                        let lender = Child {
+                            node: lender,
+                            part: super::Part::Referent,
+                        };
+                        effects.extend(self.node_effects(
+                            borrower,
+                            &[lender],
+                            FoldOrUnfold::Unfold,
+                        )?);
+                    }
                 }
             }
             // Adding a dereference unfolds the reference: a `&mut`'s predicate
