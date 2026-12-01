@@ -339,9 +339,10 @@ impl<'vir> WandEncOutput<'vir> {
         call_ctx: GArgs<'vir>,
     ) -> Result<Vec<vir::Stmt<'vir>>, EncodeFullError<'vir, E>> {
         let blocked = self.blocked_inputs();
+        let post_states = self.post_state_inputs();
         let inputs = self
             .inputs()
-            .filter(|g| !blocked.contains(g))
+            .filter(|g| !blocked.contains(g) || post_states.contains(g))
             .map(|g| (g.into(), arguments[g.mir_local().as_usize() - 1]));
         let outputs = self
             .outputs()
@@ -371,25 +372,42 @@ impl<'vir> WandEncOutput<'vir> {
         vcx: &'vir vir::VirCtxt<'vir>,
         deps: &mut TaskEncoderDependencies<'vir, E>,
         result: vir::ExprSnap<'vir>,
+        arguments: &[vir::ExprSnap<'vir>],
         label_post: &'vir str,
         call_ctx: GArgs<'vir>,
     ) -> Result<Vec<vir::Stmt<'vir>>, EncodeFullError<'vir, E>> {
-        let mut stmts = Vec::new();
-        for g in self
+        let results = self
             .outputs()
             .filter(|g| g.mir_local() == mir::RETURN_PLACE)
-            .collect::<Vec<_>>()
-        {
+            .map(|g| (g, result));
+        let post_states = self
+            .post_state_inputs()
+            .into_iter()
+            .map(|g| (g.into(), arguments[g.mir_local().as_usize() - 1]));
+        let mut stmts = Vec::new();
+        for (g, snap) in results.chain(post_states).collect::<Vec<_>>() {
             stmts.extend(self.call_adjustments(
                 vcx,
                 deps,
                 g,
-                result,
+                snap,
                 call_ctx,
                 CallSide::Before(Some(label_post)),
             )?);
         }
         Ok(stmts)
+    }
+
+    /// The inputs whose post-states are on the left side of a wand.
+    fn post_state_inputs(&self) -> Vec<FunctionShapeInput<Generalized>> {
+        let targets = self
+            .wands
+            .iter()
+            .flat_map(|wand| wand.lhs.iter().copied())
+            .collect::<FxHashSet<_>>();
+        self.inputs()
+            .filter(|g| targets.contains(&g.to_function_shape_node()))
+            .collect()
     }
 
     /// The statements that turn the predicates the wands of a call give back
