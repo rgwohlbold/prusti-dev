@@ -6,13 +6,16 @@ use prusti_rustc_interface::{
 use task_encoder::{EncodeFullError, TaskEncoder, TaskEncoderDependencies};
 use vir::CastType;
 
+use crate::encoders::Pure;
+
 use super::{
-    RustTyDecomposition,
+    RustTyDecomposition, RustTyNormalized,
     generics::{
-        GArgsTyEnc, GParams,
+        GArgsCastEnc, GArgsTyEnc, GParams, IndirectCastersEnc, TyExprEnc,
         lifetime_position::{
             EnclosureGraph, GeneralizedLifetime, LifetimePosition, LifetimePositionEnc,
         },
+        selector::SelectorEnc,
     },
     indirect_pred::{IndirectPredEnc, IndirectPredRef, LifetimePositionBlock},
 };
@@ -21,6 +24,8 @@ use super::{
 /// occurrence of the node's generalized lifetime in the type.
 #[derive(Debug, Clone)]
 pub struct NodePredicates<'vir> {
+    /// The type the predicates are for.
+    ty: RustTyDecomposition<'vir>,
     graph: EnclosureGraph<'vir>,
     /// The lifetime of each position, against which the PCG's lifetimes are
     /// matched.
@@ -39,6 +44,7 @@ impl<'vir> NodePredicates<'vir> {
         let args = deps.require_dep::<GArgsTyEnc>(ty.args)?;
         let graph = deps.require_dep::<LifetimePositionEnc>(ty)?;
         Ok(Self {
+            ty,
             lifetimes: graph.positions().map(|p| graph.lifetime(p)).collect(),
             graph,
             context: ty.args.context(),
@@ -102,19 +108,59 @@ impl<'vir> NodePredicates<'vir> {
             .collect()
     }
 
-    /// For a type parameter, the statements giving a copy of the value
-    /// `snap` its predicates (see `IndirectPredRef::copy`); none for other
-    /// types.
-    pub fn copy(&self, snap: vir::ExprSnap<'vir>) -> Vec<vir::Stmt<'vir>> {
-        let Some(copy) = self.ind.copy else {
-            return Vec::new();
-        };
+    /// The statements giving a copy of the value `snap` its predicates. MIR
+    /// copies only values of `Copy` types, whose predicates hold no
+    /// permissions (see `IndirectPredRef::copy`). The predicates of a type
+    /// parameter come from `copy_ind_Param`; those of a concrete type `X`
+    /// from `copy_ind_Param` instantiated with `X`, cast to `X`.
+    pub fn copy<E: TaskEncoder>(
+        &self,
+        snap: vir::ExprSnap<'vir>,
+        deps: &mut TaskEncoderDependencies<'vir, E>,
+    ) -> Result<Vec<vir::Stmt<'vir>>, EncodeFullError<'vir, E>> {
+        if self.graph.is_empty() {
+            return Ok(Vec::new());
+        }
         let block = self.block(snap);
-        block
-            .positions()
-            .into_iter()
-            .map(|p| copy(block.key(p), self.tys, self.consts, self.graph.selector(p)).alloc())
-            .collect()
+        if let Some(copy) = self.ind.copy {
+            return Ok(block
+                .positions()
+                .into_iter()
+                .map(|p| copy(block.key(p), self.tys, self.consts, self.graph.selector(p)).alloc())
+                .collect());
+        }
+        let param = RustTyDecomposition::param();
+        let copy = deps
+            .require_ref::<IndirectPredEnc>(param)?
+            .copy
+            .expect("a type parameter's predicate has a copy");
+        let snap_cast = deps.require_dep::<GArgsCastEnc<Pure>>(Some(RustTyNormalized {
+            param,
+            concrete: self.ty,
+        }))?;
+        let casters = deps.require_ref::<IndirectCastersEnc>((param, self.ty.ty))?;
+        let sel_casts = deps
+            .require_ref::<SelectorEnc>(self.ty.ty)?
+            .casts
+            .expect("a concrete type's selector has casts");
+        let ty = deps.require_dep::<TyExprEnc>(self.ty)?;
+        let ty = vir::with_vcx(|vcx| vcx.alloc_slice(&[ty]));
+        let mut stmts = Vec::new();
+        for p in block.positions() {
+            let key = block.key(p);
+            let sel = self.graph.selector(p);
+            stmts.push(
+                copy(
+                    snap_cast.cast_to_callee_ctx(key),
+                    ty,
+                    &[],
+                    sel_casts.make_generic.call()(sel),
+                )
+                .alloc(),
+            );
+            stmts.push((casters.make_concrete)(key, self.tys, self.consts, sel).alloc());
+        }
+        Ok(stmts)
     }
 
     /// Whether the node of `lifetime` has any predicates.
