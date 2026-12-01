@@ -4159,7 +4159,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         snap: vir::ExprSnap<'vir>,
     ) -> EncodeResult<'vir, (), E> {
         let nodes = NodePredicates::new(RustTyDecomposition::from_ty(ty, self.def_id), self.deps)?;
-        for stmt in nodes.copy(snap) {
+        for stmt in nodes.copy(snap, self.deps)? {
             self.stmt(stmt);
         }
         Ok(())

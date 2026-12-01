@@ -1,4 +1,3 @@
-//@ known-failure
 //! Regression test: to obtain read capability for `f`, the PCG must not
 //! collapse `f`, because `f.x` is blocked by a shared borrow. Instead, the
 //! expansion of `f` is downgraded to read capability.

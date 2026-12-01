@@ -1,4 +1,3 @@
-//@ known-failure
 pub(crate) const RESET: &str = "\x1B[0m";
 
 #[derive(PartialEq, Eq)]
