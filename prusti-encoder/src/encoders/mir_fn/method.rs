@@ -376,7 +376,8 @@ impl TaskEncoder for MethodEnc {
                     phase_renames: Default::default(),
                     phase_redirected: Default::default(),
                     phase_replacements: Default::default(),
-                    phase_unfolded: Default::default(),
+                    phase_currents: Default::default(),
+                    phase_applied_calls: Default::default(),
                     undone_coercions: Default::default(),
                     encoded_blocks,
                 };
