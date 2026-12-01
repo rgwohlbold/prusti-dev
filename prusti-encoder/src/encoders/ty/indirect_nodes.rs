@@ -387,6 +387,7 @@ mod tests {
                 .unwrap();
             let (pure, _, _) = TyPureEnc::encode(ty.ty, true, DUMMY_SP).unwrap().unwrap();
             let nodes = NodePredicates {
+                ty,
                 lifetimes: graph.positions().map(|p| graph.lifetime(p)).collect(),
                 context: ty.args.context(),
                 graph,
