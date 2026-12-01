@@ -171,16 +171,13 @@ jobs:
       # The test step reuses what the build step compiled and compiles nothing new: all
       # development builds enable the same features of shared dependencies (see `resolver` in
       # `Cargo.toml`), and `[profile.dev.build-override]` in `Cargo.toml` makes proc macros
-      # build the same way in both. The test steps run the `prusti-tests` harness
-      # (`--test main`) and, in the first job, the encoder's unit tests; building the other
-      # test targets checks that they still compile.
+      # build the same way in both. The test step runs only the `prusti-tests` harness
+      # (`--test main`); building the other test targets checks that they still compile.
       - name: Build with cargo
         run: python x.py build --all --all-targets
       - name: Run cargo tests
         run: python x.py test --all --test main -- ${{ matrix.tests.filters }}
         #run: python x.py test --all
-      # The encoder's unit tests show the encodings of small programs, e.g. the
-      # contracts and wands of function signatures. They take about a minute.
       - name: Run the encoder's unit tests
         if: strategy.job-index == 0
         run: python x.py test -p prusti-encoder --lib

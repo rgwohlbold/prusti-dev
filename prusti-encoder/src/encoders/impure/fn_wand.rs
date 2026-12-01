@@ -541,10 +541,8 @@ impl<'vir> WandEncOutput<'vir> {
             .collect::<Vec<_>>()
             .into_iter();
 
-        // The post-states of arguments on the left side of a wand: the caller
-        // holds them until it gives them up to apply the wand. They are keyed
-        // as an argument given back: by its snapshot before the call, extended
-        // after it.
+        // Post-states on the left side of a wand, which the caller gives up to
+        // apply it.
         let mut post_states = self
             .wands
             .iter()
@@ -931,30 +929,10 @@ impl TaskEncoder for WandEnc {
 }
 
 impl<'vir> WandEncOutput<'vir> {
-    /// Whether `target`, a target of a coupled edge from `sources`, belongs on
-    /// the left side of the edge's wand: the wand gives the sources back once
-    /// the caller gives up what the targets hold.
-    ///
-    /// The result's lifetime projections do. The PCG also gives an argument's
-    /// lifetime projection an edge to its own post-state, which the encoding
-    /// represents by the argument's predicate given back after the call: the
-    /// keys of the positions behind a reference are read after the call, so it
-    /// already holds what the callee left there. Such a post-state is only a
-    /// target if the caller can still reach it after the call, i.e. one of its
-    /// positions is behind a reference in the argument's type (e.g. `**x` for
-    /// `x: &mut &'b mut i32`, also in a struct passed by value), and a lifetime
-    /// projection of another argument flows into it (e.g. for `*x = y`).
-    /// Otherwise the argument is given back by itself: the post-state of a
-    /// value passed by value (e.g. `x|RegionsIn(T)` for `x: T`) is out of the
-    /// caller's reach, and requiring it on the left would make the wand
-    /// unappliable.
-    ///
-    /// The enclosure of positions is read off the outlives requirements, so a
-    /// position behind a shared reference in a struct also counts as
-    /// reachable; its wand then gives the caller less than it could.
-    // TODO: a type parameter's trait bounds can also let the callee store
-    // another argument's contents in a value passed by value; the PCG gives
-    // no edges for that.
+    /// Whether `target` goes on the left side of the wand of a coupled edge
+    /// from `sources`: the result does; an argument's post-state only if it
+    /// is behind a reference and another argument flows into it (`*x = y`).
+    // TODO: flows through a type parameter's trait bounds have no PCG edges.
     fn is_wand_target<E: TaskEncoder>(
         &self,
         target: FunctionShapeNode<Generalized>,
@@ -1284,8 +1262,6 @@ mod tests {
         );
     }
 
-    /// `*x` and `**x` come back once the result expires. Only `x` flows into
-    /// the post-state of `x|'b`, so it is not on the left side.
     #[test]
     fn nested_references_reborrow() {
         assert_wands(
@@ -1299,7 +1275,6 @@ mod tests {
         );
     }
 
-    /// As `nested_references_reborrow`, for a reference in a struct.
     #[test]
     fn lifetime_in_struct() {
         assert_wands(
@@ -1326,8 +1301,6 @@ mod tests {
         );
     }
 
-    /// Only `x` flows into the post-state of `x|T`, so it is not on the left
-    /// side of the second wand.
     #[test]
     fn reborrow_into_adt() {
         assert_wands(
@@ -1420,8 +1393,6 @@ mod tests {
         );
     }
 
-    /// As `store_into_argument`, for a struct passed by value: the caller
-    /// still reaches `**s.r` through what `s.r` borrows.
     #[test]
     fn store_into_struct_passed_by_value() {
         assert_wands(
@@ -1436,9 +1407,6 @@ mod tests {
         );
     }
 
-    /// As `store_into_argument`, for a type parameter: `v` ends up in `*t`,
-    /// whose post-state the caller reaches. That of `v`, passed by value, is
-    /// left out.
     #[test]
     fn store_type_parameter_into_argument() {
         assert_wands(
@@ -1453,8 +1421,6 @@ mod tests {
         );
     }
 
-    /// As `store_type_parameter_into_argument`, through a reference in a
-    /// struct passed by value.
     #[test]
     fn store_type_parameter_through_struct() {
         assert_wands(
@@ -1469,9 +1435,6 @@ mod tests {
         );
     }
 
-    /// Two arguments exchange what is behind them: each one's post-state
-    /// receives the other one's contents, so both are on the left side, and
-    /// the wand gives back both arguments' contents from before the call.
     #[test]
     fn swap_arguments() {
         assert_wands(
@@ -1486,7 +1449,6 @@ mod tests {
         );
     }
 
-    /// As `swap_arguments`, for a type parameter.
     #[test]
     fn swap_type_parameters() {
         assert_wands(
@@ -1501,9 +1463,6 @@ mod tests {
         );
     }
 
-    /// Two values of a type parameter passed by value: the post-states the PCG
-    /// gives them are out of the caller's reach, so the result alone is on the
-    /// left side, and both are given back once it expires.
     #[test]
     fn type_parameter_passed_by_value() {
         assert_wands(
@@ -1543,8 +1502,6 @@ mod tests {
         );
     }
 
-    /// The postcondition gives the caller `**x` after the call, and the wand
-    /// gives back `**x` and `*y` from before it.
     #[test]
     fn contract_store_into_argument() {
         assert_contract(
@@ -1559,8 +1516,6 @@ mod tests {
         );
     }
 
-    /// The postcondition gives the caller `*t` after the call, and the wand
-    /// gives back `*t` and `v` from before it.
     #[test]
     fn contract_store_type_parameter_into_argument() {
         assert_contract(
@@ -1576,8 +1531,6 @@ mod tests {
         );
     }
 
-    /// The post-states of the arguments are given to the caller, which gives
-    /// them up to apply the wand.
     #[test]
     fn contract_swap_type_parameters() {
         assert_contract(
@@ -1595,8 +1548,6 @@ mod tests {
         );
     }
 
-    /// A value of a type parameter passed by value is given back by the
-    /// postcondition.
     #[test]
     fn contract_type_parameter_passed_by_value() {
         assert_contract(
