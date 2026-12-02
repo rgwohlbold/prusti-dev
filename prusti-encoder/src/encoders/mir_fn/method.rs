@@ -370,7 +370,6 @@ impl TaskEncoder for MethodEnc {
 
                     current_stmts: None,
                     current_terminator: None,
-                    indirect_predicate_state: Default::default(),
                     package_label: None,
                     phase: PhaseState::default(),
                     undone_coercions: Default::default(),

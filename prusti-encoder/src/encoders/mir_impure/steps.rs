@@ -780,7 +780,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let label = footprint.as_ref().map(|footprint| footprint.label);
         for step in steps {
             match step {
-                Step::Rename(renamed) => self.indirect_predicate_state.current.rename(renamed),
+                Step::Rename(renamed) => self.rename_created(renamed),
                 Step::Node {
                     base,
                     children,
@@ -852,6 +852,21 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
         }
         Ok(())
+    }
+
+    /// The new names of renamed nodes are created where the old names were.
+    fn rename_created(&mut self, renamed: &[NodeReplacement<'vir>]) {
+        let moved = renamed
+            .iter()
+            .filter_map(|replacement| match (replacement.from(), replacement.to()) {
+                (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) => {
+                    let (from, to) = (local_node(from)?, local_node(to)?);
+                    Some((to, self.phase.created.remove(&from)?))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        self.phase.created.extend(moved);
     }
 
     /// Folding a current node also requires the enclosing positions'

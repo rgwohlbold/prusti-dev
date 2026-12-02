@@ -10,7 +10,7 @@ use pcg::{
         edge::{
             aggregate::AggregateEdge, borrow_flow::BorrowFlowEdgeKind, kind::BorrowPcgEdgeKind,
         },
-        edge_data::{EdgeData, NodeReplacement},
+        edge_data::EdgeData,
         graph::BorrowsGraph,
         region_projection::{
             ExtractRegionsCtxt, LifetimeProjection, LifetimeProjectionLabel,
@@ -261,9 +261,6 @@ where
     pub current_block_label: Option<vir::CfgBlockLabel<'vir>>,
     pub current_stmts: Option<Vec<vir::Stmt<'vir>>>,
     pub current_terminator: Option<vir::TerminatorStmt<'vir>>,
-    /// Where the predicates of the lifetime-projection nodes were created
-    /// (see `NodeState`).
-    pub indirect_predicate_state: IndirectPredicateState<'vir>,
     /// While a package script is encoded, the label of the state before the
     /// package, in which the script reads current places.
     pub package_label: Option<&'vir str>,
@@ -285,6 +282,10 @@ pub struct PhaseState<'enc, 'vir> {
     /// The edges that the phase replaces, e.g. a borrow whose reference is
     /// moved into another one.
     pub redirected: FxHashSet<BorrowPcgEdgeKind<'vir>>,
+    /// The nodes whose predicates the steps emitted so far in the phase
+    /// created, by folding or unfolding them, with the label where their
+    /// keys are read (see `keys_state`): the predicates are not held there.
+    pub created: FxHashMap<NodeLp<'vir>, BodyLabel>,
 }
 
 /// A lifetime-projection node of a local place.
@@ -328,141 +329,6 @@ impl BodyLabel {
 pub(crate) struct LabelledPcg<'a, 'vir> {
     pcg: Pcg<'a, 'vir>,
     label: Option<BodyLabel>,
-}
-
-/// When a node's predicates were created, relative to the label of their keys.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Created {
-    /// Held at the label, e.g. a call's results.
-    BeforeLabel(BodyLabel),
-    /// Not held at the label, e.g. created by a fold or an unfold after it.
-    AfterLabel(BodyLabel),
-}
-
-/// What the encoder tracks about the nodes' predicates along the CFG edges.
-#[derive(Default, Clone)]
-pub(crate) struct NodeState<'vir> {
-    /// When each node's predicates were created.
-    created: FxHashMap<NodeLp<'vir>, Created>,
-}
-
-impl<'vir> NodeState<'vir> {
-    fn record_created_before(&mut self, node: NodeLp<'vir>, label: BodyLabel) {
-        self.created.insert(node, Created::BeforeLabel(label));
-    }
-
-    fn record_created_after(&mut self, node: NodeLp<'vir>, label: BodyLabel) {
-        self.created.insert(node, Created::AfterLabel(label));
-    }
-
-    fn rename(&mut self, renamed: &[NodeReplacement<'vir>]) {
-        let moved = renamed
-            .iter()
-            .filter_map(|replacement| match (replacement.from(), replacement.to()) {
-                (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) => {
-                    let (from, to) = (local_node(from)?, local_node(to)?);
-                    Some((to, self.created.remove(&from)?))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        self.created.extend(moved);
-    }
-
-    /// The nodes of `place` whose predicates are not held at labels matching `is_label`.
-    fn nodes_created_after(
-        &self,
-        place: MaybeLabelledPlace<'vir>,
-        is_label: impl Fn(BodyLabel) -> bool,
-    ) -> impl Iterator<Item = NodeLp<'vir>> {
-        self.created
-            .iter()
-            .filter(move |(node, created)| {
-                node.base() == place
-                    && matches!(created, Created::AfterLabel(label) if is_label(*label))
-            })
-            .map(|(node, _)| *node)
-    }
-}
-
-/// The `NodeState` at the current program point and along the CFG edges.
-#[derive(Default)]
-pub(crate) struct IndirectPredicateState<'vir> {
-    pub(crate) current: NodeState<'vir>,
-    /// The state at the end of each encoded CFG edge.
-    edge_ends: FxHashMap<(mir::BasicBlock, mir::BasicBlock), NodeState<'vir>>,
-    /// The state at the terminator, while an edge's actions are encoded.
-    terminator: Option<NodeState<'vir>>,
-}
-
-impl<'vir> IndirectPredicateState<'vir> {
-    /// Starts a block with its predecessors' states; the predecessors not
-    /// encoded yet are back edges of loops. Returns the earlier versions of
-    /// nodes whose predicates the predecessors created at different points.
-    /// A node that is current at the block keeps on each path the value its
-    /// predicates were created with, so its keys are read where it is
-    /// labelled later, as when no predecessor recorded it.
-    pub(crate) fn enter_block(
-        &mut self,
-        block: mir::BasicBlock,
-        preds: impl IntoIterator<Item = mir::BasicBlock>,
-    ) -> Vec<NodeLp<'vir>> {
-        let mut ends = preds
-            .into_iter()
-            .filter_map(|pred| self.edge_ends.get(&(pred, block)));
-        let mut state = ends.next().cloned().unwrap_or_default();
-        let mut disagreeing = FxHashSet::default();
-        for end in ends {
-            for (node, created) in &end.created {
-                if state
-                    .created
-                    .get(node)
-                    .is_some_and(|other| other != created)
-                {
-                    disagreeing.insert(*node);
-                }
-            }
-            state
-                .created
-                .retain(|node, _| end.created.contains_key(node));
-        }
-        disagreeing.retain(|node| {
-            let current = keys_read_as_current(*node);
-            if current {
-                state.created.remove(node);
-            }
-            !current
-        });
-        self.current = state;
-        disagreeing.into_iter().collect()
-    }
-
-    /// Ends a block: its state ends each edge to `succs` without own PCG
-    /// actions.
-    pub(crate) fn leave_block(
-        &mut self,
-        block: mir::BasicBlock,
-        succs: impl IntoIterator<Item = mir::BasicBlock>,
-    ) {
-        for succ in succs {
-            if !self.edge_ends.contains_key(&(block, succ)) {
-                self.edge_ends.insert((block, succ), self.current.clone());
-            }
-        }
-    }
-
-    /// Starts encoding the PCG actions of a terminator's edge.
-    pub(crate) fn enter_edge(&mut self) {
-        self.terminator = Some(self.current.clone());
-    }
-
-    /// Ends encoding the PCG actions of the edge from `from` to `to`: saves
-    /// the state for `to`, and goes back to the state at the terminator.
-    pub(crate) fn leave_edge(&mut self, from: mir::BasicBlock, to: mir::BasicBlock) {
-        let terminator = self.terminator.take().unwrap();
-        let end = std::mem::replace(&mut self.current, terminator);
-        self.edge_ends.insert((from, to), end);
-    }
 }
 
 /// How a PCG state holds the contents of a place (see
@@ -1092,29 +958,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .collect()
     }
 
-    /// Records the predicates of the nodes of `locals` as created after the
-    /// effect of the call at `location`.
-    fn record_call_results(&mut self, location: mir::Location, locals: &[mir::Local]) {
-        let label = BodyLabel::AfterEffect(location, StmtEffect::Main);
-        let cfpcs = &self.current_fpcs.as_ref().unwrap().statements[location.statement_index];
-        let graph = cfpcs.states[EvalStmtPhase::PreMain].borrow_pcg().graph();
-        let nodes = graph
-            .frozen_graph()
-            .nodes(self.pcg_ctxt())
-            .iter()
-            .filter_map(|node| match node {
-                PcgNode::LifetimeProjection(node) => local_node(*node),
-                PcgNode::Place(_) => None,
-            })
-            .filter(|node| locals.contains(&node.base().place().local))
-            .collect::<Vec<_>>();
-        for node in nodes {
-            self.indirect_predicate_state
-                .current
-                .record_created_before(node, label);
-        }
-    }
-
     /// The parts of `to` whose `FromExpansion` edges lead into `from`, the
     /// future node that becomes current as `to`, under their current names.
     /// A part that is still a future node has not given anything back.
@@ -1585,16 +1428,27 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         place: MaybeLabelledPlace<'vir>,
     ) -> EncodeResult<'vir, FxHashSet<LifetimePosition>, E> {
         let start = self.phase_start_label();
-        let nodes = self
-            .indirect_predicate_state
-            .current
-            .nodes_created_after(place, |label| Some(label) == start)
-            .collect::<Vec<_>>();
+        let nodes = self.nodes_created_after(place, |label| Some(label) == start);
         let mut positions = FxHashSet::default();
         for node in nodes {
             positions.extend(self.node_positions(node)?.2);
         }
         Ok(positions)
+    }
+
+    /// The nodes of `place` whose predicates the phase created and keys at a
+    /// label matching `is_label`: they are not held there.
+    fn nodes_created_after(
+        &self,
+        place: MaybeLabelledPlace<'vir>,
+        is_label: impl Fn(BodyLabel) -> bool,
+    ) -> Vec<NodeLp<'vir>> {
+        self.phase
+            .created
+            .iter()
+            .filter(|(node, label)| node.base() == place && is_label(**label))
+            .map(|(node, _)| *node)
+            .collect()
     }
 
     /// The keys of `node`'s predicates, read in `state` (see `place_keys`).
@@ -2014,10 +1868,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     self.view_value(current, snap, pcg)?
                 } else {
                     let created_since = self
-                        .indirect_predicate_state
-                        .current
-                        .nodes_created_after(place, |label| Some(label.snapshot_location()) == at)
-                        .collect::<Vec<_>>();
+                        .nodes_created_after(place, |label| Some(label.snapshot_location()) == at);
                     let mut excluded = Vec::new();
                     for node in created_since {
                         excluded.extend(self.node_positions(node)?.2);
@@ -2576,9 +2427,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             // The children's predicates are keyed by their parts of `base`'s
             // keys.
             for child in children.iter().filter(|child| child.part != Part::Rest) {
-                self.indirect_predicate_state
-                    .current
-                    .record_created_after(child.node, point);
+                self.phase.created.insert(child.node, point);
             }
             let folds = rest_predicates
                 .into_iter()
@@ -2593,9 +2442,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 .collect::<Vec<_>>();
             self.stmts(unfolds);
             self.cast_children(ty, base, &state, &keys, &nodes, children, true)?;
-            self.indirect_predicate_state
-                .current
-                .record_created_after(base, point);
+            self.phase.created.insert(base, point);
             let folds = element_predicates
                 .into_iter()
                 .chain(predicates)
@@ -3148,11 +2995,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 PcgAction::Owned(_) => None,
             })
             .collect();
+        self.phase.created.clear();
         let mut cx = PlanningCtxt::default();
         let result = self
             .plan_phase(&mut cx, &actions, before, after, edge_to_loop)
             .and_then(|(units, order)| self.emit_units(units, order, pcg.borrow_pcg(), None));
         self.phase.redirected.clear();
+        self.phase.created.clear();
         result
     }
 
@@ -3264,7 +3113,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let label = BodyLabel::Snapshot(SnapshotLocation::After(self.current_block.unwrap()));
         self.phase.start = Some((post_main.clone(), label));
         let edge_to_loop = self.loop_head_of(succ.block()).is_some();
-        self.indirect_predicate_state.enter_edge();
         let result = self.pcg_actions(
             post_main,
             succ.actions(),
@@ -3273,8 +3121,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             edge_to_loop,
         );
         self.phase.start = None;
-        self.indirect_predicate_state
-            .leave_edge(self.current_block.unwrap(), succ.block());
         result
     }
 
@@ -3930,31 +3776,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     .collect(),
             );
 
-            let disagreeing = self.indirect_predicate_state.enter_block(
-                block,
-                body.basic_blocks.predecessors()[block].iter().copied(),
-            );
-            // Cleanup blocks are not encoded (see `visit_basic_block_data`).
-            if let Some(node) = disagreeing.first()
-                && !body[block].is_cleanup
-            {
-                return Err(EncodeFullError::unsupported(
-                    format!(
-                        "INTERNAL ERROR: the predecessors of {block:?} disagree on where the predicates of {} were created",
-                        node.to_short_string(self.pcg_ctxt())
-                    ),
-                    vec![
-                        body.source_info(mir::Location {
-                            block,
-                            statement_index: 0,
-                        })
-                        .span,
-                    ],
-                ));
-            }
             self.visit_basic_block_data(block, &body[block])?;
-            self.indirect_predicate_state
-                .leave_block(block, body.basic_blocks.successors(block));
             self.current_block = None;
             self.current_block_pres = None;
             self.current_block_succs = None;
@@ -4634,14 +4456,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                                 wands.after_call(vcx, self.deps, &arg_snaps, result, call_ctx)?;
                             self.stmts(after);
                         }
-                        // The callee gives back the predicates of the
-                        // arguments' nodes, keyed by what the arguments hold
-                        // after the call.
-                        let arg_locals = args
-                            .iter()
-                            .filter_map(|arg| arg.node.place().map(|place| place.local))
-                            .collect::<Vec<_>>();
-                        self.record_call_results(location, &arg_locals);
                     }
                     Ok(())
                 })?;
