@@ -17,9 +17,8 @@ use pcg::{
         ArgIdxOrResult, FunctionData, FunctionShape, FunctionShapeInput, FunctionShapeNode,
         FunctionShapeOutput, GeneralizedLifetime, MakeFunctionShapeError,
         borrow_pcg_edge::BlockedNode,
-        region_projection::{
-            ExtractRegionsCtxt, Generalized, LifetimeProjection, LifetimeProjectionIdx,
-        },
+        generalized_lifetime_occurrences,
+        region_projection::{Generalized, LifetimeProjection, LifetimeProjectionIdx},
         state::BorrowsState,
     },
     utils::place::remote::RemotePlace,
@@ -82,27 +81,37 @@ impl<'vir, E: TaskEncoder> ImpureEncVisitor<'vir, '_, E> {
             let rhs = wand_data
                 .rhs
                 .iter()
-                .filter_map(|g| {
-                    let region_idx = self.wands.body_region_idx(self.vcx, (*g).into())?;
-                    let resources = self.wands.encode_predicates_for_function_shape_node(
-                        self.vcx,
-                        self.deps,
-                        *g,
-                        None,
-                        |i| args[i],
-                        Some(vir::OldLabel::None),
-                    );
-                    // The caller's view of the argument's lifetime projection,
-                    // which the PCG blocks by the argument's own projection
-                    // (`InitialBorrows`): unblocking it gives the argument's
-                    // predicates back along the edges into the result.
-                    let node: BlockedNode<'vir> =
-                        LifetimeProjection::<'vir, RemotePlace>::from_index(
-                            RemotePlace::new(g.mir_local()),
-                            region_idx,
+                .flat_map(|g| {
+                    let mut resources = self
+                        .wands
+                        .encode_predicates_for_function_shape_node(
+                            self.vcx,
+                            self.deps,
+                            *g,
+                            None,
+                            |i| args[i],
+                            Some(vir::OldLabel::None),
                         )
-                        .into();
-                    Some((node, resources.into_iter().collect()))
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    // The caller's views of the argument's lifetime projections,
+                    // which the PCG blocks by the argument's own projections
+                    // (`InitialBorrows`): unblocking them gives the argument's
+                    // predicates back along the edges into the result. The
+                    // predicates cover all of them, so they go with the first.
+                    self.wands
+                        .body_region_idxs(self.vcx, (*g).into())
+                        .into_iter()
+                        .map(|region_idx| {
+                            let node: BlockedNode<'vir> =
+                                LifetimeProjection::<'vir, RemotePlace>::from_index(
+                                    RemotePlace::new(g.mir_local()),
+                                    region_idx,
+                                )
+                                .into();
+                            (node, std::mem::take(&mut resources))
+                        })
+                        .collect::<Vec<_>>()
                 })
                 .collect();
             let mut package_script = self.pcs_package_script(final_borrow_state, rhs, label)?;
@@ -236,27 +245,29 @@ impl<'vir> WandEncOutput<'vir> {
         nodes.has_positions(lifetime).then_some((nodes, lifetime))
     }
 
-    /// The index of `g`'s lifetime among the lifetimes of its local's type as
-    /// the function's body numbers them: unlike the shape, without those in a
-    /// type parameter's trait bounds, for which there is none.
+    /// The indices of `g`'s lifetime among the lifetimes of its local's type
+    /// as the function's body numbers them: unlike the shape, without those in
+    /// a type parameter's trait bounds, for which there is none.
     // TODO: once the PCG gives the lifetimes in a type parameter's trait bounds
     // nodes in bodies too (see `FunctionData::shape_node_lifetime`), a shape
     // node's index is the body's, and this translation is unnecessary.
-    pub(crate) fn body_region_idx(
+    pub(crate) fn body_region_idxs(
         &self,
         vcx: &'vir vir::VirCtxt<'vir>,
         g: FunctionShapeNode<Generalized>,
-    ) -> Option<LifetimeProjectionIdx<Generalized>> {
-        let lifetime = self
-            .function_data
-            .shape_node_lifetime(g, vcx.tcx())
-            .ok()??;
+    ) -> Vec<LifetimeProjectionIdx<Generalized>> {
+        let Ok(Some(lifetime)) = self.function_data.shape_node_lifetime(g, vcx.tcx()) else {
+            return Vec::new();
+        };
         let ty = g.ty(self.fn_sig(vcx, None));
+        // The body's lifetimes of the local are distinct where the signature
+        // repeats one, e.g. `x: &'a mut S<'a>`: each of them is the node's.
         let lifetimes: IndexVec<LifetimeProjectionIdx<Generalized>, GeneralizedLifetime<'vir>> =
-            vcx.tcx().extract_regions(ty);
+            IndexVec::from_raw(generalized_lifetime_occurrences(ty));
         lifetimes
             .iter_enumerated()
-            .find_map(|(idx, l)| (*l == lifetime).then_some(idx))
+            .filter_map(|(idx, l)| (*l == lifetime).then_some(idx))
+            .collect()
     }
 
     /// The predicates of `g` on the snapshot `snap` of its local, with keys

@@ -2568,7 +2568,25 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         if data.get_structlike().is_none() && data.get_enumlike().is_none() {
             return Ok(());
         }
-        let value = self.value_in(base.base(), state)?.downcast_ty();
+        // In a package, the state outside it may hold the predicates of a
+        // labelled place's latest projection folded into another node's, e.g.
+        // `*x` into `x` once `x` was put back together. The value is then read
+        // at the place's label, where it was last held by its own.
+        let value = match base.base() {
+            MaybeLabelledPlace::Labelled(labelled)
+                if self.package_label.is_some() && base.label().is_none() =>
+            {
+                let value = self.place_value_in(
+                    base.base(),
+                    &state.pcg,
+                    state.label.map(BodyLabel::snapshot_location),
+                )?;
+                let label = self.vir_label(BodyLabel::Snapshot(labelled.at()));
+                self.vcx.maybe_apply_label(value, Some(label))
+            }
+            _ => self.value_in(base.base(), state)?,
+        }
+        .downcast_ty();
         let keys_of_base = keys.iter().map(|&(p, _)| p).collect::<Vec<_>>();
         // The variant is that of the shallow snapshot, which, unlike the
         // value, does not read the predicates of `base`, e.g. while they are
@@ -3482,14 +3500,16 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .wands
             .blocked_inputs()
             .into_iter()
-            .filter_map(|g| {
-                let region_idx = self.wands.body_region_idx(self.vcx, g.into())?;
-                let node: BlockedNode<'vir> = LifetimeProjection::<'vir, RemotePlace>::from_index(
-                    RemotePlace::new(g.mir_local()),
-                    region_idx,
-                )
-                .into();
-                Some(node)
+            .flat_map(|g| {
+                self.wands
+                    .body_region_idxs(self.vcx, g.into())
+                    .into_iter()
+                    .map(move |region_idx| {
+                        BlockedNode::from(LifetimeProjection::<'vir, RemotePlace>::from_index(
+                            RemotePlace::new(g.mir_local()),
+                            region_idx,
+                        ))
+                    })
             })
             .collect::<Vec<_>>();
         // The nodes are unblocked together, as in a package: an edge blocking
