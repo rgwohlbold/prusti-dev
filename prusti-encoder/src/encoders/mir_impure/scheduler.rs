@@ -351,14 +351,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let available = self.available_at_phase_start();
         // The renames before each action.
         let mut renames_before = Vec::with_capacity(actions.len());
-        self.phase_renames.clear();
-        self.phase_currents.clear();
         for action in actions {
-            renames_before.push(self.phase_renames.clone());
+            renames_before.push(self.phase.renames.clone());
             self.record_renames(renamed_nodes(action));
             for (from, to) in renamed_nodes(action).iter().filter_map(renamed_local) {
                 if from.label() == Some(LifetimeProjectionLabel::Future) && to.label().is_none() {
-                    self.phase_currents.insert(from, to);
+                    self.phase.currents.insert(from, to);
                 }
             }
         }
@@ -373,7 +371,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         // (see `phase_applied_calls`).
         let mut applied = FxHashSet::default();
         for (i, action) in actions.iter().enumerate() {
-            self.phase_renames = renames_before[i].clone();
+            self.phase.renames = renames_before[i].clone();
             let mut action_effects = self.action_effects(action, after, &held)?;
             action_effects.consumes.retain(|resource| match resource {
                 Resource::Wand(call) => applied.insert(*call),
@@ -382,7 +380,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             held.apply(&action_effects);
             effects.push(action_effects);
         }
-        self.phase_renames.clear();
+        self.phase.renames.clear();
         self.collapse_effects(actions, &mut effects, &available);
         let conditions = actions
             .iter()
@@ -436,7 +434,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         actions: &[&PcgAction<'vir>],
         renames_before: &[Renames<'vir>],
     ) {
-        self.phase_holder_unfolds.clear();
         for (action, renames) in actions.iter().zip(renames_before) {
             let PcgAction::Borrow(action) = action else {
                 continue;
@@ -447,7 +444,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind() else {
                 continue;
             };
-            if !borrow.is_mut() || self.phase_redirected.contains(edge.kind()) {
+            if !borrow.is_mut() || self.phase.redirected.contains(edge.kind()) {
                 continue;
             }
             let Some(holder) = self.borrow_holder(edge, borrow.holder().is_some()) else {
@@ -459,7 +456,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 .unwrap_or(holder);
             for (node, child) in self.holder_path(start_name, borrow.assigned_ref()) {
                 let (_, children) = self
-                    .phase_holder_unfolds
+                    .phase
+                    .holder_unfolds
                     .entry(node)
                     .or_insert_with(|| (edge.kind().clone(), Vec::new()));
                 if !children.iter().any(|known| known.node == child.node) {
@@ -502,7 +500,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             wands: FxHashSet::default(),
             written: None,
         };
-        let Some((pcg, label)) = self.phase_start.as_ref() else {
+        let Some((pcg, label)) = self.phase.start.as_ref() else {
             return available;
         };
         if let BodyLabel::AfterEffect(location, StmtEffect::Main) = *label
@@ -662,9 +660,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         }
         match action.kind() {
             BorrowPcgActionKind::RemoveEdge(edge)
-                if self.phase_redirected.contains(edge.kind()) => {}
+                if self.phase.redirected.contains(edge.kind()) => {}
             BorrowPcgActionKind::AddEdge { edge }
-                if self.phase_replacements.contains(edge.kind()) => {}
+                if self.phase.replacements.contains(edge.kind()) => {}
             BorrowPcgActionKind::RemoveEdge(edge) => {
                 effects.extend(self.edge_effects(edge, EdgeAction::Remove, after)?);
             }
