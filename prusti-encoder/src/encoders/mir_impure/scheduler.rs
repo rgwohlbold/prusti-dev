@@ -10,7 +10,7 @@ use std::{cmp::Reverse, collections::BinaryHeap, hash::Hash};
 use pcg::{
     action::PcgAction,
     borrow_pcg::{
-        action::BorrowPcgActionKind,
+        action::{BorrowPcgActionKind, PermissionSemantics},
         edge::{abstraction::FunctionCallOrLoop, kind::BorrowPcgEdgeKind},
         edge_data::{EdgeData, NodeReplacement},
         graph::BorrowsGraph,
@@ -454,13 +454,17 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             let PcgAction::Borrow(action) = action else {
                 continue;
             };
-            let BorrowPcgActionKind::RemoveEdge(edge) = action.kind() else {
+            let BorrowPcgActionKind::RemoveEdge {
+                edge,
+                semantics: PermissionSemantics::Return,
+            } = action.kind()
+            else {
                 continue;
             };
             let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind() else {
                 continue;
             };
-            if !borrow.is_mut() || self.phase.redirected.contains(edge.kind()) {
+            if !borrow.is_mut() {
                 continue;
             }
             let Some(holder) = self.borrow_holder(edge, borrow.holder().is_some()) else {
@@ -492,7 +496,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             return Vec::new();
         };
         let edge = match action.kind() {
-            BorrowPcgActionKind::RemoveEdge(edge) | BorrowPcgActionKind::AddEdge { edge } => edge,
+            BorrowPcgActionKind::RemoveEdge { edge, .. }
+            | BorrowPcgActionKind::AddEdge { edge }
+            | BorrowPcgActionKind::ReplaceEdge { old: edge, .. } => edge,
             _ => return Vec::new(),
         };
         edge.conditions()
