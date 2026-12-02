@@ -479,14 +479,16 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 }
                 let holder = self.borrow_holder(edge, borrow.holder().is_some());
                 let reference = match holder {
-                    // Unfold the holder down to the reference first.
+                    // Unfold the holder down to the reference first, along
+                    // the path in the holder's version, whose label it has.
                     Some(holder) => {
+                        let path_to = borrow.assigned_ref();
                         for (base, children) in
-                            self.holder_unfolds(cx, edge.kind(), holder, assigned)
+                            self.holder_unfolds(cx, edge.kind(), holder, path_to)
                         {
                             steps.push(Step::node(base, children, FoldOrUnfold::Unfold));
                         }
-                        self.holder_path(holder, assigned)
+                        self.holder_path(holder, path_to)
                             .last()
                             .map(|(_, child)| child.node)
                     }
