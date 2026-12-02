@@ -282,9 +282,8 @@ where
 pub struct PhaseState<'enc, 'vir> {
     /// The PCG state at the start of the phase, and its label.
     pub start: Option<(Pcg<'enc, 'vir>, BodyLabel)>,
-    /// The edges that the phase replaces or forgets rather than ends, e.g. a
-    /// borrow whose reference is moved into another one: their removal moves
-    /// no permissions.
+    /// The edges that the phase replaces, e.g. a borrow whose reference is
+    /// moved into another one.
     pub redirected: FxHashSet<BorrowPcgEdgeKind<'vir>>,
 }
 
@@ -2937,15 +2936,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         path
     }
 
-    /// Whether `place` is the operand of an aggregate whose edge out of it
-    /// the phase removes to redirect its borrows (see `PhaseState::redirected`).
+    /// Whether `place` blocks a borrow that the phase redirects, e.g. the
+    /// operand of an aggregate whose borrows move to the aggregate's target
+    /// (see `PhaseState::redirected`).
     fn redirected_from(&self, place: MaybeLabelledPlace<'vir>) -> bool {
-        let of_place = |lp| local_node(lp).is_some_and(|lp: NodeLp<'vir>| lp.base() == place);
-        self.phase.redirected.iter().any(|kind| match kind {
-            BorrowPcgEdgeKind::Aggregate(aggregate) => {
-                aggregate.sources().iter().any(|source| of_place(*source))
-            }
-            _ => false,
+        self.phase.redirected.iter().any(|kind| {
+            matches!(kind, BorrowPcgEdgeKind::Borrow(borrow) if borrow.blocking_place() == place)
         })
     }
 
@@ -3283,11 +3279,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .iter()
             .filter_map(|action| match action {
                 PcgAction::Borrow(action) => match action.kind() {
-                    BorrowPcgActionKind::ReplaceEdge { old: edge, .. }
-                    | BorrowPcgActionKind::RemoveEdge {
-                        edge,
-                        semantics: PermissionSemantics::Ignore,
-                    } => Some(edge.kind().clone()),
+                    BorrowPcgActionKind::ReplaceEdge { old, .. } => Some(old.kind().clone()),
                     _ => None,
                 },
                 PcgAction::Owned(_) => None,
