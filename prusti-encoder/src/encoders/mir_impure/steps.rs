@@ -37,7 +37,7 @@ use prusti_rustc_interface::{
     index::{Idx, IndexVec},
     middle::{mir, ty},
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use task_encoder::{EncodeFullError, TaskEncoder};
 use vir::CastType;
 
@@ -121,8 +121,69 @@ pub(super) enum Step<'a, 'vir> {
 pub(super) struct Plan<'a, 'vir> {
     pub(super) guard: Option<&'a BorrowPcgEdge<'vir>>,
     pub(super) steps: Vec<Step<'a, 'vir>>,
-    /// The renames before the action (see `Phase::renames`).
+}
+
+/// What planning a phase's actions knows about the phase besides its
+/// `PhaseState`. A package script plans its unblock graph with its own.
+#[derive(Default)]
+pub(super) struct PlanningCtxt<'vir> {
+    /// The nodes renamed by the actions before the one being planned, in the
+    /// PCG's order: new names by names at the start.
     pub(super) renames: Renames<'vir>,
+    /// The future nodes the phase makes current, with their current names.
+    pub(super) currents: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
+    /// The aggregate edges the phase adds in place of redirected ones.
+    pub(super) replacements: FxHashSet<BorrowPcgEdgeKind<'vir>>,
+    /// The targets that the phase's aggregate edge removals unfold.
+    pub(super) unfolded_aggregates: FxHashSet<NodeLp<'vir>>,
+    /// The expansions of lifetime projections whose removal in the phase
+    /// folds their base again (see `expanded_at_phase_start`).
+    pub(super) folded_expansions: FxHashSet<BorrowPcgEdgeKind<'vir>>,
+    /// For each node between a holder and a reference whose borrow the phase
+    /// removes: the first such removal, which unfolds it, and its parts
+    /// toward all those references (see `holder_unfolds`).
+    pub(super) holder_unfolds: FxHashMap<NodeLp<'vir>, (BorrowPcgEdgeKind<'vir>, Vec<Child<'vir>>)>,
+    /// The calls whose wands are applied already (by the first removal of one
+    /// of their edges).
+    pub(super) applied_calls: Vec<mir::BasicBlock>,
+}
+
+impl<'vir> PlanningCtxt<'vir> {
+    /// Records the renames of an action.
+    pub(super) fn record_renames(&mut self, renamed: &[NodeReplacement<'vir>]) {
+        for replacement in renamed {
+            if let (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) =
+                (replacement.from(), replacement.to())
+                && let (Some(from), Some(to)) = (local_node(from), local_node(to))
+            {
+                for name in self.renames.values_mut() {
+                    if *name == from {
+                        *name = to;
+                    }
+                }
+                self.renames.entry(from).or_insert(to);
+            }
+        }
+    }
+
+    /// The name of `borrower`, a node at the start of the phase, when the
+    /// take from it is planned: its current name if the phase makes it
+    /// current, else its name after the actions before.
+    pub(super) fn borrower_name(&self, borrower: NodeLp<'vir>) -> NodeLp<'vir> {
+        self.currents
+            .get(&borrower)
+            .or_else(|| self.renames.get(&borrower))
+            .copied()
+            .unwrap_or(borrower)
+    }
+
+    /// Whether the phase's removal of an aggregate edge into `node` (or into
+    /// the node an earlier action renamed to it) unfolds it.
+    pub(super) fn aggregate_removal_unfolds(&self, node: NodeLp<'vir>) -> bool {
+        self.unfolded_aggregates
+            .iter()
+            .any(|target| *target == node || self.renames.get(target) == Some(&node))
+    }
 }
 
 impl<'vir> Step<'_, 'vir> {
@@ -138,66 +199,51 @@ impl<'vir> Step<'_, 'vir> {
 
 impl<'a, 'vir> Plan<'a, 'vir> {
     fn unguarded(steps: Vec<Step<'a, 'vir>>) -> Self {
-        Self {
-            guard: None,
-            steps,
-            renames: Renames::default(),
-        }
+        Self { guard: None, steps }
     }
 }
 
 impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
-    /// The steps of `action`. `to_skip` holds the calls whose wands the phase
-    /// already applies.
+    /// The steps of `action`.
     pub(super) fn plan_action<'a>(
         &mut self,
+        cx: &mut PlanningCtxt<'vir>,
         action: &'a PcgAction<'vir>,
         after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
-        to_skip: &mut Vec<mir::BasicBlock>,
     ) -> EncodeResult<'vir, Plan<'a, 'vir>, E> {
-        let renames = self.phase.renames.clone();
         let renamed = renamed_nodes(action);
-        let mut plan = match action {
+        Ok(match action {
             PcgAction::Borrow(_) if !renamed.is_empty() => {
                 let mut steps = Vec::new();
-                self.plan_renames(renamed, &mut steps)?;
+                self.plan_renames(cx, renamed, &mut steps)?;
                 Plan::unguarded(steps)
             }
             PcgAction::Borrow(action) => {
-                self.plan_borrow_action(action, after, edge_to_loop, to_skip)?
+                self.plan_borrow_action(cx, action, after, edge_to_loop)?
             }
             PcgAction::Owned(action) => Plan::unguarded(self.plan_repack(action.kind())?),
-        };
-        plan.renames = renames;
-        Ok(plan)
+        })
     }
 
     fn plan_borrow_action<'a>(
         &mut self,
+        cx: &mut PlanningCtxt<'vir>,
         action: &'a BorrowPcgAction<'vir>,
         after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
-        to_skip: &mut Vec<mir::BasicBlock>,
     ) -> EncodeResult<'vir, Plan<'a, 'vir>, E> {
         let mut steps = Vec::new();
         match action.kind() {
             // Redirected edges and their replacements do nothing.
             BorrowPcgActionKind::RemoveEdge(edge)
                 if self.phase.redirected.contains(edge.kind()) => {}
-            BorrowPcgActionKind::AddEdge { edge }
-                if self.phase.replacements.contains(edge.kind()) => {}
+            BorrowPcgActionKind::AddEdge { edge } if cx.replacements.contains(edge.kind()) => {}
             BorrowPcgActionKind::RemoveEdge(edge) => {
-                return self.plan_edge(
-                    edge,
-                    EdgeAction::Remove,
-                    Some(after),
-                    edge_to_loop,
-                    to_skip,
-                );
+                return self.plan_edge(cx, edge, EdgeAction::Remove, Some(after), edge_to_loop);
             }
             BorrowPcgActionKind::AddEdge { edge } => {
-                return self.plan_edge(edge, EdgeAction::Add, Some(after), edge_to_loop, to_skip);
+                return self.plan_edge(cx, edge, EdgeAction::Add, Some(after), edge_to_loop);
             }
             BorrowPcgActionKind::Weaken(weaken)
                 if matches!(
@@ -219,11 +265,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// from its parts and takes what its borrowers hold.
     fn plan_renames<'a>(
         &mut self,
+        cx: &mut PlanningCtxt<'vir>,
         renamed: &'a [NodeReplacement<'vir>],
         steps: &mut Vec<Step<'a, 'vir>>,
     ) -> EncodeResult<'vir, (), E> {
         steps.push(Step::Rename(renamed));
-        self.record_renames(renamed);
+        cx.record_renames(renamed);
         let made_current = renamed
             .iter()
             .filter_map(|replacement| match (replacement.from(), replacement.to()) {
@@ -236,9 +283,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 from.label() == Some(LifetimeProjectionLabel::Future) && to.label().is_none()
             })
             .collect::<Vec<_>>();
-        self.plan_fold_from_parts(&made_current, steps)?;
+        self.plan_fold_from_parts(cx, &made_current, steps)?;
         for (from, to) in made_current {
-            self.plan_take_from_borrowers(from, to, steps)?;
+            self.plan_take_from_borrowers(cx, from, to, steps)?;
         }
         Ok(())
     }
@@ -247,12 +294,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// edges lead into them.
     fn plan_fold_from_parts(
         &mut self,
+        cx: &PlanningCtxt<'vir>,
         made_current: &[(NodeLp<'vir>, NodeLp<'vir>)],
         steps: &mut Vec<Step<'_, 'vir>>,
     ) -> EncodeResult<'vir, (), E> {
         let mut folds: Vec<(Place<'vir>, NodeFolds<'vir>)> = Vec::new();
         for &(from, to) in made_current {
-            let children = self.expansion_parts_of_future(from, to);
+            let children = self.expansion_parts_of_future(cx, from, to);
             if children.is_empty() {
                 continue;
             }
@@ -276,17 +324,18 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// `future_borrowers`).
     fn plan_take_from_borrowers(
         &mut self,
+        cx: &PlanningCtxt<'vir>,
         node: NodeLp<'vir>,
         current: NodeLp<'vir>,
         steps: &mut Vec<Step<'_, 'vir>>,
     ) -> EncodeResult<'vir, (), E> {
-        for source in self.future_borrowers(node) {
+        for source in self.future_borrowers(cx, node) {
             let borrower = match source {
                 ReturnedBy::Borrower(borrower) => borrower,
                 // The referent's predicates are `current`'s, as they are.
                 ReturnedBy::Referent(referent) => {
                     steps.push(Step::Move {
-                        from: self.borrower_name(referent),
+                        from: cx.borrower_name(referent),
                         to: current,
                     });
                     continue;
@@ -294,7 +343,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             };
             // A coercion's result gives back its borrows once undone.
             let coercion = self.coercion_of(borrower.base())?;
-            let borrower = self.borrower_name(borrower);
+            let borrower = cx.borrower_name(borrower);
             let lender = Child {
                 node: current,
                 part: Part::Referent,
@@ -308,7 +357,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
             let ty = borrower.base().place().ty(self.pcg_ctxt()).ty;
             if !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut))
-                && self.plan_hand_back_through_parts(borrower, lender, steps)
+                && self.plan_hand_back_through_parts(cx, borrower, lender, steps)
             {
                 continue;
             }
@@ -327,11 +376,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// recursing into nested aggregates. Returns whether it did.
     fn plan_hand_back_through_parts(
         &mut self,
+        cx: &PlanningCtxt<'vir>,
         holder: NodeLp<'vir>,
         lender: Child<'vir>,
         steps: &mut Vec<Step<'_, 'vir>>,
     ) -> bool {
-        let Some(aggregate) = self.holder_aggregate(holder) else {
+        let Some(aggregate) = self.holder_aggregate(cx, holder) else {
             return false;
         };
         // Unless the phase's removal of the aggregate edge unfolds it.
@@ -347,7 +397,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             if matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut)) {
                 steps.push(Step::node(part.node, vec![lender], FoldOrUnfold::Unfold));
             } else {
-                self.plan_hand_back_through_parts(part.node, lender, steps);
+                self.plan_hand_back_through_parts(cx, part.node, lender, steps);
             }
         }
         true
@@ -404,11 +454,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// `after` is `None` in an unblock graph.
     pub(super) fn plan_edge<'a>(
         &mut self,
+        cx: &mut PlanningCtxt<'vir>,
         edge: &'a BorrowPcgEdge<'vir>,
         edge_action: EdgeAction,
         after: Option<&BorrowsGraph<'vir>>,
         edge_to_loop: bool,
-        to_skip: &mut Vec<mir::BasicBlock>,
     ) -> EncodeResult<'vir, Plan<'a, 'vir>, E> {
         let mut steps = Vec::new();
         let ctxt = self.pcg_ctxt();
@@ -430,7 +480,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     // the path in the holder's version, whose label it has.
                     Some(holder) => {
                         let path_to = borrow.assigned_ref();
-                        for (base, children) in self.holder_unfolds(edge.kind(), holder, path_to) {
+                        for (base, children) in
+                            self.holder_unfolds(cx, edge.kind(), holder, path_to)
+                        {
                             steps.push(Step::node(base, children, FoldOrUnfold::Unfold));
                         }
                         self.holder_path(holder, path_to)
@@ -585,10 +637,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 let call = call_edge.metadata();
                 let block = call.location().block;
                 if edge_action.is_remove()
-                    && !to_skip.contains(&block)
+                    && !cx.applied_calls.contains(&block)
                     && !self.wandless_calls.contains(&block)
                 {
-                    to_skip.push(block);
+                    cx.applied_calls.push(block);
                     steps.push(Step::ApplyWands {
                         block,
                         // TODO: closures
@@ -610,7 +662,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         Ok(Plan {
             guard: Some(edge),
             steps,
-            renames: Renames::default(),
         })
     }
 
