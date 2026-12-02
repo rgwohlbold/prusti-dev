@@ -11,7 +11,10 @@ use pcg::{
     action::PcgAction,
     borrow_pcg::{
         action::{BorrowPcgActionKind, PermissionSemantics},
-        edge::{abstraction::FunctionCallOrLoop, kind::BorrowPcgEdgeKind},
+        edge::{
+            abstraction::FunctionCallOrLoop, borrow_flow::BorrowFlowEdgeKind,
+            kind::BorrowPcgEdgeKind,
+        },
         edge_data::{EdgeData, NodeReplacement},
         graph::BorrowsGraph,
         region_projection::{LifetimeProjectionIdx, LifetimeProjectionLabel},
@@ -567,12 +570,18 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .collect();
         // A node holds its predicates unless an edge passes them on. A
         // borrower's edge into its lender's future node does so only once the
-        // future node becomes current.
+        // future node becomes current, and an outlives edge between unequal
+        // regions, e.g. of a shared borrow, never does.
         let passed_on = graph
             .edges()
             .filter(|edge| match edge.kind() {
                 BorrowPcgEdgeKind::BorrowFlow(flow) => {
-                    !(flow.kind().is_future_from_borrow()
+                    !(matches!(
+                        flow.kind(),
+                        BorrowFlowEdgeKind::BorrowOutlives {
+                            regions_equal: false
+                        }
+                    ) || flow.kind().is_future_from_borrow()
                         && flow.short().label() == Some(LifetimeProjectionLabel::Future))
                 }
                 _ => true,
