@@ -267,8 +267,6 @@ where
     /// What emitting the actions of the PCG phase being encoded reads about
     /// the phase.
     pub phase: PhaseState<'enc, 'vir>,
-    /// The results of the `&mut` unsizing coercions undone so far.
-    pub undone_coercions: FxHashSet<mir::Local>,
 
     pub encoded_blocks: Vec<vir::CfgBlock<'vir>>, // TODO: use IndexVec ?
 }
@@ -1092,18 +1090,14 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         Ok(Some(self.deps().require_dep::<MirBuiltinUseCastEnc>(task)?))
     }
 
-    /// Undoes the `&mut` unsizing coercion `result = operand as _` with cast
-    /// `cast`, unless already done. `label` is the state of a package script.
-    fn undo_unsize_once(
+    /// Undoes a `&mut` unsizing coercion of `operand` with cast `cast`.
+    /// `label` is the state of a package script.
+    fn undo_unsize(
         &mut self,
         operand: MaybeLabelledPlace<'vir>,
-        result: MaybeLabelledPlace<'vir>,
         cast: MirBuiltinUseCastOutput<'vir>,
         label: Option<&'vir str>,
     ) -> EncodeResult<'vir, (), E> {
-        if !self.undone_coercions.insert(result.place().local) {
-            return Ok(());
-        }
         let operand_label = if let MaybeLabelledPlace::Labelled(snap) = operand {
             Some(self.get_location_label(snap.at()))
         } else {

@@ -225,6 +225,9 @@ pub(crate) enum Resource<'vir> {
     Ind(NodeLp<'vir>, LifetimePosition),
     /// The wands that the call in a block inhaled.
     Wand(mir::BasicBlock),
+    /// The predicates of the result of a `&mut` unsizing coercion as those
+    /// of its operand, once the coercion is undone.
+    Uncast(Place<'vir>),
 }
 
 impl<'vir> Resource<'vir> {
@@ -233,6 +236,7 @@ impl<'vir> Resource<'vir> {
             Resource::Place(place) => place.to_short_string(ctxt),
             Resource::Ind(node, p) => format!("{} at {p:?}", node.to_short_string(ctxt)),
             Resource::Wand(block) => format!("the wands of the call in {block:?}"),
+            Resource::Uncast(result) => format!("the undone coercion into {result:?}"),
         }
     }
 }
@@ -273,6 +277,7 @@ impl<'vir> Available<'vir> {
                             && !self.futures.contains(&(node.base(), node.region_idx()))))
             }
             Resource::Wand(block) => self.wands.contains(block),
+            Resource::Uncast(_) => false,
         }
     }
 }

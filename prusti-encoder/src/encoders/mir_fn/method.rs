@@ -372,7 +372,6 @@ impl TaskEncoder for MethodEnc {
                     current_terminator: None,
                     package_label: None,
                     phase: PhaseState::default(),
-                    undone_coercions: Default::default(),
                     encoded_blocks,
                 };
                 // if we encountered an error/cycle during encoding, we don't

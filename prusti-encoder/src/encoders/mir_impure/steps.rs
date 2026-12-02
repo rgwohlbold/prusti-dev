@@ -58,7 +58,8 @@ pub(super) enum Step<'a, 'vir> {
     /// The new names of renamed nodes hold what the old names held.
     Rename(&'a [NodeReplacement<'vir>]),
     /// Folds `base` from its `children` or unfolds it into them; with a
-    /// `coercion`, `base` is its result, and the coercion is undone first.
+    /// `coercion`, `base` is its result, whose predicates are the operand's
+    /// once the coercion is undone.
     Node {
         base: NodeLp<'vir>,
         children: Vec<Child<'vir>>,
@@ -70,7 +71,8 @@ pub(super) enum Step<'a, 'vir> {
         from: NodeLp<'vir>,
         to: NodeLp<'vir>,
     },
-    /// Undoes the `&mut` unsizing coercion `result = operand as _`.
+    /// Undoes the `&mut` unsizing coercion `result = operand as _`, when the
+    /// edge between the references' own lifetimes is removed.
     UndoUnsize {
         operand: MaybeLabelledPlace<'vir>,
         result: MaybeLabelledPlace<'vir>,
@@ -692,8 +694,14 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 base,
                 children,
                 fold_or_unfold,
-                ..
-            } => self.node_effects(*base, children, *fold_or_unfold)?,
+                coercion,
+            } => {
+                let mut effects = self.node_effects(*base, children, *fold_or_unfold)?;
+                if coercion.is_some() {
+                    effects.requires.push(Resource::Uncast(base.base().place()));
+                }
+                effects
+            }
             Step::Move { from, to } => self.move_effects(*from, *to)?,
             Step::GiveBack {
                 assigned,
@@ -718,7 +726,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 for_storage_dead,
             } => weaken_effects(*place, *for_storage_dead),
             Step::Repack(repack_op) => self.repack_effects(repack_op),
-            Step::UndoUnsize { .. } | Step::Loop { .. } | Step::Comment(_) => Effects::default(),
+            Step::UndoUnsize { result, .. } => Effects {
+                produces: vec![Resource::Uncast(result.place())],
+                ..Effects::default()
+            },
+            Step::Loop { .. } | Step::Comment(_) => Effects::default(),
         })
     }
 
@@ -786,18 +798,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     children,
                     fold_or_unfold,
                     coercion,
-                } => {
-                    if let Some((operand, cast)) = *coercion {
-                        self.undo_unsize_once(operand, base.base(), cast, label)?;
-                    }
-                    self.fold_or_unfold_node_as(*base, children, *fold_or_unfold, *coercion)?
-                }
+                } => self.fold_or_unfold_node_as(*base, children, *fold_or_unfold, *coercion)?,
                 Step::Move { .. } => {}
-                Step::UndoUnsize {
-                    operand,
-                    result,
-                    cast,
-                } => self.undo_unsize_once(*operand, *result, *cast, label)?,
+                Step::UndoUnsize { operand, cast, .. } => {
+                    self.undo_unsize(*operand, *cast, label)?
+                }
                 Step::GiveBack { assigned, held, .. } => {
                     self.emit_give_back(*assigned, *held, footprint.is_some(), label)?
                 }
