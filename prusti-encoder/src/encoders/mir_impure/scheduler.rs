@@ -22,7 +22,9 @@ use pcg::{
     coupling::PcgCoupledEdgeKind,
     free_pcs::RepackOp,
     pcg::{CapabilityKind, PcgNode},
-    utils::{CompilerCtxt, Place, display::DisplayWithCtxt, maybe_old::MaybeLabelledPlace},
+    utils::{
+        CompilerCtxt, HasPlace, Place, display::DisplayWithCtxt, maybe_old::MaybeLabelledPlace,
+    },
 };
 use prusti_rustc_interface::middle::mir;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -484,8 +486,15 @@ fn merge_shared<'a, 'vir>(
                 ..
             }) = merged[first].step_mut()
             {
+                // A part of the node's place has one predicate per lifetime,
+                // which the merged units may name with different labels: a
+                // unit after a rename derives the parts from the node's new
+                // name, though the rename does not list them.
                 for child in children {
-                    if !first_children.iter().any(|known| known.node == child.node) {
+                    if !first_children.iter().any(|known| {
+                        known.node.base().place() == child.node.base().place()
+                            && known.node.region_idx() == child.node.region_idx()
+                    }) {
                         first_children.push(child);
                     }
                 }
