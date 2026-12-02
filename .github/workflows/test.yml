@@ -7,7 +7,7 @@ on:
   # Not filtered by path: a required check whose workflow is skipped never reports, which
   # blocks the pull request.
   pull_request:
-    branches: [main, indirect-predicates-mir-adts]
+    branches: [main, indirect-predicates-mir-adts, edge-permission-semantics]
   # The merge queue requires `can-merge` on the queued changes as well.
   merge_group:
 
