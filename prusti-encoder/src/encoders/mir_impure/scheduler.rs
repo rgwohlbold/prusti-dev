@@ -797,6 +797,17 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     // value too (see `pcs_handle_edge_conditionless`), once the
                     // removal of the aggregate edge, if in the phase, gives it
                     // its predicate.
+                    // Unfolding a current reference reads its place, which a
+                    // weaken of it must not exhale first.
+                    if let MaybeLabelledPlace::Current(_) = assigned
+                        && !matches!(
+                            edge.blocked_by_nodes(self.pcg_ctxt()).next(),
+                            Some(PcgNode::LifetimeProjection(node))
+                                if matches!(node.label(), Some(LifetimeProjectionLabel::Location(_)))
+                        )
+                    {
+                        effects.requires.push(Resource::Place(assigned));
+                    }
                     self.borrow_holder(edge, true)
                 };
                 if let Some(reference) = reference {
