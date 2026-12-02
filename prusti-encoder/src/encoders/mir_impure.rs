@@ -2568,22 +2568,25 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         if data.get_structlike().is_none() && data.get_enumlike().is_none() {
             return Ok(());
         }
-        // In a package, the state outside it may hold a labelled place's
-        // predicates folded into another node's, so the place is read where
-        // it was last current.
-        let place_state = match base.base() {
-            MaybeLabelledPlace::Labelled(labelled) if self.package_label.is_some() => {
-                let label = BodyLabel::Snapshot(labelled.at());
-                self.pcg_state_of(label).map(|pcg| LabelledPcg {
-                    pcg,
-                    label: Some(label),
-                })
+        // In a package, the state outside it may hold the predicates of a
+        // labelled place's latest projection folded into another node's, e.g.
+        // `*x` into `x` once `x` was put back together. The value is then read
+        // at the place's label, where it was last held by its own.
+        let value = match base.base() {
+            MaybeLabelledPlace::Labelled(labelled)
+                if self.package_label.is_some() && base.label().is_none() =>
+            {
+                let value = self.place_value_in(
+                    base.base(),
+                    &state.pcg,
+                    state.label.map(BodyLabel::snapshot_location),
+                )?;
+                let label = self.vir_label(BodyLabel::Snapshot(labelled.at()));
+                self.vcx.maybe_apply_label(value, Some(label))
             }
-            _ => None,
-        };
-        let value = self
-            .value_in(base.base(), place_state.as_ref().unwrap_or(state))?
-            .downcast_ty();
+            _ => self.value_in(base.base(), state)?,
+        }
+        .downcast_ty();
         let keys_of_base = keys.iter().map(|&(p, _)| p).collect::<Vec<_>>();
         // The variant is that of the shallow snapshot, which, unlike the
         // value, does not read the predicates of `base`, e.g. while they are
