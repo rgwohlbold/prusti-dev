@@ -539,11 +539,29 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .filter(|node| node.label() == Some(LifetimeProjectionLabel::Future))
             .map(|node| (node.base(), node.region_idx()))
             .collect();
-        available.leaves = graph
-            .frozen_graph()
-            .leaf_nodes(ctxt)
-            .into_iter()
-            .filter_map(|node| lifetime_projection(node.into()))
+        // A node holds its predicates unless an edge passes them on. A
+        // borrower's edge into its lender's future node does so only once the
+        // future node becomes current.
+        let passed_on = graph
+            .edges()
+            .filter(|edge| match edge.kind() {
+                BorrowPcgEdgeKind::BorrowFlow(flow) => {
+                    !(flow.kind().is_future_from_borrow()
+                        && flow.short().label() == Some(LifetimeProjectionLabel::Future))
+                }
+                _ => true,
+            })
+            .flat_map(|edge| edge.blocked_nodes(ctxt).collect::<Vec<_>>())
+            .filter_map(|node| match node {
+                PcgNode::LifetimeProjection(node) => local_node(node),
+                PcgNode::Place(_) => None,
+            })
+            .collect::<FxHashSet<_>>();
+        available.leaves = available
+            .in_graph
+            .iter()
+            .copied()
+            .filter(|node| !passed_on.contains(node))
             .collect();
         available.wands = graph
             .edges()

@@ -693,6 +693,59 @@ fn redirected_edges<'vir>(actions: &[&PcgAction<'vir>]) -> Redirected<'vir> {
             }
         }
     }
+    // The flow edges with a node reached through `*r`, redirected to the
+    // node of `x` once the borrow `r = &mut x` expires: what moved into
+    // `*r`'s node is in `x`'s already, by the take of `r`'s lender.
+    let mut redirected_flows = FxHashSet::default();
+    for expired in borrows(true) {
+        if !expired.is_mut() || expired.holder().is_some() {
+            continue;
+        }
+        let MaybeLabelledPlace::Current(lender) = expired.blocked_place() else {
+            continue;
+        };
+        let reference = expired.assigned_ref().place();
+        // Whether `to` is `from` with a node reached through `*r` replaced by
+        // `x`'s.
+        let rebased = |from: NodeLp<'vir>, to: NodeLp<'vir>| {
+            let (from_place, to_place) = (from.base().place(), to.base().place());
+            let len = reference.projection.len();
+            from_place.local == reference.local
+                && from_place.projection.len() > len
+                && from_place.projection[..len] == reference.projection[..]
+                && from_place.projection[len] == mir::ProjectionElem::Deref
+                && to.base() == MaybeLabelledPlace::Current(to_place)
+                && to_place.local == lender.local
+                && to_place.projection[..]
+                    == [lender.projection, &from_place.projection[len + 1..]].concat()[..]
+                && to.region_idx() == from.region_idx()
+                && to.label() == from.label()
+        };
+        let same_or_rebased =
+            |from: NodeLp<'vir>, to: NodeLp<'vir>| from == to || rebased(from, to);
+        for removed in edges(true) {
+            let BorrowPcgEdgeKind::BorrowFlow(removed_flow) = removed else {
+                continue;
+            };
+            let Some(removed_long) = local_node(removed_flow.long()) else {
+                continue;
+            };
+            let added = edges(false).find(|added| {
+                let BorrowPcgEdgeKind::BorrowFlow(added_flow) = added else {
+                    return false;
+                };
+                added_flow.kind() == removed_flow.kind()
+                    && *added != removed
+                    && local_node(added_flow.long())
+                        .is_some_and(|added_long| same_or_rebased(removed_long, added_long))
+                    && same_or_rebased(removed_flow.short(), added_flow.short())
+            });
+            if let Some(added) = added {
+                removed_edges.insert(removed.clone());
+                redirected_flows.insert(added.clone());
+            }
+        }
+    }
     // An aggregate edge added in place of a removed one, without the sources
     // whose borrows were redirected.
     let added_edges = edges(false)
@@ -708,6 +761,7 @@ fn redirected_edges<'vir>(actions: &[&PcgAction<'vir>]) -> Redirected<'vir> {
             })
         })
         .cloned()
+        .chain(redirected_flows)
         .collect();
     (removed_edges, added_edges)
 }
