@@ -168,12 +168,18 @@ impl FoldOrUnfold {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LocationLabelPrefix {
     BeforeRefReassignment,
+    /// Right before a method call.
+    CallPre,
+    /// Right after a method call.
+    CallPost,
 }
 
 impl LocationLabelPrefix {
     pub(crate) fn to_str(self) -> &'static str {
         match self {
             LocationLabelPrefix::BeforeRefReassignment => "before_ref_reassignment",
+            LocationLabelPrefix::CallPre => "call_pre",
+            LocationLabelPrefix::CallPost => "call_post",
         }
     }
 }
@@ -246,11 +252,6 @@ where
 
     pub tmp_ctr: usize,
     pub label_ctr: usize,
-    pub call_labels: FxHashMap<mir::BasicBlock, (&'vir str, &'vir str)>,
-    /// Blocks whose call terminator created no wand to apply on expiry: it was
-    /// not encoded as an impure method call (intrinsics, `prusti_contracts`
-    /// builtins).
-    pub wandless_calls: FxHashSet<mir::BasicBlock>,
     pub from_to_vars: FromToVars<'vir>,
 
     // for the current basic block
@@ -327,6 +328,13 @@ impl BodyLabel {
 pub(crate) struct LabelledPcg<'a, 'vir> {
     pcg: Pcg<'a, 'vir>,
     label: Option<BodyLabel>,
+}
+
+/// What a call that is encoded as an expression calls (see
+/// `ImpureEncVisitor::pure_callee`).
+enum PureCallee {
+    Intrinsic(RustcIntrinsic),
+    Builtin(PrustiBuiltin),
 }
 
 /// How a PCG state holds the contents of a place (see
@@ -3534,6 +3542,47 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         loop_pres.iter().map(|l| format!("_pre{l}")).collect()
     }
 
+    /// The labels before and after the call that ends `block`, in the copy
+    /// of the block encoded with the pre-loop prefixes `loop_pres`.
+    fn call_labels(&self, block: mir::BasicBlock, loop_pres: &[usize]) -> (&'vir str, &'vir str) {
+        let location = self.body.terminator_loc(block);
+        (
+            self.location_label(LocationLabelPrefix::CallPre, location, loop_pres),
+            self.location_label(LocationLabelPrefix::CallPost, location, loop_pres),
+        )
+    }
+
+    /// The callee of a call to `func_def_id` with generic arguments
+    /// `caller_substs` that is encoded as an expression rather than a method
+    /// call (see `pure_call_result`); such a call has no wands.
+    fn pure_callee(
+        &self,
+        func_def_id: DefId,
+        caller_substs: ty::GenericArgsRef<'vir>,
+    ) -> Option<PureCallee> {
+        let intrinsic = self.vcx.tcx().intrinsic(func_def_id);
+        match intrinsic.and_then(RustcIntrinsic::from_intrinsic) {
+            Some(intrinsic) => Some(PureCallee::Intrinsic(intrinsic)),
+            None => {
+                PrustiBuiltin::new(func_def_id, self.gargs(caller_substs)).map(PureCallee::Builtin)
+            }
+        }
+    }
+
+    /// Whether the call that ends `block` has wands: it is encoded as a
+    /// method call.
+    pub(crate) fn call_has_wands(&self, block: mir::BasicBlock) -> bool {
+        let Some(mir::TerminatorKind::Call { func, .. }) = self.body[block]
+            .terminator
+            .as_ref()
+            .map(|terminator| &terminator.kind)
+        else {
+            return false;
+        };
+        let (func_def_id, caller_substs) = self.get_call_data(func);
+        self.pure_callee(func_def_id, caller_substs).is_none()
+    }
+
     pub(crate) fn location_label(
         &self,
         prefix: LocationLabelPrefix,
@@ -3581,10 +3630,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         /// A work-queue item, min-ordered by the block's reverse-postorder
         /// index (ties broken by insertion order): every non-back-edge
         /// predecessor of a block is then encoded before the block itself,
-        /// in particular both branches before their join. The borrow-expiry
-        /// handling relies on this: a call's `call_labels`/`wandless_calls`
-        /// entry must exist by the time an expiring borrow references the
-        /// call's block. `heads_hit` is payload, not part of the order.
+        /// in particular both branches before their join. `heads_hit` is
+        /// payload, not part of the order.
         struct WorkItem {
             rpo_idx: usize,
             seq: usize,
@@ -4379,7 +4426,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 self.vcx.with_span(span, |vcx| {
                     let pure = self.pure_call_result(func_def_id, caller_substs, args, span)?;
                     if let Some(pure) = pure {
-                        self.wandless_calls.insert(self.current_block.unwrap());
                         let return_ty = destination.ty(self.local_decls, self.vcx.tcx()).ty;
                         let return_ty_use = self.ty_use_impure(return_ty);
                         let assign_stmt = return_ty_use.apply_method_assign(self.vcx, dest, pure);
@@ -4418,7 +4464,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 
                         let call = func_out.call(method_in, dest);
 
-                        let label_pre = self.new_label("pre");
+                        let (label_pre, label_post) = self
+                            .call_labels(location.block, self.current_block_pres.as_ref().unwrap());
+                        self.stmt(vcx.mk_label_stmt(label_pre));
                         vcx.handle_error(
                             "call.precondition:assertion.false",
                             move |reason_span_opt| {
@@ -4433,9 +4481,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                             },
                         );
                         self.stmts(call);
-                        let label_post = self.new_label("post");
-                        self.call_labels
-                            .insert(location.block, (label_pre, label_post));
+                        self.stmt(vcx.mk_label_stmt(label_post));
 
                         if let Some((wands, arg_snaps, call_ctx)) = adjust {
                             // The postcondition gives back the arguments'
@@ -4561,13 +4607,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         args: &[Spanned<mir::Operand<'vir>>],
         span: Span,
     ) -> EncodeResult<'vir, Option<vir::ExprSnap<'vir>>, E> {
+        let callee = self.pure_callee(func_def_id, caller_substs);
         // The bodiless `ptr_metadata` intrinsic is only lowered to
         // `UnOp::PtrMetadata` in optimized MIR; do the lowering here.
-        let intrinsic = self.vcx.tcx().intrinsic(func_def_id);
-        let intrinsic = intrinsic.and_then(RustcIntrinsic::from_intrinsic);
-        Ok(if let Some(intrinsic) = intrinsic {
+        Ok(if let Some(PureCallee::Intrinsic(intrinsic)) = callee {
             Some(self.encode_intrinsic(intrinsic, caller_substs, args, &None)?)
-        } else if let Some(builtin) = PrustiBuiltin::new(func_def_id, self.gargs(caller_substs)) {
+        } else if let Some(PureCallee::Builtin(builtin)) = callee {
             // A `prusti_contracts` builtin used in executable code
             // (e.g. `Int::from(2) + Int::from(3)`): encode it with
             // the shared operand-based encoding and assign the

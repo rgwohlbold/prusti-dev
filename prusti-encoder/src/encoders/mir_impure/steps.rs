@@ -608,7 +608,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             ))) => {
                 let call = call_edge.metadata();
                 let block = call.location().block;
-                if edge_action.is_remove() && !self.wandless_calls.contains(&block) {
+                if edge_action.is_remove() && self.call_has_wands(block) {
                     steps.push(Step::ApplyWands {
                         block,
                         // TODO: closures
@@ -1212,7 +1212,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     .map(|operand| self.encode_operand_snap_immediate(&operand.node)),
             )
             .collect::<EncodeResult<'vir, Vec<_>, E>>()?;
-        let (label_pre, label_post) = self.call_labels[&block];
+        let (label_pre, label_post) = self.call_labels(block, &self.labelled_block_pres(block));
         let call_ctx = self.gargs(caller_substs);
         let vcx = self.vcx;
         let result = vcx.mk_local_labelled_old_expr(dest_snap, label_post);
