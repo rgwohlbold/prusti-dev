@@ -8,6 +8,7 @@ struct Pair<'a> {
 }
 
 #[ensures(*result == old(*x))]
+#[after_expiry(*x == before_expiry(*result))]
 fn id_mut<'a>(x: &'a mut i32) -> &'a mut i32 {
     x
 }
