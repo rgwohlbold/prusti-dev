@@ -358,8 +358,6 @@ impl TaskEncoder for MethodEnc {
 
                     tmp_ctr: 0,
                     label_ctr: 0,
-                    call_labels: Default::default(),
-                    wandless_calls: Default::default(),
                     from_to_vars: Default::default(),
 
                     current_block: None,
@@ -370,10 +368,8 @@ impl TaskEncoder for MethodEnc {
 
                     current_stmts: None,
                     current_terminator: None,
-                    indirect_predicate_state: Default::default(),
                     package_label: None,
                     phase: PhaseState::default(),
-                    undone_coercions: Default::default(),
                     encoded_blocks,
                 };
                 // if we encountered an error/cycle during encoding, we don't

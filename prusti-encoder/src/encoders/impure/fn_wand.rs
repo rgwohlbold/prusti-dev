@@ -67,10 +67,8 @@ impl<'vir, E: TaskEncoder> ImpureEncVisitor<'vir, '_, E> {
         let args = PledgeExpr::pledge_args(result, args);
         // Each package starts from the state at the end of the body, not
         // from where the previous package's script left it.
-        let nodes_at_end = self.indirect_predicate_state.current.clone();
-
         for wand_data in self.wands.viper_wands() {
-            self.indirect_predicate_state.current = nodes_at_end.clone();
+            self.phase.created.clear();
             let Some(wand) = self.wands.mk_wand(
                 &wand_data,
                 args,

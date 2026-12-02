@@ -2,7 +2,7 @@
 //!
 //! Each action is planned once, in the PCG's order, into steps that generate
 //! no code yet (`plan_action`). Each kind of step has an effects function,
-//! which the scheduler orders actions by, and an emit function. Steps are
+//! which the scheduler orders the steps by, and an emit function. Steps are
 //! emitted in the scheduled order; predicate keys are read only then.
 
 use pcg::{
@@ -42,8 +42,8 @@ use task_encoder::{EncodeFullError, TaskEncoder};
 use vir::CastType;
 
 use super::{
-    Child, Coercion, EdgeAction, FoldOrUnfold, Footprint, ImpureEncVisitor, NodeFolds, NodeLp,
-    Part, PlaceRead, ReturnedBy, aggregated_into, local_node,
+    Child, Coercion, EdgeAction, FoldOrUnfold, Footprint, ImpureEncVisitor, NodeLp, Part,
+    PlaceRead, ReturnedBy, aggregated_into, local_node,
     scheduler::{Effects, Held, Renames, Resource, renamed_nodes},
 };
 use crate::encoders::{
@@ -57,12 +57,17 @@ use crate::encoders::{
 pub(super) enum Step<'a, 'vir> {
     /// The new names of renamed nodes hold what the old names held.
     Rename(&'a [NodeReplacement<'vir>]),
-    /// Folds `base` from its `children` or unfolds it into them.
+    /// Folds `base` from its `children` or unfolds it into them; with a
+    /// `coercion`, `base` is its result, whose predicates are the operand's
+    /// once the coercion is undone. An unfold `if_held`, of a holder on the
+    /// way to a borrow's reference, is dropped if `base`'s predicates are not
+    /// held before it: its parts hold them (see `drop_unheld_unfolds`).
     Node {
         base: NodeLp<'vir>,
         children: Vec<Child<'vir>>,
         fold_or_unfold: FoldOrUnfold,
         coercion: Option<Coercion<'vir>>,
+        if_held: bool,
     },
     /// `to` takes `from`'s predicates as they are; emits nothing.
     Move {
@@ -75,7 +80,8 @@ pub(super) enum Step<'a, 'vir> {
         from: NodeLp<'vir>,
         to: NodeLp<'vir>,
     },
-    /// Undoes the `&mut` unsizing coercion `result = operand as _`.
+    /// Undoes the `&mut` unsizing coercion `result = operand as _`, when the
+    /// edge between the references' own lifetimes is removed.
     UndoUnsize {
         operand: MaybeLabelledPlace<'vir>,
         result: MaybeLabelledPlace<'vir>,
@@ -138,17 +144,6 @@ pub(super) struct PlanningCtxt<'vir> {
     pub(super) renames: Renames<'vir>,
     /// The future nodes the phase makes current, with their current names.
     pub(super) currents: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
-    /// The targets that the phase's aggregate edge removals unfold.
-    pub(super) unfolded_aggregates: FxHashSet<NodeLp<'vir>>,
-    /// For each node between a holder and a reference whose borrow the phase
-    /// removes: the first such removal, which unfolds it, and its parts
-    /// toward all those references (see `holder_unfolds`).
-    pub(super) holder_unfolds: FxHashMap<NodeLp<'vir>, (BorrowPcgEdgeKind<'vir>, Vec<Child<'vir>>)>,
-    /// The resources held before the action being planned, in the PCG's order.
-    pub(super) held: Held<'vir>,
-    /// The calls whose wands are applied already (by the first removal of one
-    /// of their edges).
-    pub(super) applied_calls: Vec<mir::BasicBlock>,
 }
 
 impl<'vir> PlanningCtxt<'vir> {
@@ -179,14 +174,6 @@ impl<'vir> PlanningCtxt<'vir> {
             .copied()
             .unwrap_or(borrower)
     }
-
-    /// Whether the phase's removal of an aggregate edge into `node` (or into
-    /// the node an earlier action renamed to it) unfolds it.
-    pub(super) fn aggregate_removal_unfolds(&self, node: NodeLp<'vir>) -> bool {
-        self.unfolded_aggregates
-            .iter()
-            .any(|target| *target == node || self.renames.get(target) == Some(&node))
-    }
 }
 
 impl<'vir> Step<'_, 'vir> {
@@ -196,12 +183,13 @@ impl<'vir> Step<'_, 'vir> {
             children,
             fold_or_unfold,
             coercion: None,
+            if_held: false,
         }
     }
 }
 
 impl<'a, 'vir> Plan<'a, 'vir> {
-    fn unguarded(steps: Vec<Step<'a, 'vir>>) -> Self {
+    pub(super) fn unguarded(steps: Vec<Step<'a, 'vir>>) -> Self {
         Self { guard: None, steps }
     }
 }
@@ -222,16 +210,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 self.plan_renames(cx, renamed, &mut steps)?;
                 Plan::unguarded(steps)
             }
-            PcgAction::Borrow(action) => {
-                self.plan_borrow_action(cx, action, after, edge_to_loop)?
-            }
+            PcgAction::Borrow(action) => self.plan_borrow_action(action, after, edge_to_loop)?,
             PcgAction::Owned(action) => Plan::unguarded(self.plan_repack(action.kind())?),
         })
     }
 
     fn plan_borrow_action<'a>(
         &mut self,
-        cx: &mut PlanningCtxt<'vir>,
         action: &'a BorrowPcgAction<'vir>,
         after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
@@ -246,7 +231,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             } => {}
             BorrowPcgActionKind::RemoveEdge { edge, .. } => {
                 return self.plan_edge(
-                    cx,
                     edge,
                     EdgeAction::Remove(PermissionSemantics::Return),
                     Some(after),
@@ -254,7 +238,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 );
             }
             BorrowPcgActionKind::AddEdge { edge } => {
-                return self.plan_edge(cx, edge, EdgeAction::Add, Some(after), edge_to_loop);
+                return self.plan_edge(edge, EdgeAction::Add, Some(after), edge_to_loop);
             }
             BorrowPcgActionKind::Weaken(weaken)
                 if matches!(
@@ -294,7 +278,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 from.label() == Some(LifetimeProjectionLabel::Future) && to.label().is_none()
             })
             .collect::<Vec<_>>();
-        self.plan_fold_from_parts(cx, &made_current, steps)?;
+        self.plan_fold_from_parts(cx, &made_current, steps);
         for (from, to) in made_current {
             self.plan_take_from_borrowers(cx, from, to, steps)?;
         }
@@ -308,26 +292,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         cx: &PlanningCtxt<'vir>,
         made_current: &[(NodeLp<'vir>, NodeLp<'vir>)],
         steps: &mut Vec<Step<'_, 'vir>>,
-    ) -> EncodeResult<'vir, (), E> {
-        let mut folds: Vec<(Place<'vir>, NodeFolds<'vir>)> = Vec::new();
+    ) {
         for &(from, to) in made_current {
             let children = self.expansion_parts_of_future(cx, from, to);
-            if children.is_empty() {
-                continue;
-            }
-            let place = to.base().place();
-            match folds.iter_mut().find(|(p, _)| *p == place) {
-                Some((_, place_folds)) => place_folds.push((to, children)),
-                None => folds.push((place, vec![(to, children)])),
+            if !children.is_empty() {
+                steps.push(Step::node(to, children, FoldOrUnfold::Fold));
             }
         }
-        let ctxt = self.pcg_ctxt();
-        for (place, place_folds) in folds {
-            for (base, children) in self.outermost_first(place.ty(ctxt).ty, place_folds)? {
-                steps.push(Step::node(base, children, FoldOrUnfold::Fold));
-            }
-        }
-        Ok(())
     }
 
     /// Gives the future node `node`, made current as `current`, what the
@@ -359,13 +330,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 node: current,
                 part: Part::Referent,
             };
-            if let Some((operand, cast)) = coercion {
-                steps.push(Step::UndoUnsize {
-                    operand,
-                    result: borrower.base(),
-                    cast,
-                });
-            }
             let ty = borrower.base().place().ty(self.pcg_ctxt()).ty;
             if !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut))
                 && self.plan_hand_back_through_parts(cx, borrower, lender, steps)
@@ -377,6 +341,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 children: vec![lender],
                 fold_or_unfold: FoldOrUnfold::Unfold,
                 coercion,
+                if_held: false,
             });
         }
         Ok(())
@@ -395,14 +360,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let Some(aggregate) = self.holder_aggregate(cx, holder) else {
             return false;
         };
-        // Unless the phase's removal of the aggregate edge unfolds it.
-        if !cx.aggregate_removal_unfolds(holder) {
-            steps.push(Step::node(
-                holder,
-                self.aggregate_operand_nodes(&aggregate, holder),
-                FoldOrUnfold::Unfold,
-            ));
-        }
+        steps.push(Step::node(
+            holder,
+            self.aggregate_operand_nodes(&aggregate, holder),
+            FoldOrUnfold::Unfold,
+        ));
         for part in self.aggregate_parts(&aggregate, holder) {
             let ty = part.node.base().place().ty(self.pcg_ctxt()).ty;
             if matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut)) {
@@ -465,7 +427,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// `after` is `None` in an unblock graph.
     pub(super) fn plan_edge<'a>(
         &mut self,
-        cx: &mut PlanningCtxt<'vir>,
         edge: &'a BorrowPcgEdge<'vir>,
         edge_action: EdgeAction,
         after: Option<&BorrowsGraph<'vir>>,
@@ -487,18 +448,22 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 }
                 let holder = self.borrow_holder(edge, borrow.holder().is_some());
                 let reference = match holder {
-                    // Unfold the holder down to the reference first, along
-                    // the path in the holder's version, whose label it has.
+                    // Unfold the holder down to the reference first, as the
+                    // PCG names it. A node whose parts hold its predicates is
+                    // not unfolded, and the phase's unfolds of a node are
+                    // merged (see `drop_unheld_unfolds` and `merge_shared`).
                     Some(holder) => {
-                        let path_to = borrow.assigned_ref();
-                        for (base, children) in
-                            self.holder_unfolds(cx, edge.kind(), holder, path_to)?
-                        {
-                            steps.push(Step::node(base, children, FoldOrUnfold::Unfold));
+                        let path = self.holder_path(holder, borrow.assigned_ref());
+                        for &(node, child) in &path {
+                            steps.push(Step::Node {
+                                base: node,
+                                children: vec![child],
+                                fold_or_unfold: FoldOrUnfold::Unfold,
+                                coercion: None,
+                                if_held: true,
+                            });
                         }
-                        self.holder_path(holder, path_to)
-                            .last()
-                            .map(|(_, child)| child.node)
+                        path.last().map(|(_, child)| child.node)
                     }
                     None => self.borrow_holder(edge, true),
                 };
@@ -664,18 +629,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     fold_or_unfold: FoldOrUnfold::for_action(edge_action),
                 });
             }
-            // The first removal of a call's edges applies all its wands (Viper
-            // has no hyperwands). TODO: apply only the edge's wand.
+            // Removing a call's edge applies all its wands (Viper has no
+            // hyperwands), so the applications of a call's edges are merged
+            // into one (see `merge_shared`). TODO: apply only the edge's wand.
             BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(FunctionCallOrLoop::FunctionCall(
                 call_edge,
             ))) => {
                 let call = call_edge.metadata();
                 let block = call.location().block;
-                if edge_action.is_remove()
-                    && !cx.applied_calls.contains(&block)
-                    && !self.wandless_calls.contains(&block)
-                {
-                    cx.applied_calls.push(block);
+                if edge_action.is_remove() && self.call_has_wands(block) {
                     steps.push(Step::ApplyWands {
                         block,
                         // TODO: closures
@@ -748,58 +710,59 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         Ok(steps)
     }
 
-    /// The effects of `plan`'s steps in order. `held`: what is held before it
-    /// in the PCG's order.
-    pub(super) fn plan_effects(
+    /// The effects of `step`. `held`: what is held before it in the PCG's
+    /// order.
+    pub(super) fn step_effects(
         &mut self,
-        plan: &Plan<'_, 'vir>,
-        held: &Held<'vir>,
+        step: &Step<'_, 'vir>,
+        held: &Held<'_, 'vir>,
     ) -> EncodeResult<'vir, Effects<Resource<'vir>>, E> {
-        let mut effects = Effects::default();
-        for step in &plan.steps {
-            let step_effects = match step {
-                Step::Rename(renamed) => self.rename_effects(renamed, held)?,
-                Step::Node {
-                    base,
-                    children,
-                    fold_or_unfold,
-                    ..
-                } => self.node_effects(*base, children, *fold_or_unfold)?,
-                Step::Move { from, to } => self.move_effects(*from, *to)?,
-                Step::Return { from, to } => self.return_effects(*from, *to)?,
-                Step::GiveBack {
-                    assigned,
-                    held,
-                    reference,
-                    lent,
-                } => self.give_back_effects(*assigned, *held, *reference, *lent)?,
-                Step::Deref {
-                    edge,
-                    deref,
-                    fold_or_unfold,
-                } => self.deref_effects(edge, deref, *fold_or_unfold)?,
-                Step::Expand {
-                    expansion,
-                    base,
-                    fold_or_unfold,
-                    ..
-                } => expand_effects(expansion, *base, *fold_or_unfold),
-                Step::ApplyWands { block, .. } => Effects {
-                    consumes: vec![Resource::Wand(*block)],
-                    ..Effects::default()
-                },
-                Step::Weaken {
-                    place,
-                    for_storage_dead,
-                } => weaken_effects(*place, *for_storage_dead),
-                Step::Repack(repack_op) => self.repack_effects(repack_op),
-                Step::UndoUnsize { .. } | Step::Loop { .. } | Step::Comment(_) => {
-                    Effects::default()
+        Ok(match step {
+            Step::Rename(renamed) => self.rename_effects(renamed, held)?,
+            Step::Node {
+                base,
+                children,
+                fold_or_unfold,
+                coercion,
+                ..
+            } => {
+                let mut effects = self.node_effects(*base, children, *fold_or_unfold)?;
+                if coercion.is_some() {
+                    effects.requires.push(Resource::Uncast(base.base().place()));
                 }
-            };
-            effects.then(step_effects);
-        }
-        Ok(effects)
+                effects
+            }
+            Step::Move { from, to } => self.move_effects(*from, *to)?,
+            Step::Return { from, to } => self.return_effects(*from, *to)?,
+            Step::GiveBack {
+                assigned,
+                held,
+                reference,
+                lent,
+            } => self.give_back_effects(*assigned, *held, *reference, *lent)?,
+            Step::Deref {
+                edge,
+                deref,
+                fold_or_unfold,
+            } => self.deref_effects(edge, deref, *fold_or_unfold)?,
+            Step::Expand {
+                expansion,
+                base,
+                fold_or_unfold,
+                ..
+            } => expand_effects(expansion, *base, *fold_or_unfold),
+            Step::ApplyWands { block, .. } => self.apply_wands_effects(*block)?,
+            Step::Weaken {
+                place,
+                for_storage_dead,
+            } => weaken_effects(*place, *for_storage_dead),
+            Step::Repack(repack_op) => self.repack_effects(repack_op),
+            Step::UndoUnsize { result, .. } => Effects {
+                produces: vec![Resource::Uncast(result.place())],
+                ..Effects::default()
+            },
+            Step::Loop { .. } | Step::Comment(_) => Effects::default(),
+        })
     }
 
     /// Emits `plan`'s steps under its guard's condition, which also guards
@@ -860,19 +823,18 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let label = footprint.as_ref().map(|footprint| footprint.label);
         for step in steps {
             match step {
-                Step::Rename(renamed) => self.indirect_predicate_state.current.rename(renamed),
+                Step::Rename(renamed) => self.rename_created(renamed),
                 Step::Node {
                     base,
                     children,
                     fold_or_unfold,
                     coercion,
+                    ..
                 } => self.fold_or_unfold_node_as(*base, children, *fold_or_unfold, *coercion)?,
                 Step::Move { .. } | Step::Return { .. } => {}
-                Step::UndoUnsize {
-                    operand,
-                    result,
-                    cast,
-                } => self.undo_unsize_once(*operand, *result, *cast, label)?,
+                Step::UndoUnsize { operand, cast, .. } => {
+                    self.undo_unsize(*operand, *cast, label)?
+                }
                 Step::GiveBack { assigned, held, .. } => {
                     self.emit_give_back(*assigned, *held, footprint.is_some(), label)?
                 }
@@ -927,6 +889,21 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
         }
         Ok(())
+    }
+
+    /// The new names of renamed nodes are created where the old names were.
+    fn rename_created(&mut self, renamed: &[NodeReplacement<'vir>]) {
+        let moved = renamed
+            .iter()
+            .filter_map(|replacement| match (replacement.from(), replacement.to()) {
+                (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) => {
+                    let (from, to) = (local_node(from)?, local_node(to)?);
+                    Some((to, self.phase.created.remove(&from)?))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        self.phase.created.extend(moved);
     }
 
     /// Folding a current node also requires the enclosing positions'
@@ -1026,6 +1003,18 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .collect())
     }
 
+    /// `node`'s predicates at all its positions.
+    fn all_positions(&mut self, node: NodeLp<'vir>) -> EncodeResult<'vir, Vec<Resource<'vir>>, E> {
+        if node.label() == Some(LifetimeProjectionLabel::Future) || !self.holds_predicates(node) {
+            return Ok(Vec::new());
+        }
+        let (_, _, positions) = self.node_positions(node)?;
+        Ok(positions
+            .into_iter()
+            .map(|p| Resource::Ind(node, p))
+            .collect())
+    }
+
     /// Whether `node` has predicates: not behind a shared reference.
     fn holds_predicates(&self, node: NodeLp<'vir>) -> bool {
         let place = node.base().place();
@@ -1034,7 +1023,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     fn rename_effects(
         &mut self,
         renamed: &[NodeReplacement<'vir>],
-        held: &Held<'vir>,
+        held: &Held<'_, 'vir>,
     ) -> EncodeResult<'vir, Effects<Resource<'vir>>, E> {
         let mut effects = Effects::default();
         for replacement in renamed {
@@ -1061,6 +1050,20 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         Ok(effects)
     }
 
+    /// `to` takes `from`'s predicates, after the actions that use them, e.g.
+    /// the unfold of `from`'s reference, which gives them back.
+    fn return_effects(
+        &mut self,
+        from: NodeLp<'vir>,
+        to: NodeLp<'vir>,
+    ) -> EncodeResult<'vir, Effects<Resource<'vir>>, E> {
+        Ok(Effects {
+            relabels: self.top_level(from)?,
+            produces: self.top_level(to)?,
+            ..Effects::default()
+        })
+    }
+
     fn move_effects(
         &mut self,
         from: NodeLp<'vir>,
@@ -1075,20 +1078,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
         }
         Ok(effects)
-    }
-
-    /// `to` takes `from`'s predicates, after the actions that use them, e.g.
-    /// the unfold of `from`'s reference, which gives them back.
-    fn return_effects(
-        &mut self,
-        from: NodeLp<'vir>,
-        to: NodeLp<'vir>,
-    ) -> EncodeResult<'vir, Effects<Resource<'vir>>, E> {
-        Ok(Effects {
-            relabels: self.top_level(from)?,
-            produces: self.top_level(to)?,
-            ..Effects::default()
-        })
     }
 
     /// Unfolding a current reference that is not `held` reads its place,
@@ -1203,6 +1192,47 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         ))
     }
 
+    /// Applying the wands of the call in `block` gives back the predicates of
+    /// the nodes that the call's edges in the PCG state at the start of the
+    /// phase block.
+    fn apply_wands_effects(
+        &mut self,
+        block: mir::BasicBlock,
+    ) -> EncodeResult<'vir, Effects<Resource<'vir>>, E> {
+        let mut effects = Effects {
+            consumes: vec![Resource::Wand(block)],
+            ..Effects::default()
+        };
+        let Some((pcg, _)) = &self.phase.start else {
+            return Ok(effects);
+        };
+        let ctxt = self.pcg_ctxt();
+        let mut inputs = Vec::new();
+        for edge in pcg.borrow_pcg().graph().edges() {
+            let BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(FunctionCallOrLoop::FunctionCall(
+                call_edge,
+            ))) = edge.kind()
+            else {
+                continue;
+            };
+            if call_edge.metadata().location().block != block {
+                continue;
+            }
+            for node in edge.blocked_nodes(ctxt) {
+                if let PcgNode::LifetimeProjection(node) = node
+                    && let Some(node) = local_node(node)
+                    && !inputs.contains(&node)
+                {
+                    inputs.push(node);
+                }
+            }
+        }
+        for node in inputs {
+            effects.produces.extend(self.all_positions(node)?);
+        }
+        Ok(effects)
+    }
+
     /// Applies the wands of the call in `block`.
     fn emit_apply_wands(
         &mut self,
@@ -1231,7 +1261,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     .map(|operand| self.encode_operand_snap_immediate(&operand.node)),
             )
             .collect::<EncodeResult<'vir, Vec<_>, E>>()?;
-        let (label_pre, label_post) = self.call_labels[&block];
+        let (label_pre, label_post) = self.call_labels(block, &self.labelled_block_pres(block));
         let call_ctx = self.gargs(caller_substs);
         let vcx = self.vcx;
         let result = vcx.mk_local_labelled_old_expr(dest_snap, label_post);

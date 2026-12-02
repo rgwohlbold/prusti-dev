@@ -1,8 +1,8 @@
-//! The order in which the actions of a PCG phase are encoded.
+//! The order in which the steps of a PCG phase's actions are encoded.
 //!
-//! Each action declares the predicates it requires, consumes and produces
-//! (its `Effects`). `schedule` orders the actions so that every action comes
-//! after the actions that produce what it uses, keeping the PCG's order
+//! Each step declares the predicates it requires, consumes and produces (its
+//! `Effects`). `schedule` orders the steps so that every step comes after the
+//! steps that produce what it uses, keeping the PCG's order of their actions
 //! wherever the effects allow it.
 
 use std::{cmp::Reverse, collections::BinaryHeap, hash::Hash};
@@ -10,7 +10,8 @@ use std::{cmp::Reverse, collections::BinaryHeap, hash::Hash};
 use pcg::{
     action::PcgAction,
     borrow_pcg::{
-        action::{BorrowPcgActionKind, PermissionSemantics},
+        action::BorrowPcgActionKind,
+        borrow_pcg_edge::BorrowPcgEdge,
         edge::{
             abstraction::FunctionCallOrLoop, borrow_flow::BorrowFlowEdgeKind,
             kind::BorrowPcgEdgeKind,
@@ -18,18 +19,23 @@ use pcg::{
         edge_data::{EdgeData, NodeReplacement},
         graph::BorrowsGraph,
         region_projection::{LifetimeProjectionIdx, LifetimeProjectionLabel},
+        state::BorrowsState,
+        unblock_graph::BorrowPcgUnblockAction,
     },
     coupling::PcgCoupledEdgeKind,
     free_pcs::RepackOp,
     pcg::{CapabilityKind, PcgNode},
-    utils::{CompilerCtxt, Place, display::DisplayWithCtxt, maybe_old::MaybeLabelledPlace},
+    utils::{
+        CompilerCtxt, HasPlace, Place, display::DisplayWithCtxt, maybe_old::MaybeLabelledPlace,
+    },
 };
 use prusti_rustc_interface::middle::mir;
 use rustc_hash::{FxHashMap, FxHashSet};
 use task_encoder::{EncodeFullError, TaskEncoder};
 
 use super::{
-    BodyLabel, ImpureEncVisitor, NodeLp, StmtEffect, local_node,
+    BodyLabel, Child, EdgeAction, FoldOrUnfold, Footprint, ImpureEncVisitor, NodeLp, StmtEffect,
+    local_node,
     steps::{Plan, PlanningCtxt, Step},
 };
 use crate::encoders::{
@@ -60,12 +66,12 @@ impl<R> Default for Effects<R> {
     }
 }
 
-/// Why the actions of a phase cannot be ordered by their effects.
+/// Why the steps of a phase cannot be ordered by their effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScheduleError<R> {
-    /// The actions, by index, that wait for each other.
+    /// The steps, by index, that wait for each other.
     Cycle(Vec<usize>),
-    /// Two actions, by index, that can both run consume the same version of
+    /// Two steps, by index, that can both run consume the same version of
     /// `resource`.
     DoubleConsume {
         resource: R,
@@ -78,28 +84,29 @@ pub(crate) enum ScheduleError<R> {
 /// that the `k`-th producer of the resource in the PCG's order makes.
 type Version<R> = (R, usize);
 
-/// The order in which to encode the actions with the `effects`, given in the
-/// PCG's order, as indices into `effects`; `available` holds the resources
-/// held at the start of the phase, and `exclusive` says whether two actions,
-/// by index, never both run, e.g. those valid on different branches: they
-/// may consume the same version of a resource.
+/// The order in which to encode the steps with the `effects`, given in the
+/// order of their actions in the PCG and of the steps within an action, as
+/// indices into `effects`; `available` holds the resources held at the start
+/// of the phase, and `exclusive` says whether two steps, by index, never
+/// both run, e.g. those valid on different branches: they may consume the
+/// same version of a resource.
 ///
 /// A resource may stand for different values within a phase: a node can be
 /// renamed away and its name produced again. Each use is therefore bound to
 /// one version of its resource:
-/// - the newest version produced by an earlier action, if there is one;
+/// - the newest version produced by an earlier step, if there is one;
 /// - otherwise the one held at the start, if the resource is `available`;
-/// - otherwise the first version produced by a later action, if there is
-///   one: the PCG has an action use what a later one makes, and the order
-///   puts the producer first;
+/// - otherwise the first version produced by a later step, if there is one:
+///   the PCG has an action use what a later one makes, and the order puts
+///   the producer first;
 /// - otherwise the one held at the start.
 ///
-/// The producer of a version comes before its users, an action that requires
-/// a version comes before the one that consumes it, and the actions that
-/// require or consume a version come before those that relabel it. Among the
-/// actions whose predecessors are encoded, the one earliest in the PCG's
-/// order comes next, so an action is only ever delayed, and an action
-/// without effects keeps its place.
+/// The producer of a version comes before its users, a step that requires a
+/// version comes before the one that consumes it, and the steps that require
+/// or consume a version come before those that relabel it. Among the steps
+/// whose predecessors are encoded, the earliest in the given order comes
+/// next, so a step is only ever delayed, and a step without effects keeps
+/// its place.
 pub(crate) fn schedule<R: Clone + Eq + Hash>(
     effects: &[Effects<R>],
     available: impl Fn(&R) -> bool,
@@ -221,6 +228,9 @@ pub(crate) enum Resource<'vir> {
     Ind(NodeLp<'vir>, LifetimePosition),
     /// The wands that the call in a block inhaled.
     Wand(mir::BasicBlock),
+    /// The predicates of the result of a `&mut` unsizing coercion as those
+    /// of its operand, once the coercion is undone.
+    Uncast(Place<'vir>),
 }
 
 impl<'vir> Resource<'vir> {
@@ -229,6 +239,7 @@ impl<'vir> Resource<'vir> {
             Resource::Place(place) => place.to_short_string(ctxt),
             Resource::Ind(node, p) => format!("{} at {p:?}", node.to_short_string(ctxt)),
             Resource::Wand(block) => format!("the wands of the call in {block:?}"),
+            Resource::Uncast(result) => format!("the undone coercion into {result:?}"),
         }
     }
 }
@@ -240,8 +251,7 @@ impl<'vir> Resource<'vir> {
 /// them back when that becomes current; every place with capability E, e or
 /// R holds its owned predicate; and every call edge in the graph holds the
 /// call's wands.
-#[derive(Default)]
-pub(super) struct Available<'vir> {
+struct Available<'vir> {
     places: FxHashSet<Place<'vir>>,
     leaves: FxHashSet<NodeLp<'vir>>,
     in_graph: FxHashSet<NodeLp<'vir>>,
@@ -249,8 +259,8 @@ pub(super) struct Available<'vir> {
     futures: FxHashSet<(MaybeLabelledPlace<'vir>, LifetimeProjectionIdx)>,
     wands: FxHashSet<mir::BasicBlock>,
     /// The place an assignment wrote right before the phase: its nodes get
-    /// their predicates by the phase's actions, or after them (see
-    /// `fold_unproduced_nodes`).
+    /// their predicates by the phase's actions, or by the phase's folds of
+    /// the nodes that no edge involves (see `unproduced_folds`).
     written: Option<Place<'vir>>,
 }
 
@@ -270,6 +280,7 @@ impl<'vir> Available<'vir> {
                             && !self.futures.contains(&(node.base(), node.region_idx()))))
             }
             Resource::Wand(block) => self.wands.contains(block),
+            Resource::Uncast(_) => false,
         }
     }
 }
@@ -277,29 +288,19 @@ impl<'vir> Available<'vir> {
 /// The resources held at a point of the phase in the PCG's order: those
 /// available at the start that no action consumed since, and those that an
 /// action produced since.
-#[derive(Default)]
-pub(super) struct Held<'vir> {
-    available: Available<'vir>,
+pub(super) struct Held<'a, 'vir> {
+    available: &'a Available<'vir>,
     consumed: FxHashSet<Resource<'vir>>,
     produced: FxHashSet<Resource<'vir>>,
 }
 
-impl<'vir> Held<'vir> {
-    /// What is held at the start of a phase, before any of its actions.
-    pub(super) fn new(available: Available<'vir>) -> Self {
-        Self {
-            available,
-            consumed: FxHashSet::default(),
-            produced: FxHashSet::default(),
-        }
-    }
-
+impl<'vir> Held<'_, 'vir> {
     pub(super) fn contains(&self, resource: &Resource<'vir>) -> bool {
         self.produced.contains(resource)
             || (self.available.contains(resource) && !self.consumed.contains(resource))
     }
 
-    pub(super) fn apply(&mut self, effects: &Effects<Resource<'vir>>) {
+    fn apply(&mut self, effects: &Effects<Resource<'vir>>) {
         for resource in effects.consumes.iter().chain(&effects.relabels) {
             self.produced.remove(resource);
             self.consumed.insert(*resource);
@@ -313,36 +314,210 @@ impl<'vir> Held<'vir> {
 
 /// Adds to each collapse the places one level below it that the phase holds.
 fn collapse_effects<'vir>(
-    plans: &[Plan<'_, 'vir>],
+    units: &[Unit<'_, 'vir>],
     effects: &mut [Effects<Resource<'vir>>],
     available: &Available<'vir>,
 ) {
     let mut places = available.places.clone();
-    for plan_effects in effects.iter() {
-        for resource in plan_effects.produces.iter().chain(&plan_effects.consumes) {
+    for unit_effects in effects.iter() {
+        for resource in unit_effects.produces.iter().chain(&unit_effects.consumes) {
             if let Resource::Place(MaybeLabelledPlace::Current(place)) = resource {
                 places.insert(*place);
             }
         }
     }
-    for (plan, plan_effects) in plans.iter().zip(effects.iter_mut()) {
-        for step in &plan.steps {
-            let Step::Repack(RepackOp::Collapse(collapse)) = step else {
-                continue;
-            };
-            let to = collapse.to();
-            plan_effects.consumes.extend(
-                places
-                    .iter()
-                    .filter(|place| {
-                        place.local == to.local
-                            && place.projection.len() == to.projection.len() + 1
-                            && place.projection.starts_with(to.projection)
-                    })
-                    .map(|place| Resource::Place((*place).into())),
-            );
+    for (unit, unit_effects) in units.iter().zip(effects.iter_mut()) {
+        let Some(Step::Repack(RepackOp::Collapse(collapse))) = unit.step() else {
+            continue;
+        };
+        let to = collapse.to();
+        unit_effects.consumes.extend(
+            places
+                .iter()
+                .filter(|place| {
+                    place.local == to.local
+                        && place.projection.len() == to.projection.len() + 1
+                        && place.projection.starts_with(to.projection)
+                })
+                .map(|place| Resource::Place((*place).into())),
+        );
+    }
+}
+
+/// What the scheduler orders: a step of an action's plan, with the comments
+/// before it.
+pub(super) struct Unit<'a, 'vir> {
+    /// The step and its comments, under the guard of the action's plan.
+    plan: Plan<'a, 'vir>,
+    /// The index of the action whose plan the step is of; `None` for a step
+    /// that the phase needs besides its actions (see `unproduced_folds`).
+    action: Option<usize>,
+    /// The nodes renamed before the step was planned (see
+    /// `PlanningCtxt::renames`).
+    renames: Renames<'vir>,
+    /// For each block that the guard is only valid if control flow continues
+    /// from it to some of its successors, those successors.
+    conditions: Vec<(mir::BasicBlock, FxHashSet<mir::BasicBlock>)>,
+}
+
+impl<'a, 'vir> Unit<'a, 'vir> {
+    /// The step that is not a comment, if there is one.
+    fn step(&self) -> Option<&Step<'a, 'vir>> {
+        self.plan
+            .steps
+            .iter()
+            .find(|step| !matches!(step, Step::Comment(_)))
+    }
+
+    fn step_mut(&mut self) -> Option<&mut Step<'a, 'vir>> {
+        self.plan
+            .steps
+            .iter_mut()
+            .find(|step| !matches!(step, Step::Comment(_)))
+    }
+
+    /// Whether this unit and `other` never both run: their guards are valid
+    /// on different successors of a block.
+    fn exclusive(&self, other: &Self) -> bool {
+        self.conditions.iter().any(|(from, to_a)| {
+            other
+                .conditions
+                .iter()
+                .any(|(other_from, to_b)| from == other_from && to_a.is_disjoint(to_b))
+        })
+    }
+}
+
+/// What two units share if one does what the other would do as well.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Shared<'vir> {
+    /// The unfold of a node, by its name at the start of the phase, after
+    /// the given number of folds of it in the PCG's order.
+    Unfold(NodeLp<'vir>, usize),
+    /// The application of the wands of the call in a block.
+    Wands(mir::BasicBlock),
+}
+
+/// The name at the start of the phase of `node`, named as after `renames`.
+/// A node that the phase makes current may be named by its current name
+/// before the rename that makes it current (see `PlanningCtxt::borrower_name`).
+fn start_name<'vir>(
+    renames: &Renames<'vir>,
+    currents: &FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
+    node: NodeLp<'vir>,
+) -> NodeLp<'vir> {
+    let named = |names: &FxHashMap<NodeLp<'vir>, NodeLp<'vir>>| {
+        names
+            .iter()
+            .find_map(|(from, to)| (*to == node).then_some(*from))
+    };
+    named(renames).or_else(|| named(currents)).unwrap_or(node)
+}
+
+/// The name of `node`, a node at the start of the phase, after `renames`.
+fn name_after<'vir>(
+    renames: &Renames<'vir>,
+    currents: &FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
+    node: NodeLp<'vir>,
+) -> NodeLp<'vir> {
+    renames
+        .get(&node)
+        .or_else(|| currents.get(&node))
+        .copied()
+        .unwrap_or(node)
+}
+
+/// Merges the units that do the same of the actions that can both run, each
+/// into the first of them in the PCG's order: the unfolds of the same
+/// version of a node, which unfold it into the parts that all of them unfold
+/// it into, and the applications of a call's wands. A fold of the node
+/// starts a new version.
+fn merge_shared<'a, 'vir>(
+    units: Vec<Unit<'a, 'vir>>,
+    currents: &FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
+) -> Vec<Unit<'a, 'vir>> {
+    let mut folds: FxHashMap<NodeLp<'vir>, usize> = FxHashMap::default();
+    let mut merged: Vec<Unit<'a, 'vir>> = Vec::with_capacity(units.len());
+    let mut firsts: FxHashMap<Shared<'vir>, Vec<usize>> = FxHashMap::default();
+    for unit in units {
+        let shared = match unit.step() {
+            Some(Step::Node {
+                base,
+                fold_or_unfold,
+                coercion,
+                ..
+            }) => {
+                let node = start_name(&unit.renames, currents, *base);
+                let version = folds.entry(node).or_default();
+                match fold_or_unfold {
+                    FoldOrUnfold::Fold => {
+                        *version += 1;
+                        None
+                    }
+                    FoldOrUnfold::Unfold => {
+                        coercion.is_none().then_some(Shared::Unfold(node, *version))
+                    }
+                }
+            }
+            Some(Step::ApplyWands { block, .. }) => Some(Shared::Wands(*block)),
+            _ => None,
+        };
+        let Some(shared) = shared else {
+            merged.push(unit);
+            continue;
+        };
+        let first = firsts
+            .get(&shared)
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|&first| !merged[first].exclusive(&unit));
+        let Some(first) = first else {
+            firsts.entry(shared).or_default().push(merged.len());
+            merged.push(unit);
+            continue;
+        };
+        let if_held = matches!(unit.step(), Some(Step::Node { if_held: true, .. }));
+        if let Some(Step::Node {
+            if_held: first_if_held,
+            ..
+        }) = merged[first].step_mut()
+        {
+            *first_if_held &= if_held;
+        }
+        if let Some(Step::Node { children, .. }) = unit.step() {
+            let children = children
+                .iter()
+                .map(|child| Child {
+                    node: name_after(
+                        &merged[first].renames,
+                        currents,
+                        start_name(&unit.renames, currents, child.node),
+                    ),
+                    part: child.part,
+                })
+                .collect::<Vec<_>>();
+            if let Some(Step::Node {
+                children: first_children,
+                ..
+            }) = merged[first].step_mut()
+            {
+                // A part of the node's place has one predicate per lifetime,
+                // which the merged units may name with different labels: a
+                // unit after a rename derives the parts from the node's new
+                // name, though the rename does not list them.
+                for child in children {
+                    if !first_children.iter().any(|known| {
+                        known.node.base().place() == child.node.base().place()
+                            && known.node.region_idx() == child.node.region_idx()
+                    }) {
+                        first_children.push(child);
+                    }
+                }
+            }
         }
     }
+    merged
 }
 
 /// The new names of renamed nodes, by their old names (see `PlanningCtxt::renames`).
@@ -375,16 +550,20 @@ fn renamed_local<'vir>(
 }
 
 impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
-    /// Plans each of `actions` once, in the PCG's order, and orders the plans
-    /// by their effects.
+    /// Plans each of `actions` once, in the PCG's order, splits the plans
+    /// into their steps, merges the steps that the actions share (see
+    /// `merge_shared`), and orders the steps by their effects. `before` are
+    /// steps that the phase needs besides its actions, first in the order
+    /// unless their effects say otherwise.
     pub(super) fn plan_phase<'a>(
         &mut self,
         cx: &mut PlanningCtxt<'vir>,
         actions: &[&'a PcgAction<'vir>],
+        before: Vec<Step<'a, 'vir>>,
         after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
-    ) -> EncodeResult<'vir, (Vec<Plan<'a, 'vir>>, Vec<usize>), E> {
-        cx.held = Held::new(self.available_at_phase_start());
+    ) -> EncodeResult<'vir, (Vec<Unit<'a, 'vir>>, Vec<usize>), E> {
+        let available = self.available_at_phase_start();
         // The renames before each action, and the nodes made current.
         let mut renames_before = Vec::with_capacity(actions.len());
         for action in actions {
@@ -396,121 +575,216 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 }
             }
         }
-        self.record_holder_unfolds(cx, actions, &renames_before);
-        let mut plans = Vec::with_capacity(actions.len());
-        let mut effects = Vec::with_capacity(actions.len());
-        for (action, renames) in actions.iter().zip(renames_before) {
+        let mut units = Vec::new();
+        self.push_units(
+            &mut units,
+            None,
+            Plan::unguarded(before),
+            &Renames::default(),
+        );
+        for (i, (action, renames)) in actions.iter().zip(renames_before).enumerate() {
             cx.renames = renames;
             let plan = self.plan_action(cx, action, after, edge_to_loop)?;
-            let plan_effects = self.plan_effects(&plan, &cx.held)?;
-            cx.held.apply(&plan_effects);
-            plans.push(plan);
-            effects.push(plan_effects);
+            let renames = cx.renames.clone();
+            self.push_units(&mut units, Some(i), plan, &renames);
         }
         cx.renames.clear();
-        let available = &cx.held.available;
-        collapse_effects(&plans, &mut effects, available);
-        let conditions = actions
-            .iter()
-            .map(|action| self.branch_choices(action))
-            .collect::<Vec<_>>();
-        let exclusive = |a: usize, b: usize| {
-            conditions[a].iter().any(|(from, to_a)| {
-                conditions[b]
-                    .iter()
-                    .any(|(other, to_b)| from == other && to_a.is_disjoint(to_b))
-            })
-        };
-        let order = schedule(&effects, |resource| available.contains(resource), exclusive)
-            .map_err(|error| {
-                let ctxt = self.pcg_ctxt();
-                let describe = |i: usize| match actions[i] {
-                    PcgAction::Borrow(action) => action.kind().to_short_string(ctxt),
-                    PcgAction::Owned(action) => format!("{:?}", action.kind()),
-                };
-                let message = match error {
-                    ScheduleError::Cycle(waiting) => format!(
-                        "the actions of a PCG phase wait for each other: {}",
-                        waiting
-                            .into_iter()
-                            .map(describe)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                    ScheduleError::DoubleConsume {
-                        resource,
-                        first,
-                        second,
-                    } => format!(
-                        "two actions of a PCG phase consume {}: {} and {}",
-                        resource.to_short_string(ctxt),
-                        describe(first),
-                        describe(second)
-                    ),
-                };
-                EncodeFullError::internal(message, vec![self.current_span()])
-            })?;
-        Ok((plans, order))
+        let mut units = merge_shared(units, &cx.currents);
+        let mut effects = self.drop_unheld_unfolds(&mut units, &available)?;
+        collapse_effects(&units, &mut effects, &available);
+        let order = schedule(
+            &effects,
+            |resource| available.contains(resource),
+            |a, b| units[a].exclusive(&units[b]),
+        )
+        .map_err(|error| {
+            let ctxt = self.pcg_ctxt();
+            let describe = |i: usize| match units[i].action.map(|action| actions[action]) {
+                Some(PcgAction::Borrow(action)) => action.kind().to_short_string(ctxt),
+                Some(PcgAction::Owned(action)) => format!("{:?}", action.kind()),
+                None => "a fold of a node of the assigned place".to_string(),
+            };
+            let message = match error {
+                ScheduleError::Cycle(waiting) => format!(
+                    "the actions of a PCG phase wait for each other: {}",
+                    waiting
+                        .into_iter()
+                        .map(describe)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                ScheduleError::DoubleConsume {
+                    resource,
+                    first,
+                    second,
+                } => format!(
+                    "two actions of a PCG phase consume {}: {} and {}",
+                    resource.to_short_string(ctxt),
+                    describe(first),
+                    describe(second)
+                ),
+            };
+            EncodeFullError::internal(message, vec![self.current_span()])
+        })?;
+        Ok((units, order))
     }
 
-    /// Fills `PlanningCtxt::holder_unfolds`.
-    fn record_holder_unfolds(
-        &self,
-        cx: &mut PlanningCtxt<'vir>,
-        actions: &[&PcgAction<'vir>],
-        renames_before: &[Renames<'vir>],
-    ) {
-        for (action, renames) in actions.iter().zip(renames_before) {
-            let PcgAction::Borrow(action) = action else {
-                continue;
+    /// Plans each of the unblock graph's `actions` and merges the steps that
+    /// they share (see `merge_shared`), in the graph's order.
+    pub(super) fn plan_unblock<'a>(
+        &mut self,
+        actions: &'a [BorrowPcgUnblockAction<'vir>],
+    ) -> EncodeResult<'vir, Vec<Unit<'a, 'vir>>, E> {
+        let mut units = Vec::new();
+        for (i, action) in actions.iter().enumerate() {
+            let edge_action = match action {
+                BorrowPcgUnblockAction::RemoveEdge(_, semantics) => EdgeAction::Remove(*semantics),
+                BorrowPcgUnblockAction::AddEdge(..) => EdgeAction::Add,
             };
-            let BorrowPcgActionKind::RemoveEdge {
-                edge,
-                semantics: PermissionSemantics::Return,
-            } = action.kind()
-            else {
-                continue;
-            };
-            let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind() else {
-                continue;
-            };
-            if !borrow.is_mut() {
-                continue;
-            }
-            let Some(holder) = self.borrow_holder(edge, borrow.holder().is_some()) else {
-                continue;
-            };
-            let start_name = renames
-                .iter()
-                .find_map(|(from, to)| (*to == holder).then_some(*from))
-                .unwrap_or(holder);
-            for (node, child) in self.holder_path(start_name, borrow.assigned_ref()) {
-                let (_, children) = cx
-                    .holder_unfolds
-                    .entry(node)
-                    .or_insert_with(|| (edge.kind().clone(), Vec::new()));
-                if !children.iter().any(|known| known.node == child.node) {
-                    children.push(child);
+            let plan = self.plan_edge(action.edge(), edge_action, None, false)?;
+            self.push_units(&mut units, Some(i), plan, &Renames::default());
+        }
+        let mut units = merge_shared(units, &FxHashMap::default());
+        let available = self.available_at_phase_start();
+        self.drop_unheld_unfolds(&mut units, &available)?;
+        Ok(units)
+    }
+
+    /// The effects of `units`, in the PCG's order, after dropping each unfold
+    /// `if_held` whose node's predicates are not held before it: the node's
+    /// parts hold them, e.g. those of its expansion or of an aggregate edge's
+    /// removal, or an earlier step unfolded it.
+    fn drop_unheld_unfolds(
+        &mut self,
+        units: &mut [Unit<'_, 'vir>],
+        available: &Available<'vir>,
+    ) -> EncodeResult<'vir, Vec<Effects<Resource<'vir>>>, E> {
+        let mut held = Held {
+            available,
+            consumed: FxHashSet::default(),
+            produced: FxHashSet::default(),
+        };
+        let mut effects = Vec::with_capacity(units.len());
+        for unit in units.iter_mut() {
+            if let Some(Step::Node {
+                base,
+                fold_or_unfold: FoldOrUnfold::Unfold,
+                if_held: true,
+                ..
+            }) = unit.step()
+            {
+                let base = *base;
+                if !self
+                    .top_level(base)?
+                    .iter()
+                    .all(|resource| held.contains(resource))
+                {
+                    let comment = format!(
+                        "(not unfolded) {}: its parts hold its predicates",
+                        base.to_short_string(self.pcg_ctxt())
+                    );
+                    if let Some(step) = unit.step_mut() {
+                        *step = Step::Comment(comment);
+                    }
                 }
             }
+            let mut unit_effects = Effects::default();
+            for step in &unit.plan.steps {
+                let step_effects = self.step_effects(step, &held)?;
+                unit_effects.requires.extend(step_effects.requires);
+                unit_effects.consumes.extend(step_effects.consumes);
+                unit_effects.relabels.extend(step_effects.relabels);
+                unit_effects.produces.extend(step_effects.produces);
+            }
+            held.apply(&unit_effects);
+            effects.push(unit_effects);
+        }
+        Ok(effects)
+    }
+
+    /// Splits `plan` into units, one per step that is not a comment, with the
+    /// comments before it; comments after the last such step go with it.
+    fn push_units<'a>(
+        &self,
+        units: &mut Vec<Unit<'a, 'vir>>,
+        action: Option<usize>,
+        plan: Plan<'a, 'vir>,
+        renames: &Renames<'vir>,
+    ) {
+        let conditions = plan
+            .guard
+            .map(|edge| self.branch_choices(edge))
+            .unwrap_or_default();
+        let first = units.len();
+        let mut steps = Vec::new();
+        for step in plan.steps {
+            let comment = matches!(step, Step::Comment(_));
+            steps.push(step);
+            if !comment {
+                units.push(Unit {
+                    plan: Plan {
+                        guard: plan.guard,
+                        steps: std::mem::take(&mut steps),
+                    },
+                    action,
+                    renames: renames.clone(),
+                    conditions: conditions.clone(),
+                });
+            }
+        }
+        if steps.is_empty() {
+            return;
+        }
+        match units[first..].last_mut() {
+            Some(last) => last.plan.steps.extend(steps),
+            None => units.push(Unit {
+                plan: Plan {
+                    guard: plan.guard,
+                    steps,
+                },
+                action,
+                renames: renames.clone(),
+                conditions,
+            }),
         }
     }
 
-    /// For each block that `action`'s edge is only valid if control flow
-    /// continues from it to some of its successors, those successors.
+    /// Emits `units` in the `order`; consecutive units of the same action
+    /// are emitted under one guard.
+    pub(super) fn emit_units(
+        &mut self,
+        units: Vec<Unit<'_, 'vir>>,
+        order: impl IntoIterator<Item = usize>,
+        borrows_state: &BorrowsState<'_, 'vir>,
+        mut footprint: Option<&mut Footprint<'_, 'vir>>,
+    ) -> EncodeResult<'vir, (), E> {
+        let mut units = units.into_iter().map(Some).collect::<Vec<_>>();
+        let mut group: Option<(Option<usize>, Plan<'_, 'vir>)> = None;
+        for i in order {
+            let unit = units[i].take().unwrap();
+            if let Some((action, plan)) = &mut group
+                && action.is_some()
+                && *action == unit.action
+            {
+                plan.steps.extend(unit.plan.steps);
+                continue;
+            }
+            if let Some((_, plan)) = group.replace((unit.action, unit.plan)) {
+                self.emit_plan(&plan, borrows_state, footprint.as_deref_mut())?;
+            }
+        }
+        if let Some((_, plan)) = group {
+            self.emit_plan(&plan, borrows_state, footprint)?;
+        }
+        Ok(())
+    }
+
+    /// For each block that `edge` is only valid if control flow continues
+    /// from it to some of its successors, those successors.
     fn branch_choices(
         &self,
-        action: &PcgAction<'vir>,
+        edge: &BorrowPcgEdge<'vir>,
     ) -> Vec<(mir::BasicBlock, FxHashSet<mir::BasicBlock>)> {
-        let PcgAction::Borrow(action) = action else {
-            return Vec::new();
-        };
-        let edge = match action.kind() {
-            BorrowPcgActionKind::RemoveEdge { edge, .. }
-            | BorrowPcgActionKind::AddEdge { edge }
-            | BorrowPcgActionKind::ReplaceEdge { old: edge, .. } => edge,
-            _ => return Vec::new(),
-        };
         edge.conditions()
             .all_branch_choices()
             .map(|choices| {
@@ -522,7 +796,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .collect()
     }
 
-    pub(super) fn available_at_phase_start(&self) -> Available<'vir> {
+    fn available_at_phase_start(&self) -> Available<'vir> {
         let mut available = Available {
             places: FxHashSet::default(),
             leaves: FxHashSet::default(),
@@ -608,27 +882,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             })
             .collect();
         available
-    }
-}
-
-impl<R: PartialEq> Effects<R> {
-    /// Appends `next`; what it consumes of what these produce cancels out.
-    pub(super) fn then(&mut self, next: Effects<R>) {
-        for resource in next.requires {
-            if !self.produces.contains(&resource) {
-                self.requires.push(resource);
-            }
-        }
-        for resource in next.consumes {
-            match self.produces.iter().position(|made| *made == resource) {
-                Some(i) => {
-                    self.produces.remove(i);
-                }
-                None => self.consumes.push(resource),
-            }
-        }
-        self.relabels.extend(next.relabels);
-        self.produces.extend(next.produces);
     }
 }
 
