@@ -190,53 +190,19 @@ impl TaskEncoder for CastersEnc<Pure> {
             let p = vcx.mk_local_ex(p_decl);
             let mc_p = make_concrete_destr.call()(p);
             let typ_p = typ_idn(p);
-            let bridge = match unit_value {
-                // A param of a zero-field type is never read; the trigger
-                // names the type so that a param fires only its own bridge.
-                Some(unit_value) => {
-                    let ty = (ty_constructor.ty_constructor)(&tys, &consts);
-                    let bridge_qvars = std::iter::once(p_decl.as_dyn())
-                        .chain(generics.ty_decls().iter().map(|d| d.as_dyn()))
-                        .chain(generics.const_decls().iter().map(|d| d.as_dyn()))
-                        .collect::<Vec<vir::LocalDeclDyn<'vir>>>();
-                    vcx.mk_forall_expr(
-                        vcx.alloc_slice(&bridge_qvars),
-                        vcx.alloc_slice(&[vcx.mk_trigger(&[(param_typ.has_typ)(p, ty)])]),
-                        vcx.mk_bin_op_expr(
-                            vir::BinOpKind::Implies,
-                            vcx.mk_eq_expr(typ_p, ty),
-                            vcx.mk_eq_expr(make_generic_ident(unit_value, &tys, &consts), p),
-                        )
-                        .downcast_ty(),
-                    )
-                }
-                // Type arguments are read off `p`'s type, so `p` need not be
-                // a constructor term.
-                None => {
-                    let ty_args = ty_constructor
-                        .ty_param_accessors
-                        .iter()
-                        .map(|a| a.call()(typ_p))
-                        .collect::<Vec<_>>();
-                    let const_args = ty_constructor
-                        .const_param_accessors
-                        .iter()
-                        .map(|a| a.call()(typ_p))
-                        .collect::<Vec<_>>();
-                    vcx.mk_forall_expr(
-                        vcx.alloc_slice(&[p_decl]),
-                        vcx.alloc_slice(&[vcx.mk_trigger(&[mc_p.as_dyn(), typ_p.as_dyn()])]),
-                        vcx.mk_bin_op_expr(
-                            vir::BinOpKind::Implies,
-                            vcx.mk_eq_expr(
-                                typ_p,
-                                (ty_constructor.ty_constructor)(&ty_args, &const_args),
-                            ),
-                            vcx.mk_eq_expr(make_generic_ident(mc_p, &ty_args, &const_args), p),
-                        )
-                        .downcast_ty(),
-                    )
-                }
+            // Triggered on the type, so a param fires only its own type's bridge, even
+            // without a `make_concrete` term; a zero-field param is rebuilt from its value.
+            let payload = match unit_value {
+                Some(unit_value) => unit_value,
+                None => mc_p,
+            };
+            let ty = (ty_constructor.ty_constructor)(&tys, &consts);
+            let has_typ = (param_typ.has_typ)(p, ty);
+            let rebuilt = make_generic_ident(payload, &tys, &consts);
+            let bridge = vir::expr! { vcx;
+                forall [p_decl], ..[generics.ty_decls()], ..[generics.const_decls()]
+                    :: { [has_typ] }
+                    (([typ_p]) == ([ty])) ==> (([rebuilt]) == ([p]))
             };
             axioms.push(vcx.mk_domain_axiom(
                 vir::vir_format_identifier!(vcx, "{}_variant_{}", typ_idn.name(), constructor.name),
