@@ -10,36 +10,24 @@ use std::{cmp::Reverse, collections::BinaryHeap, hash::Hash};
 use pcg::{
     action::PcgAction,
     borrow_pcg::{
-        GeneralizedLifetime,
         action::BorrowPcgActionKind,
-        borrow_pcg_edge::BorrowPcgEdge,
-        edge::{
-            abstraction::FunctionCallOrLoop, aggregate::AggregateEdge,
-            borrow_flow::BorrowFlowEdgeKind, kind::BorrowPcgEdgeKind,
-        },
+        edge::{abstraction::FunctionCallOrLoop, kind::BorrowPcgEdgeKind},
         edge_data::{EdgeData, NodeReplacement},
         graph::BorrowsGraph,
-        region_projection::{
-            ExtractRegionsCtxt, LifetimeProjection, LifetimeProjectionIdx, LifetimeProjectionLabel,
-        },
+        region_projection::{LifetimeProjectionIdx, LifetimeProjectionLabel},
     },
     coupling::PcgCoupledEdgeKind,
     free_pcs::RepackOp,
     pcg::{CapabilityKind, PcgNode},
-    utils::{
-        CompilerCtxt, HasPlace, Place, display::DisplayWithCtxt, maybe_old::MaybeLabelledPlace,
-    },
+    utils::{CompilerCtxt, Place, display::DisplayWithCtxt, maybe_old::MaybeLabelledPlace},
 };
-use prusti_rustc_interface::{
-    index::IndexVec,
-    middle::{mir, ty},
-};
+use prusti_rustc_interface::middle::mir;
 use rustc_hash::{FxHashMap, FxHashSet};
 use task_encoder::{EncodeFullError, TaskEncoder};
 
 use super::{
-    BodyLabel, Child, EdgeAction, FoldOrUnfold, ImpureEncVisitor, NodeLp, ReturnedBy, StmtEffect,
-    local_node,
+    BodyLabel, ImpureEncVisitor, NodeLp, StmtEffect, local_node,
+    steps::{Plan, Step},
 };
 use crate::encoders::{
     mir_shared::{EncodeResult, PureRvalueEnc},
@@ -285,14 +273,14 @@ impl<'vir> Available<'vir> {
 /// The resources held at a point of the phase in the PCG's order: those
 /// available at the start that no action consumed since, and those that an
 /// action produced since.
-struct Held<'a, 'vir> {
+pub(super) struct Held<'a, 'vir> {
     available: &'a Available<'vir>,
     consumed: FxHashSet<Resource<'vir>>,
     produced: FxHashSet<Resource<'vir>>,
 }
 
 impl<'vir> Held<'_, 'vir> {
-    fn contains(&self, resource: &Resource<'vir>) -> bool {
+    pub(super) fn contains(&self, resource: &Resource<'vir>) -> bool {
         self.produced.contains(resource)
             || (self.available.contains(resource) && !self.consumed.contains(resource))
     }
@@ -309,11 +297,45 @@ impl<'vir> Held<'_, 'vir> {
     }
 }
 
-/// The new names of renamed nodes, by their old names (see `phase_renames`).
-type Renames<'vir> = FxHashMap<NodeLp<'vir>, NodeLp<'vir>>;
+/// Adds to each collapse the places one level below it that the phase holds.
+fn collapse_effects<'vir>(
+    plans: &[Plan<'_, 'vir>],
+    effects: &mut [Effects<Resource<'vir>>],
+    available: &Available<'vir>,
+) {
+    let mut places = available.places.clone();
+    for plan_effects in effects.iter() {
+        for resource in plan_effects.produces.iter().chain(&plan_effects.consumes) {
+            if let Resource::Place(MaybeLabelledPlace::Current(place)) = resource {
+                places.insert(*place);
+            }
+        }
+    }
+    for (plan, plan_effects) in plans.iter().zip(effects.iter_mut()) {
+        for step in &plan.steps {
+            let Step::Repack(RepackOp::Collapse(collapse)) = step else {
+                continue;
+            };
+            let to = collapse.to();
+            plan_effects.consumes.extend(
+                places
+                    .iter()
+                    .filter(|place| {
+                        place.local == to.local
+                            && place.projection.len() == to.projection.len() + 1
+                            && place.projection.starts_with(to.projection)
+                    })
+                    .map(|place| Resource::Place((*place).into())),
+            );
+        }
+    }
+}
+
+/// The new names of renamed nodes, by their old names (see `Phase::renames`).
+pub(super) type Renames<'vir> = FxHashMap<NodeLp<'vir>, NodeLp<'vir>>;
 
 /// The nodes that `action` renames.
-fn renamed_nodes<'a, 'vir>(action: &'a PcgAction<'vir>) -> &'a [NodeReplacement<'vir>] {
+pub(super) fn renamed_nodes<'a, 'vir>(action: &'a PcgAction<'vir>) -> &'a [NodeReplacement<'vir>] {
     match action {
         PcgAction::Borrow(action) => match action.kind() {
             BorrowPcgActionKind::LabelPlace(label) => label.renamed_nodes(),
@@ -339,26 +361,23 @@ fn renamed_local<'vir>(
 }
 
 impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
-    /// The order in which to encode the `actions` of the phase, and for each
-    /// action the renames of the actions before it in the PCG's order (see
-    /// `phase_renames`), which its encoding reads the PCG state at the
-    /// start of the phase with.
-    pub(super) fn phase_order(
+    /// Plans each of `actions` once, in the PCG's order, and orders the plans
+    /// by their effects.
+    pub(super) fn plan_phase<'a>(
         &mut self,
-        actions: &[&PcgAction<'vir>],
+        actions: &[&'a PcgAction<'vir>],
         after: &BorrowsGraph<'vir>,
-    ) -> EncodeResult<'vir, (Vec<usize>, Vec<Renames<'vir>>), E> {
+        edge_to_loop: bool,
+    ) -> EncodeResult<'vir, (Vec<Plan<'a, 'vir>>, Vec<usize>), E> {
         let available = self.available_at_phase_start();
-        // The renames before each action.
+        // The renames before each action, and the nodes made current.
         let mut renames_before = Vec::with_capacity(actions.len());
-        self.phase_renames.clear();
-        self.phase_currents.clear();
         for action in actions {
-            renames_before.push(self.phase_renames.clone());
+            renames_before.push(self.phase.renames.clone());
             self.record_renames(renamed_nodes(action));
             for (from, to) in renamed_nodes(action).iter().filter_map(renamed_local) {
                 if from.label() == Some(LifetimeProjectionLabel::Future) && to.label().is_none() {
-                    self.phase_currents.insert(from, to);
+                    self.phase.currents.insert(from, to);
                 }
             }
         }
@@ -368,22 +387,20 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             consumed: FxHashSet::default(),
             produced: FxHashSet::default(),
         };
+        let mut plans = Vec::with_capacity(actions.len());
         let mut effects = Vec::with_capacity(actions.len());
-        // The first removal of an edge of a call applies the call's wands
-        // (see `phase_applied_calls`).
-        let mut applied = FxHashSet::default();
-        for (i, action) in actions.iter().enumerate() {
-            self.phase_renames = renames_before[i].clone();
-            let mut action_effects = self.action_effects(action, after, &held)?;
-            action_effects.consumes.retain(|resource| match resource {
-                Resource::Wand(call) => applied.insert(*call),
-                _ => true,
-            });
-            held.apply(&action_effects);
-            effects.push(action_effects);
+        let mut applied = std::mem::take(&mut self.phase.applied_calls);
+        for (action, renames) in actions.iter().zip(renames_before) {
+            self.phase.renames = renames;
+            let plan = self.plan_action(action, after, edge_to_loop, &mut applied)?;
+            let plan_effects = self.plan_effects(&plan, &held)?;
+            held.apply(&plan_effects);
+            plans.push(plan);
+            effects.push(plan_effects);
         }
-        self.phase_renames.clear();
-        self.collapse_effects(actions, &mut effects, &available);
+        self.phase.applied_calls = applied;
+        self.phase.renames.clear();
+        collapse_effects(&plans, &mut effects, &available);
         let conditions = actions
             .iter()
             .map(|action| self.branch_choices(action))
@@ -424,19 +441,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 };
                 EncodeFullError::internal(message, vec![self.current_span()])
             })?;
-        Ok((order, renames_before))
+        Ok((plans, order))
     }
 
-    /// Records, for each node on the way from a holder to a reference whose
-    /// borrow an action of the phase removes, the first such removal and the
-    /// parts toward all of them, by their names at the start of the phase
-    /// (see `holder_unfolds`).
+    /// Fills `Phase::holder_unfolds`.
     fn record_holder_unfolds(
         &mut self,
         actions: &[&PcgAction<'vir>],
         renames_before: &[Renames<'vir>],
     ) {
-        self.phase_holder_unfolds.clear();
         for (action, renames) in actions.iter().zip(renames_before) {
             let PcgAction::Borrow(action) = action else {
                 continue;
@@ -447,7 +460,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind() else {
                 continue;
             };
-            if !borrow.is_mut() || self.phase_redirected.contains(edge.kind()) {
+            if !borrow.is_mut() || self.phase.redirected.contains(edge.kind()) {
                 continue;
             }
             let Some(holder) = self.borrow_holder(edge, borrow.holder().is_some()) else {
@@ -459,7 +472,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 .unwrap_or(holder);
             for (node, child) in self.holder_path(start_name, borrow.assigned_ref()) {
                 let (_, children) = self
-                    .phase_holder_unfolds
+                    .phase
+                    .holder_unfolds
                     .entry(node)
                     .or_insert_with(|| (edge.kind().clone(), Vec::new()));
                 if !children.iter().any(|known| known.node == child.node) {
@@ -502,7 +516,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             wands: FxHashSet::default(),
             written: None,
         };
-        let Some((pcg, label)) = self.phase_start.as_ref() else {
+        let Some((pcg, label)) = self.phase.start.as_ref() else {
             return available;
         };
         if let BodyLabel::AfterEffect(location, StmtEffect::Main) = *label
@@ -574,552 +588,26 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .collect();
         available
     }
-
-    /// The node of the place that holds a borrow's reference, if the borrow
-    /// of `edge` has a holder.
-    fn borrow_holder(&self, edge: &BorrowPcgEdge<'vir>, has_holder: bool) -> Option<NodeLp<'vir>> {
-        if !has_holder {
-            return None;
-        }
-        edge.blocked_by_nodes(self.pcg_ctxt())
-            .find_map(|node| match node {
-                PcgNode::LifetimeProjection(node) => Some(node),
-                PcgNode::Place(_) => None,
-            })
-    }
-
-    /// The effects of `action` as its encoding has them (see
-    /// `borrow_action` and `pcg_repack`); `held` holds the resources held
-    /// before it in the PCG's order.
-    fn action_effects(
-        &mut self,
-        action: &PcgAction<'vir>,
-        after: &BorrowsGraph<'vir>,
-        held: &Held<'_, 'vir>,
-    ) -> EncodeResult<'vir, Effects<Resource<'vir>>, E> {
-        let mut effects = Effects::default();
-        let renamed = renamed_nodes(action);
-        let action = match action {
-            PcgAction::Owned(owned) => return Ok(self.repack_effects(owned.kind())),
-            PcgAction::Borrow(action) => action,
-        };
-        // A rename moves what the old name holds to the new one.
-        for (from, to) in renamed.iter().filter_map(renamed_local) {
-            if from.label() == Some(LifetimeProjectionLabel::Future) || !self.holds_predicates(from)
-            {
-                continue;
-            }
-            let (_, _, positions) = self.node_positions(from)?;
-            for p in positions {
-                if held.contains(&Resource::Ind(from, p)) {
-                    effects.relabels.push(Resource::Ind(from, p));
-                    effects.produces.push(Resource::Ind(to, p));
-                }
-            }
-        }
-        self.record_renames(renamed);
-        // A future node that becomes current is folded from its parts and
-        // takes from its borrowers (see `fold_from_parts` and
-        // `take_from_borrowers`).
-        for (from, to) in renamed.iter().filter_map(renamed_local) {
-            if from.label() != Some(LifetimeProjectionLabel::Future) || to.label().is_some() {
-                continue;
-            }
-            let parts = self.expansion_parts_of_future(from, to);
-            if !parts.is_empty() {
-                effects.extend(self.node_effects(to, &parts, FoldOrUnfold::Fold)?);
-            }
-            for source in self.future_borrowers(from) {
-                let borrower = match source {
-                    ReturnedBy::Borrower(borrower) => borrower,
-                    ReturnedBy::Referent(referent) => {
-                        // The referent's predicates become `to`'s.
-                        let referent = self.borrower_name(referent);
-                        if self.holds_predicates(referent) {
-                            let (_, _, positions) = self.node_positions(referent)?;
-                            for p in positions {
-                                effects.consumes.push(Resource::Ind(referent, p));
-                                effects.produces.push(Resource::Ind(to, p));
-                            }
-                        }
-                        continue;
-                    }
-                };
-                let borrower = self.borrower_name(borrower);
-                let lender = Child {
-                    node: to,
-                    part: super::Part::Referent,
-                };
-                let ty = borrower.base().place().ty(self.pcg_ctxt()).ty;
-                if !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut))
-                    && self.holder_aggregate(borrower).is_some()
-                {
-                    effects.extend(self.hand_back_effects(borrower, lender)?);
-                } else {
-                    effects.extend(self.node_effects(borrower, &[lender], FoldOrUnfold::Unfold)?);
-                }
-            }
-        }
-        match action.kind() {
-            BorrowPcgActionKind::RemoveEdge(edge)
-                if self.phase_redirected.contains(edge.kind()) => {}
-            BorrowPcgActionKind::AddEdge { edge }
-                if self.phase_replacements.contains(edge.kind()) => {}
-            BorrowPcgActionKind::RemoveEdge(edge) => {
-                effects.extend(self.edge_effects(edge, EdgeAction::Remove, after)?);
-            }
-            BorrowPcgActionKind::AddEdge { edge } => {
-                effects.extend(self.edge_effects(edge, EdgeAction::Add, after)?);
-            }
-            BorrowPcgActionKind::Weaken(weaken)
-                if matches!(
-                    weaken.from_cap(),
-                    CapabilityKind::Exclusive | CapabilityKind::ShallowExclusive
-                ) && matches!(weaken.to_cap(), None | Some(CapabilityKind::Write))
-                    && !weaken.is_for_storage_dead() =>
-            {
-                effects
-                    .consumes
-                    .push(Resource::Place(weaken.place().into()));
-            }
-            _ => {}
-        }
-        Ok(effects)
-    }
-
-    /// The effects of the owned action `repack_op` (see `pcg_repack`). Those
-    /// of a collapse are completed by `collapse_effects`.
-    fn repack_effects(&self, repack_op: &RepackOp<'vir>) -> Effects<Resource<'vir>> {
-        let mut effects = Effects::default();
-        match repack_op {
-            RepackOp::Expand(expand) if !matches!(expand.capability(), CapabilityKind::Write) => {
-                effects.consumes.push(Resource::Place(expand.from().into()));
-                effects.produces.extend(
-                    expand
-                        .target_places(self.pcg_ctxt())
-                        .into_iter()
-                        .map(|place| Resource::Place(place.into())),
-                );
-            }
-            RepackOp::Collapse(collapse)
-                if !matches!(collapse.capability(), CapabilityKind::Write) =>
-            {
-                effects.produces.push(Resource::Place(collapse.to().into()));
-            }
-            RepackOp::Weaken(weaken)
-                if matches!(
-                    weaken.from_cap(),
-                    CapabilityKind::Exclusive | CapabilityKind::ShallowExclusive
-                ) && weaken.to_cap().is_write()
-                    && !weaken.is_for_storage_dead() =>
-            {
-                effects
-                    .consumes
-                    .push(Resource::Place(weaken.place().into()));
-            }
-            _ => {}
-        }
-        effects
-    }
-
-    /// Adds to each collapse of the phase the places it consumes: the
-    /// places one level below the place it collapses into that the phase
-    /// holds at some point.
-    fn collapse_effects(
-        &self,
-        actions: &[&PcgAction<'vir>],
-        effects: &mut [Effects<Resource<'vir>>],
-        available: &Available<'vir>,
-    ) {
-        let mut places = available.places.clone();
-        for action_effects in effects.iter() {
-            for resource in action_effects
-                .produces
-                .iter()
-                .chain(&action_effects.consumes)
-            {
-                if let Resource::Place(MaybeLabelledPlace::Current(place)) = resource {
-                    places.insert(*place);
-                }
-            }
-        }
-        for (action, action_effects) in actions.iter().zip(effects.iter_mut()) {
-            let PcgAction::Owned(owned) = action else {
-                continue;
-            };
-            let RepackOp::Collapse(collapse) = owned.kind() else {
-                continue;
-            };
-            if matches!(collapse.capability(), CapabilityKind::Write) {
-                continue;
-            }
-            let to = collapse.to();
-            action_effects.consumes.extend(
-                places
-                    .iter()
-                    .filter(|place| {
-                        place.local == to.local
-                            && place.projection.len() == to.projection.len() + 1
-                            && place.projection.starts_with(to.projection)
-                    })
-                    .map(|place| Resource::Place((*place).into())),
-            );
-        }
-    }
-
-    /// The effects of adding or removing `edge` (see
-    /// `pcs_handle_edge_conditionless`).
-    fn edge_effects(
-        &mut self,
-        edge: &BorrowPcgEdge<'vir>,
-        edge_action: EdgeAction,
-        after: &BorrowsGraph<'vir>,
-    ) -> EncodeResult<'vir, Effects<Resource<'vir>>, E> {
-        let mut effects = Effects::default();
-        match edge.kind() {
-            // Removing a borrow unfolds the predicate at the reference's own
-            // position, which gives back the lent place.
-            BorrowPcgEdgeKind::Borrow(borrow) if borrow.is_mut() && edge_action.is_remove() => {
-                let assigned = borrow.assigned_ref();
-                let reference = if let Some(holder) =
-                    self.borrow_holder(edge, borrow.holder().is_some())
-                {
-                    let reference = self
-                        .holder_path(holder, assigned)
-                        .last()
-                        .map(|(_, child)| child.node);
-                    for (node, children) in self.holder_unfolds(edge.kind(), holder, assigned) {
-                        effects.extend(self.node_effects(node, &children, FoldOrUnfold::Unfold)?);
-                    }
-                    reference
-                } else {
-                    // A reference moved into an aggregate is unfolded by its
-                    // value too (see `pcs_handle_edge_conditionless`), once the
-                    // removal of the aggregate edge, if in the phase, gives it
-                    // its predicate.
-                    self.borrow_holder(edge, true)
-                };
-                if let Some(reference) = reference {
-                    // What the holder's unfolds produce is taken from them.
-                    for resource in self.top_level(reference)? {
-                        match effects.produces.iter().position(|made| *made == resource) {
-                            Some(index) => {
-                                effects.produces.swap_remove(index);
-                            }
-                            None => effects.consumes.push(resource),
-                        }
-                    }
-                }
-                effects
-                    .produces
-                    .push(Resource::Place(borrow.blocked_place()));
-            }
-            BorrowPcgEdgeKind::Aggregate(aggregate) => {
-                let target = aggregate.target();
-                if self.aggregate_moves_predicates(target, edge_action) {
-                    let mut parts = self.aggregate_operand_nodes(aggregate, target);
-                    if edge_action.is_remove() {
-                        parts.extend(self.held_reference_parts(target));
-                    }
-                    effects.extend(self.node_effects(
-                        target,
-                        &parts,
-                        FoldOrUnfold::for_joining_action(edge_action),
-                    )?);
-                }
-            }
-            BorrowPcgEdgeKind::BorrowFlow(borrow_flow)
-                if matches!(
-                    borrow_flow.kind(),
-                    BorrowFlowEdgeKind::BorrowOutlives {
-                        regions_equal: true
-                    }
-                ) && edge_action.is_add() =>
-            {
-                let sources = local_node(borrow_flow.long())
-                    .map(|node| Child {
-                        node,
-                        part: super::Part::Referent,
-                    })
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                effects.extend(self.node_effects(
-                    borrow_flow.short(),
-                    &sources,
-                    FoldOrUnfold::Fold,
-                )?);
-            }
-            BorrowPcgEdgeKind::BorrowFlow(borrow_flow)
-                if borrow_flow.kind().is_future_from_borrow()
-                    && borrow_flow.short().label() != Some(LifetimeProjectionLabel::Future)
-                    && edge_action.is_add() =>
-            {
-                if let Some(borrower) = local_node(borrow_flow.long()) {
-                    let lender = Child {
-                        node: borrow_flow.short(),
-                        part: super::Part::Referent,
-                    };
-                    effects.extend(self.node_effects(borrower, &[lender], FoldOrUnfold::Unfold)?);
-                }
-            }
-            // Adding a dereference unfolds the reference: a `&mut`'s predicate
-            // at its own position, held by the reference's node that the
-            // edge blocks, or a box's owned predicate; removing it folds the
-            // reference again.
-            BorrowPcgEdgeKind::Deref(deref) => {
-                let (reference, referent) = (deref.blocked_place(), deref.deref_place());
-                let place = reference.place();
-                if !(place.is_shared_ref(self.pcg_ctxt())
-                    || place.projects_shared_ref(self.pcg_ctxt()))
-                {
-                    let ty = place.ty(self.pcg_ctxt()).ty;
-                    let of_reference = if matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut)) {
-                        match edge
-                            .blocked_nodes(self.pcg_ctxt())
-                            .find_map(|node| match node {
-                                PcgNode::LifetimeProjection(node) => local_node(node),
-                                PcgNode::Place(_) => None,
-                            }) {
-                            Some(node) => self.top_level(node)?,
-                            None => Vec::new(),
-                        }
-                    } else {
-                        vec![Resource::Place(reference)]
-                    };
-                    let of_referent = vec![Resource::Place(referent)];
-                    let (consumes, produces) = match edge_action {
-                        EdgeAction::Add => (of_reference, of_referent),
-                        EdgeAction::Remove => (of_referent, of_reference),
-                    };
-                    effects.consumes.extend(consumes);
-                    effects.produces.extend(produces);
-                }
-            }
-            BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) => match expansion.base() {
-                PcgNode::LifetimeProjection(base)
-                    if self.expansion_moves_predicates(base, edge_action, Some(after)) =>
-                {
-                    let children = expansion
-                        .expansion()
-                        .into_iter()
-                        .filter_map(|child| match child {
-                            PcgNode::LifetimeProjection(child) => Child::of_place(base, child),
-                            PcgNode::Place(_) => None,
-                        })
-                        .collect::<Vec<_>>();
-                    effects.extend(self.node_effects(
-                        base,
-                        &children,
-                        FoldOrUnfold::for_action(edge_action),
-                    )?);
-                }
-                PcgNode::Place(base) => {
-                    let parts = expansion
-                        .expansion()
-                        .into_iter()
-                        .filter_map(|child| match child {
-                            PcgNode::Place(part) => Some(Resource::Place(part)),
-                            PcgNode::LifetimeProjection(_) => None,
-                        })
-                        .collect::<Vec<_>>();
-                    let base = vec![Resource::Place(base)];
-                    let (consumes, produces) = match edge_action {
-                        EdgeAction::Add => (base, parts),
-                        EdgeAction::Remove => (parts, base),
-                    };
-                    effects.consumes.extend(consumes);
-                    effects.produces.extend(produces);
-                }
-                _ => {}
-            },
-            BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(FunctionCallOrLoop::FunctionCall(
-                call_edge,
-            ))) if edge_action.is_remove() => {
-                let block = call_edge.metadata().location().block;
-                if !self.wandless_calls.contains(&block) {
-                    effects.consumes.push(Resource::Wand(block));
-                }
-            }
-            _ => {}
-        }
-        Ok(effects)
-    }
-
-    /// The parts of `aggregate`, an aggregate edge into `target`, and the other
-    /// nodes of the parts' places: unfolding `target` gives the parts'
-    /// places back all their predicates at the positions of `target`'s
-    /// lifetime, also those whose edges into `target` the PCG removed, e.g.
-    /// when it moved a reference's borrow along with the value.
-    fn aggregate_operand_nodes(
-        &self,
-        aggregate: &AggregateEdge<'vir>,
-        target: NodeLp<'vir>,
-    ) -> Vec<Child<'vir>> {
-        let ctxt = self.pcg_ctxt();
-        let mut children = self.aggregate_parts(aggregate, target);
-        for part in children.clone() {
-            if matches!(part.part, super::Part::Rest) {
-                continue;
-            }
-            let place = part.node.base();
-            let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> =
-                ctxt.extract_regions(place.place().ty(ctxt).ty);
-            for lifetime in lifetimes {
-                if let Some(node) =
-                    LifetimeProjection::new(place, lifetime, part.node.label(), ctxt)
-                    && !children.iter().any(|child| child.node == node)
-                {
-                    children.push(Child {
-                        node,
-                        part: part.part,
-                    });
-                }
-            }
-        }
-        children
-    }
-
-    /// The effects of giving `lender` back what `holder` holds of it through
-    /// the parts of its aggregate (see `hand_back_through_parts`).
-    fn hand_back_effects(
-        &mut self,
-        holder: NodeLp<'vir>,
-        lender: Child<'vir>,
-    ) -> EncodeResult<'vir, Effects<Resource<'vir>>, E> {
-        let Some(aggregate) = self.holder_aggregate(holder) else {
-            return Ok(Effects::default());
-        };
-        let parts = self.aggregate_parts(&aggregate, holder);
-        let mut effects = Effects::default();
-        if !self.aggregate_moves_predicates(holder, EdgeAction::Remove) {
-            let operands = self.aggregate_operand_nodes(&aggregate, holder);
-            effects.extend(self.node_effects(holder, &operands, FoldOrUnfold::Unfold)?);
-        }
-        for part in parts {
-            let ty = part.node.base().place().ty(self.pcg_ctxt()).ty;
-            if matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut)) {
-                effects.extend(self.node_effects(part.node, &[lender], FoldOrUnfold::Unfold)?);
-            } else {
-                effects.extend(self.hand_back_effects(part.node, lender)?);
-            }
-        }
-        Ok(effects)
-    }
-
-    /// The effects of folding or unfolding `base` from or toward `children`
-    /// (see `fold_or_unfold_node_as`).
-    /// A fold of a current node also requires the predicates of the other
-    /// nodes of its place at the positions enclosing its own, which its keys
-    /// read through. The node of an enum's variant has the enum's
-    /// predicates: its edges move them, though their encoding does nothing.
-    fn node_effects(
-        &mut self,
-        base: NodeLp<'vir>,
-        children: &[Child<'vir>],
-        fold_or_unfold: FoldOrUnfold,
-    ) -> EncodeResult<'vir, Effects<Resource<'vir>>, E> {
-        let mut effects = Effects::default();
-        if base.label() == Some(LifetimeProjectionLabel::Future) || !self.holds_predicates(base) {
-            return Ok(effects);
-        }
-        let Some(folded) = self.folded_positions(base, children)? else {
-            return Ok(effects);
-        };
-        let of_base = folded
-            .positions
-            .iter()
-            .map(|&p| Resource::Ind(base, p))
-            .collect::<Vec<_>>();
-        let mut of_children = Vec::new();
-        for &child in children {
-            if !self.holds_predicates(child.node) {
-                continue;
-            }
-            for q in self.child_positions(&folded, base, child)? {
-                of_children.push(Resource::Ind(child.node, q));
-            }
-        }
-        match fold_or_unfold {
-            FoldOrUnfold::Unfold => {
-                effects.consumes = of_base;
-                effects.produces = of_children;
-            }
-            FoldOrUnfold::Fold => {
-                effects.consumes = of_children;
-                effects.produces = of_base;
-                if base.label().is_none() {
-                    effects.requires = self.enclosing_resources(base, &folded)?;
-                }
-            }
-        }
-        Ok(effects)
-    }
-
-    /// The predicates of the other nodes of `base`'s place at the positions
-    /// enclosing those of `folded`.
-    fn enclosing_resources(
-        &mut self,
-        base: NodeLp<'vir>,
-        folded: &super::FoldedPositions<'vir>,
-    ) -> EncodeResult<'vir, Vec<Resource<'vir>>, E> {
-        let enclosing = folded
-            .positions
-            .iter()
-            .flat_map(|&p| folded.nodes.enclosing(p).iter().copied())
-            .collect::<FxHashSet<_>>();
-        if enclosing.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ctxt = self.pcg_ctxt();
-        let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> = ctxt.extract_regions(folded.ty);
-        let mut resources = Vec::new();
-        for lifetime in lifetimes {
-            let Some(node) = LifetimeProjection::new(base.base(), lifetime, base.label(), ctxt)
-            else {
-                continue;
-            };
-            if node == base {
-                continue;
-            }
-            let (_, _, positions) = self.node_positions(node)?;
-            resources.extend(
-                positions
-                    .into_iter()
-                    .filter(|p| enclosing.contains(p))
-                    .map(|p| Resource::Ind(node, p)),
-            );
-        }
-        Ok(resources)
-    }
-
-    /// The predicates of `node` at its positions that no other position of its
-    /// place encloses, e.g. a reference's own.
-    fn top_level(&mut self, node: NodeLp<'vir>) -> EncodeResult<'vir, Vec<Resource<'vir>>, E> {
-        if node.label() == Some(LifetimeProjectionLabel::Future) || !self.holds_predicates(node) {
-            return Ok(Vec::new());
-        }
-        let (_, nodes, positions) = self.node_positions(node)?;
-        Ok(positions
-            .into_iter()
-            .filter(|&p| nodes.enclosing(p).is_empty())
-            .map(|p| Resource::Ind(node, p))
-            .collect())
-    }
-
-    /// Whether `node` has predicates: a node of a place behind a shared
-    /// reference has none (see `has_own_predicates`).
-    fn holds_predicates(&self, node: NodeLp<'vir>) -> bool {
-        let place = node.base().place();
-        !(place.is_shared_ref(self.pcg_ctxt()) || place.projects_shared_ref(self.pcg_ctxt()))
-    }
 }
 
-impl<R> Effects<R> {
-    fn extend(&mut self, other: Effects<R>) {
-        self.requires.extend(other.requires);
-        self.consumes.extend(other.consumes);
-        self.relabels.extend(other.relabels);
-        self.produces.extend(other.produces);
+impl<R: PartialEq> Effects<R> {
+    /// Appends `next`; what it consumes of what these produce cancels out.
+    pub(super) fn then(&mut self, next: Effects<R>) {
+        for resource in next.requires {
+            if !self.produces.contains(&resource) {
+                self.requires.push(resource);
+            }
+        }
+        for resource in next.consumes {
+            match self.produces.iter().position(|made| *made == resource) {
+                Some(i) => {
+                    self.produces.remove(i);
+                }
+                None => self.consumes.push(resource),
+            }
+        }
+        self.relabels.extend(next.relabels);
+        self.produces.extend(next.produces);
     }
 }
 
