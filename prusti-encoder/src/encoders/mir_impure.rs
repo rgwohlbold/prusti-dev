@@ -268,8 +268,9 @@ where
     pub phase_renames: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
     /// The edges whose removal in the phase redirects them rather than ends
     /// them: a borrow the phase also adds assigned to another reference (the
-    /// one the borrow's reference is moved into), and the assignment edge
-    /// between the two references.
+    /// one the borrow's reference is moved into) or held by another place or
+    /// version (e.g. the collapsed place, which holds its parts' borrows),
+    /// and the assignment edge between the two references.
     pub phase_redirected: FxHashSet<BorrowPcgEdgeKind<'vir>>,
     /// The aggregate edges the phase adds in place of ones whose removal
     /// redirects them, without the redirected sources: what they say, the
@@ -278,6 +279,9 @@ where
     /// The targets of the aggregate edges whose removal in the phase unfolds
     /// them (see `aggregate_removal_unfolds`).
     pub phase_unfolded_aggregates: FxHashSet<NodeLp<'vir>>,
+    /// The expansions of lifetime projections whose removal in the phase
+    /// folds their base again (see `expanded_at_phase_start`).
+    pub phase_folded_expansions: FxHashSet<BorrowPcgEdgeKind<'vir>>,
     /// For each node, by its name at the start of the phase, on the way from
     /// a holder to a reference whose borrow the phase removes: the first such
     /// removal in the PCG's order, which unfolds it, and its parts toward all
@@ -659,8 +663,7 @@ fn redirected_edges<'vir>(actions: &[&PcgAction<'vir>]) -> Redirected<'vir> {
         let Some(added) = borrows(false).find(|added| {
             added.blocked_place() == removed.blocked_place()
                 && added.region() == removed.region()
-                && (added.assigned_ref(), added.holder())
-                    != (removed.assigned_ref(), removed.holder())
+                && *added != removed
         }) else {
             continue;
         };
@@ -3248,7 +3251,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     }
 
     /// Whether the PCG state at the start of the phase expands `node` (or the
-    /// node an earlier action of the phase renamed to it) into parts.
+    /// node an earlier action of the phase renamed to it) into parts that
+    /// keep its contents during the phase: not if the phase removes the
+    /// expansion by folding `node` again.
     fn expanded_at_phase_start(&self, node: NodeLp<'vir>) -> bool {
         let Some((pcg, _)) = self.phase_start.as_ref() else {
             return false;
@@ -3256,6 +3261,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         pcg.borrow_pcg()
             .graph()
             .edges()
+            .filter(|edge| !self.phase_folded_expansions.contains(edge.kind()))
             .any(|edge| match edge.kind() {
                 BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) => match expansion.base() {
                     PcgNode::LifetimeProjection(base) => {
@@ -3410,8 +3416,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 if let Some(holder_node) = holder_node {
                     // The reference is a part of its holder's place: its
                     // predicate is held inside the holder's, and its value is
-                    // a part of the holder's (see `place_read_in`).
-                    self.unfold_holder(edge.kind(), holder_node, assigned)?;
+                    // a part of the holder's (see `place_read_in`). The path
+                    // to it is in the holder's version, whose label it has.
+                    self.unfold_holder(edge.kind(), holder_node, borrow.assigned_ref())?;
                     // A labelled reference is read as the current place it
                     // was in the state at its label, e.g. before the holder
                     // was moved.
@@ -3991,6 +3998,28 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             })
             .filter(|target| self.aggregate_moves_predicates(*target, EdgeAction::Remove))
             .collect();
+        self.phase_folded_expansions = actions
+            .iter()
+            .filter_map(|action| match action {
+                PcgAction::Borrow(action) => match action.kind() {
+                    BorrowPcgActionKind::RemoveEdge(edge) => match edge.kind() {
+                        BorrowPcgEdgeKind::BorrowPcgExpansion(expansion)
+                            if let PcgNode::LifetimeProjection(base) = expansion.base()
+                                && self.expansion_moves_predicates(
+                                    base,
+                                    EdgeAction::Remove,
+                                    Some(after),
+                                ) =>
+                        {
+                            Some(edge.kind().clone())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                PcgAction::Owned(_) => None,
+            })
+            .collect();
         self.phase_applied_calls.clear();
         let (order, mut renames_before) = self.phase_order(&actions, after)?;
         for i in order {
@@ -4004,6 +4033,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         }
         self.phase_currents.clear();
         self.phase_unfolded_aggregates.clear();
+        self.phase_folded_expansions.clear();
         self.phase_holder_unfolds.clear();
         Ok(())
     }

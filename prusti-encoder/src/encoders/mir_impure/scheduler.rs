@@ -800,7 +800,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     self.borrow_holder(edge, true)
                 };
                 if let Some(reference) = reference {
-                    effects.consumes.extend(self.top_level(reference)?);
+                    // What the holder's unfolds produce is taken from them.
+                    for resource in self.top_level(reference)? {
+                        match effects.produces.iter().position(|made| *made == resource) {
+                            Some(index) => {
+                                effects.produces.swap_remove(index);
+                            }
+                            None => effects.consumes.push(resource),
+                        }
+                    }
                 }
                 effects
                     .produces

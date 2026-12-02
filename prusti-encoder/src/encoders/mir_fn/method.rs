@@ -377,6 +377,7 @@ impl TaskEncoder for MethodEnc {
                     phase_redirected: Default::default(),
                     phase_replacements: Default::default(),
                     phase_unfolded_aggregates: Default::default(),
+                    phase_folded_expansions: Default::default(),
                     phase_holder_unfolds: Default::default(),
                     phase_currents: Default::default(),
                     phase_applied_calls: Default::default(),
