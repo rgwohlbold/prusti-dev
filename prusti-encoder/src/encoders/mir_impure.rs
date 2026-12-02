@@ -1111,6 +1111,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         footprint: Option<&mut Footprint<'_, 'vir>>,
     ) -> EncodeResult<'vir, (), E> {
         let plan = self.plan_edge(cx, edge, edge_action, after, edge_to_loop)?;
+        let effects = self.plan_effects(&plan, &cx.held)?;
+        cx.held.apply(&effects);
         self.emit_plan(&plan, borrows_state, footprint)
     }
 
@@ -2833,20 +2835,25 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 
     /// The unfolds of the removal of `edge`, a borrow whose reference
     /// `assigned` `holder` holds, on the way from `holder` to the reference:
-    /// a node is unfolded once in the phase, by the first removal of a borrow
-    /// through it, into the parts toward all the phase's removed borrows
-    /// through it. A node that the phase's removal of an aggregate edge
-    /// unfolds, or that the graph at the start of the phase expands, is not.
+    /// a node is unfolded if its predicates are held before the removal, by
+    /// the first removal of a borrow through it, into the parts toward all
+    /// the phase's removed borrows through it. Otherwise its parts hold its
+    /// contents, e.g. those of its expansion or of an aggregate edge's
+    /// removal, or an earlier removal unfolded it.
     fn holder_unfolds(
-        &self,
+        &mut self,
         cx: &PlanningCtxt<'vir>,
         edge: &BorrowPcgEdgeKind<'vir>,
         holder: NodeLp<'vir>,
         assigned: MaybeLabelledPlace<'vir>,
-    ) -> Vec<(NodeLp<'vir>, Vec<Child<'vir>>)> {
+    ) -> EncodeResult<'vir, Vec<(NodeLp<'vir>, Vec<Child<'vir>>)>, E> {
         let mut unfolds = Vec::new();
         for (node, child) in self.holder_path(holder, assigned) {
-            if self.expanded_at_phase_start(cx, node) || cx.aggregate_removal_unfolds(node) {
+            if !self
+                .top_level(node)?
+                .iter()
+                .all(|resource| cx.held.contains(resource))
+            {
                 continue;
             }
             let start_name = cx
@@ -2869,7 +2876,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 None => unfolds.push((node, vec![child])),
             }
         }
-        unfolds
+        Ok(unfolds)
     }
 
     /// The parts of `target`, a node of a place that holds the references of
@@ -2943,26 +2950,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         self.phase.redirected.iter().any(|kind| {
             matches!(kind, BorrowPcgEdgeKind::Borrow(borrow) if borrow.blocking_place() == place)
         })
-    }
-
-    /// Whether the PCG state at the start of the phase expands `node` (or the
-    /// node an earlier action of the phase renamed to it) into parts.
-    fn expanded_at_phase_start(&self, cx: &PlanningCtxt<'vir>, node: NodeLp<'vir>) -> bool {
-        let Some((pcg, _)) = self.phase.start.as_ref() else {
-            return false;
-        };
-        pcg.borrow_pcg()
-            .graph()
-            .edges()
-            .any(|edge| match edge.kind() {
-                BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) => match expansion.base() {
-                    PcgNode::LifetimeProjection(base) => {
-                        base == node || cx.renames.get(&base) == Some(&node)
-                    }
-                    PcgNode::Place(_) => false,
-                },
-                _ => false,
-            })
     }
 
     /// The aggregate edge into `holder` in the PCG state at the start of the
@@ -3103,7 +3090,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let actions = UnblockGraph::for_nodes(given_back, state, ctxt)
             .actions(ctxt)
             .unwrap();
-        let mut cx = PlanningCtxt::default();
+        let mut cx = PlanningCtxt {
+            held: scheduler::Held::new(self.available_at_phase_start()),
+            ..PlanningCtxt::default()
+        };
         for action in &actions {
             let edge_action = match action {
                 BorrowPcgUnblockAction::RemoveEdge(_, semantics) => EdgeAction::Remove(*semantics),
@@ -3127,7 +3117,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         borrows_state: &BorrowsState<'_, 'vir>,
         footprint: &mut Footprint<'_, 'vir>,
     ) -> EncodeResult<'vir, (), E> {
-        let mut cx = PlanningCtxt::default();
+        let mut cx = PlanningCtxt {
+            held: scheduler::Held::new(self.available_at_phase_start()),
+            ..PlanningCtxt::default()
+        };
         let actions = footprint.actions;
         for action in actions {
             let edge_action = match action {

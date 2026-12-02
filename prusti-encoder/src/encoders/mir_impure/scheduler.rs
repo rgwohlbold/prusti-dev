@@ -237,7 +237,8 @@ impl<'vir> Resource<'vir> {
 /// them back when that becomes current; every place with capability E, e or
 /// R holds its owned predicate; and every call edge in the graph holds the
 /// call's wands.
-struct Available<'vir> {
+#[derive(Default)]
+pub(super) struct Available<'vir> {
     places: FxHashSet<Place<'vir>>,
     leaves: FxHashSet<NodeLp<'vir>>,
     in_graph: FxHashSet<NodeLp<'vir>>,
@@ -273,19 +274,29 @@ impl<'vir> Available<'vir> {
 /// The resources held at a point of the phase in the PCG's order: those
 /// available at the start that no action consumed since, and those that an
 /// action produced since.
-pub(super) struct Held<'a, 'vir> {
-    available: &'a Available<'vir>,
+#[derive(Default)]
+pub(super) struct Held<'vir> {
+    available: Available<'vir>,
     consumed: FxHashSet<Resource<'vir>>,
     produced: FxHashSet<Resource<'vir>>,
 }
 
-impl<'vir> Held<'_, 'vir> {
+impl<'vir> Held<'vir> {
+    /// What is held at the start of a phase, before any of its actions.
+    pub(super) fn new(available: Available<'vir>) -> Self {
+        Self {
+            available,
+            consumed: FxHashSet::default(),
+            produced: FxHashSet::default(),
+        }
+    }
+
     pub(super) fn contains(&self, resource: &Resource<'vir>) -> bool {
         self.produced.contains(resource)
             || (self.available.contains(resource) && !self.consumed.contains(resource))
     }
 
-    fn apply(&mut self, effects: &Effects<Resource<'vir>>) {
+    pub(super) fn apply(&mut self, effects: &Effects<Resource<'vir>>) {
         for resource in effects.consumes.iter().chain(&effects.relabels) {
             self.produced.remove(resource);
             self.consumed.insert(*resource);
@@ -370,7 +381,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, (Vec<Plan<'a, 'vir>>, Vec<usize>), E> {
-        let available = self.available_at_phase_start();
+        cx.held = Held::new(self.available_at_phase_start());
         // The renames before each action, and the nodes made current.
         let mut renames_before = Vec::with_capacity(actions.len());
         for action in actions {
@@ -383,23 +394,19 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
         }
         self.record_holder_unfolds(cx, actions, &renames_before);
-        let mut held = Held {
-            available: &available,
-            consumed: FxHashSet::default(),
-            produced: FxHashSet::default(),
-        };
         let mut plans = Vec::with_capacity(actions.len());
         let mut effects = Vec::with_capacity(actions.len());
         for (action, renames) in actions.iter().zip(renames_before) {
             cx.renames = renames;
             let plan = self.plan_action(cx, action, after, edge_to_loop)?;
-            let plan_effects = self.plan_effects(&plan, &held)?;
-            held.apply(&plan_effects);
+            let plan_effects = self.plan_effects(&plan, &cx.held)?;
+            cx.held.apply(&plan_effects);
             plans.push(plan);
             effects.push(plan_effects);
         }
         cx.renames.clear();
-        collapse_effects(&plans, &mut effects, &available);
+        let available = &cx.held.available;
+        collapse_effects(&plans, &mut effects, available);
         let conditions = actions
             .iter()
             .map(|action| self.branch_choices(action))
@@ -512,7 +519,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .collect()
     }
 
-    fn available_at_phase_start(&self) -> Available<'vir> {
+    pub(super) fn available_at_phase_start(&self) -> Available<'vir> {
         let mut available = Available {
             places: FxHashSet::default(),
             leaves: FxHashSet::default(),
