@@ -257,55 +257,24 @@ where
     /// While a package script is encoded, the label of the state before the
     /// package, in which the script reads current places.
     pub package_label: Option<&'vir str>,
-    /// What the encoding of the actions of the PCG phase being encoded
-    /// knows about the phase (see `Phase`).
-    pub phase: Phase<'enc, 'vir>,
+    /// What emitting the actions of the PCG phase being encoded reads about
+    /// the phase.
+    pub phase: PhaseState<'enc, 'vir>,
     /// The results of the `&mut` unsizing coercions undone so far.
     pub undone_coercions: FxHashSet<mir::Local>,
 
     pub encoded_blocks: Vec<vir::CfgBlock<'vir>>, // TODO: use IndexVec ?
 }
 
-/// What the encoding of a PCG phase's actions knows about the phase. All but
-/// `start` are reset by `pcg_actions`.
-pub struct Phase<'enc, 'vir> {
+/// What emitting a PCG phase's steps reads about the phase. Planning reads
+/// it too, along with its own `PlanningCtxt`.
+#[derive(Default)]
+pub struct PhaseState<'enc, 'vir> {
     /// The PCG state at the start of the phase, and its label.
     pub start: Option<(Pcg<'enc, 'vir>, BodyLabel)>,
-    /// The nodes renamed by the actions before the current one in the PCG's
-    /// order: new names by names at the start.
-    pub renames: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
     /// The removed edges that the phase redirects rather than ends, e.g. a
     /// borrow whose reference is moved into another one.
     pub redirected: FxHashSet<BorrowPcgEdgeKind<'vir>>,
-    /// The aggregate edges the phase adds in place of redirected ones.
-    pub replacements: FxHashSet<BorrowPcgEdgeKind<'vir>>,
-    /// The targets that the phase's aggregate edge removals unfold.
-    pub unfolded_aggregates: FxHashSet<NodeLp<'vir>>,
-    /// For each node between a holder and a reference whose borrow the phase
-    /// removes: the first such removal, which unfolds it, and its parts
-    /// toward all those references (see `holder_unfolds`).
-    pub holder_unfolds: FxHashMap<NodeLp<'vir>, (BorrowPcgEdgeKind<'vir>, Vec<Child<'vir>>)>,
-    /// The future nodes the phase makes current, with their current names.
-    pub currents: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
-    /// The calls whose wands the phase applies (by its first removal of one
-    /// of their edges).
-    pub applied_calls: Vec<mir::BasicBlock>,
-}
-
-impl<'enc, 'vir> Phase<'enc, 'vir> {
-    /// The state of a phase that starts in `start`.
-    pub fn new(start: Option<(Pcg<'enc, 'vir>, BodyLabel)>) -> Self {
-        Self {
-            start,
-            renames: Default::default(),
-            redirected: Default::default(),
-            replacements: Default::default(),
-            unfolded_aggregates: Default::default(),
-            holder_unfolds: Default::default(),
-            currents: Default::default(),
-            applied_calls: Default::default(),
-        }
-    }
 }
 
 /// A lifetime-projection node of a local place.
@@ -639,14 +608,14 @@ fn names_node<'vir>(
 }
 
 /// The edges whose removal by `actions` redirects them, and the edges that
-/// `actions` add in place of some of them (see `Phase::redirected`).
+/// `actions` add in place of some of them (see `PhaseState::redirected`).
 type Redirected<'vir> = (
     FxHashSet<BorrowPcgEdgeKind<'vir>>,
     FxHashSet<BorrowPcgEdgeKind<'vir>>,
 );
 
 /// The edges whose removal by `actions` redirects them, and the aggregate
-/// edges they add in place of removed ones (see `Phase::redirected`).
+/// edges they add in place of removed ones (see `PhaseState::redirected`).
 fn redirected_edges<'vir>(actions: &[&PcgAction<'vir>]) -> Redirected<'vir> {
     let edges = |remove: bool| {
         actions.iter().filter_map(move |action| match action {
@@ -858,6 +827,8 @@ macro_rules! comment {
 }
 
 mod steps;
+
+use steps::PlanningCtxt;
 
 /// Snapshots of the current statement's operands, captured between the
 /// `PreOperands` and `PostOperands` repacks by
@@ -1270,10 +1241,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         edge_action: EdgeAction,
         after: Option<&BorrowsGraph<'vir>>,
         edge_to_loop: bool,
-        to_skip: &mut Vec<mir::BasicBlock>,
+        cx: &mut PlanningCtxt<'vir>,
         footprint: Option<&mut Footprint<'_, 'vir>>,
     ) -> EncodeResult<'vir, (), E> {
-        let plan = self.plan_edge(edge, edge_action, after, edge_to_loop, to_skip)?;
+        let plan = self.plan_edge(cx, edge, edge_action, after, edge_to_loop)?;
         self.emit_plan(&plan, borrows_state, footprint)
     }
 
@@ -1300,27 +1271,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         }
     }
 
-    /// Records the renames of an action of the phase (see `Phase::renames`).
-    fn record_renames(&mut self, renamed: &[NodeReplacement<'vir>]) {
-        for replacement in renamed {
-            if let (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) =
-                (replacement.from(), replacement.to())
-                && let (Some(from), Some(to)) = (local_node(from), local_node(to))
-            {
-                for name in self.phase.renames.values_mut() {
-                    if *name == from {
-                        *name = to;
-                    }
-                }
-                self.phase.renames.entry(from).or_insert(to);
-            }
-        }
-    }
-
     /// The parts of `to` whose `FromExpansion` edges lead into `from`, the
     /// future node that becomes current as `to`, under their current names.
     /// A part that is still a future node has not given anything back.
-    fn expansion_parts_of_future(&self, from: NodeLp<'vir>, to: NodeLp<'vir>) -> Vec<Child<'vir>> {
+    fn expansion_parts_of_future(
+        &self,
+        cx: &PlanningCtxt<'vir>,
+        from: NodeLp<'vir>,
+        to: NodeLp<'vir>,
+    ) -> Vec<Child<'vir>> {
         let parts = self
             .phase
             .start
@@ -1343,7 +1302,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .unwrap_or_default();
         parts
             .into_iter()
-            .map(|part| self.phase.renames.get(&part).copied().unwrap_or(part))
+            .map(|part| cx.renames.get(&part).copied().unwrap_or(part))
             .filter(|part| part.label() != Some(LifetimeProjectionLabel::Future))
             .filter_map(|part| Child::of_place(to, part))
             .collect()
@@ -1358,7 +1317,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// what flows into one that stays a future node in the phase flows on
     /// into `node`, so the sources of its future edges are taken from in
     /// turn.
-    fn future_borrowers(&self, node: NodeLp<'vir>) -> Vec<ReturnedBy<'vir>> {
+    fn future_borrowers(
+        &self,
+        cx: &PlanningCtxt<'vir>,
+        node: NodeLp<'vir>,
+    ) -> Vec<ReturnedBy<'vir>> {
         let mut sources = Vec::new();
         if let Some((pcg, _)) = self.phase.start.as_ref() {
             let graph = pcg.borrow_pcg().graph();
@@ -1383,7 +1346,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         continue;
                     };
                     if source.label() == Some(LifetimeProjectionLabel::Future)
-                        && !self.phase.currents.contains_key(&source)
+                        && !cx.currents.contains_key(&source)
                     {
                         todo.push((source, true));
                     } else if kind.is_future_from_expansion()
@@ -1401,19 +1364,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
         }
         sources
-    }
-
-    /// The name of `borrower`, a node of the PCG state at the start of the
-    /// phase, when the take from it is encoded: its current name if the
-    /// phase makes it current, else its name after the actions of the phase
-    /// before the encoded one.
-    fn borrower_name(&self, borrower: NodeLp<'vir>) -> NodeLp<'vir> {
-        self.phase
-            .currents
-            .get(&borrower)
-            .or_else(|| self.phase.renames.get(&borrower))
-            .copied()
-            .unwrap_or(borrower)
     }
 
     /// The `&mut` unsizing coercion whose result `result` is, if any, in the
@@ -3021,34 +2971,29 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// through it, into the parts toward all the phase's removed borrows
     /// through it. A node that the phase's removal of an aggregate edge
     /// unfolds, or that the graph at the start of the phase expands, is not.
-    pub(super) fn holder_unfolds(
+    fn holder_unfolds(
         &self,
+        cx: &PlanningCtxt<'vir>,
         edge: &BorrowPcgEdgeKind<'vir>,
         holder: NodeLp<'vir>,
         assigned: MaybeLabelledPlace<'vir>,
     ) -> Vec<(NodeLp<'vir>, Vec<Child<'vir>>)> {
         let mut unfolds = Vec::new();
         for (node, child) in self.holder_path(holder, assigned) {
-            if self.expanded_at_phase_start(node) || self.aggregate_removal_unfolds(node) {
+            if self.expanded_at_phase_start(cx, node) || cx.aggregate_removal_unfolds(node) {
                 continue;
             }
-            let start_name = self
-                .phase
+            let start_name = cx
                 .renames
                 .iter()
                 .find_map(|(from, to)| (*to == node).then_some(*from))
                 .unwrap_or(node);
-            match self.phase.holder_unfolds.get(&start_name) {
+            match cx.holder_unfolds.get(&start_name) {
                 Some((first, children)) if first == edge => {
                     let children = children
                         .iter()
                         .map(|child| Child {
-                            node: self
-                                .phase
-                                .renames
-                                .get(&child.node)
-                                .copied()
-                                .unwrap_or(child.node),
+                            node: cx.renames.get(&child.node).copied().unwrap_or(child.node),
                             part: child.part,
                         })
                         .collect();
@@ -3059,15 +3004,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
         }
         unfolds
-    }
-
-    /// Whether the phase's removal of an aggregate edge into `node` (or into
-    /// the node an earlier action of the phase renamed to it) unfolds it.
-    fn aggregate_removal_unfolds(&self, node: NodeLp<'vir>) -> bool {
-        self.phase
-            .unfolded_aggregates
-            .iter()
-            .any(|target| *target == node || self.phase.renames.get(target) == Some(&node))
     }
 
     /// The parts of `target`, a node of a place that holds the references of
@@ -3085,7 +3021,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 continue;
             };
             // A borrow the phase moves back to the operand of the aggregate
-            // edge is given back by the operand (see `Phase::redirected`).
+            // edge is given back by the operand (see `PhaseState::redirected`).
             if !borrow.is_mut()
                 || borrow.holder().map(|holder| holder.place()) != Some(target.base().place())
                 || self.phase.redirected.contains(edge.kind())
@@ -3135,7 +3071,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     }
 
     /// Whether `place` is the operand of an aggregate whose edge out of it
-    /// the phase removes to redirect its borrows (see `Phase::redirected`).
+    /// the phase removes to redirect its borrows (see `PhaseState::redirected`).
     fn redirected_from(&self, place: MaybeLabelledPlace<'vir>) -> bool {
         let of_place = |lp| local_node(lp).is_some_and(|lp: NodeLp<'vir>| lp.base() == place);
         self.phase.redirected.iter().any(|kind| match kind {
@@ -3148,7 +3084,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 
     /// Whether the PCG state at the start of the phase expands `node` (or the
     /// node an earlier action of the phase renamed to it) into parts.
-    fn expanded_at_phase_start(&self, node: NodeLp<'vir>) -> bool {
+    fn expanded_at_phase_start(&self, cx: &PlanningCtxt<'vir>, node: NodeLp<'vir>) -> bool {
         let Some((pcg, _)) = self.phase.start.as_ref() else {
             return false;
         };
@@ -3158,7 +3094,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .any(|edge| match edge.kind() {
                 BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) => match expansion.base() {
                     PcgNode::LifetimeProjection(base) => {
-                        base == node || self.phase.renames.get(&base) == Some(&node)
+                        base == node || cx.renames.get(&base) == Some(&node)
                     }
                     PcgNode::Place(_) => false,
                 },
@@ -3170,7 +3106,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// phase, also under a name that the phase renames to `holder` (see
     /// `borrower_name`), e.g. the future node of a lent place, which an
     /// aggregate edge leads into while the place is lent.
-    fn holder_aggregate(&self, holder: NodeLp<'vir>) -> Option<AggregateEdge<'vir>> {
+    fn holder_aggregate(
+        &self,
+        cx: &PlanningCtxt<'vir>,
+        holder: NodeLp<'vir>,
+    ) -> Option<AggregateEdge<'vir>> {
         let (pcg, _) = self.phase.start.as_ref()?;
         pcg.borrow_pcg()
             .graph()
@@ -3178,7 +3118,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .find_map(|edge| match edge.kind() {
                 BorrowPcgEdgeKind::Aggregate(aggregate)
                     if aggregate.target() == holder
-                        || self.borrower_name(aggregate.target()) == holder =>
+                        || cx.borrower_name(aggregate.target()) == holder =>
                 {
                     Some(aggregate.clone())
                 }
@@ -3313,7 +3253,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let actions = UnblockGraph::for_nodes(given_back, state, ctxt)
             .actions(ctxt)
             .unwrap();
-        let mut to_skip = Vec::new();
+        let mut cx = PlanningCtxt::default();
         for action in &actions {
             let edge_action = match action {
                 BorrowPcgUnblockAction::RemoveEdge(_) => EdgeAction::Remove,
@@ -3325,7 +3265,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 edge_action,
                 None,
                 false,
-                &mut to_skip,
+                &mut cx,
                 None,
             )?;
         }
@@ -3337,7 +3277,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         borrows_state: &BorrowsState<'_, 'vir>,
         footprint: &mut Footprint<'_, 'vir>,
     ) -> EncodeResult<'vir, (), E> {
-        let mut to_skip = Vec::new();
+        let mut cx = PlanningCtxt::default();
         let actions = footprint.actions;
         for action in actions {
             let edge_action = match action {
@@ -3350,7 +3290,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 edge_action,
                 None,
                 false,
-                &mut to_skip,
+                &mut cx,
                 Some(footprint),
             )?;
         }
@@ -3485,9 +3425,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, (), E> {
         let actions = actions.iter().collect::<Vec<_>>();
-        self.reset_phase();
-        (self.phase.redirected, self.phase.replacements) = redirected_edges(&actions);
-        self.phase.unfolded_aggregates = actions
+        let (redirected, replacements) = redirected_edges(&actions);
+        self.phase.redirected = redirected;
+        let unfolded_aggregates = actions
             .iter()
             .filter_map(|action| match action {
                 PcgAction::Borrow(action) => match action.kind() {
@@ -3505,19 +3445,20 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             })
             .filter(|target| self.aggregate_moves_predicates(*target, EdgeAction::Remove))
             .collect();
-        let (plans, order) = self.plan_phase(&actions, after, edge_to_loop)?;
-        for i in order {
-            self.phase.renames = plans[i].renames.clone();
-            self.emit_plan(&plans[i], pcg.borrow_pcg(), None)?;
-        }
-        self.reset_phase();
-        Ok(())
-    }
-
-    /// Forgets what the encoding of a phase's actions learned about the phase,
-    /// but its start.
-    fn reset_phase(&mut self) {
-        self.phase = Phase::new(self.phase.start.take());
+        let mut cx = PlanningCtxt {
+            replacements,
+            unfolded_aggregates,
+            ..PlanningCtxt::default()
+        };
+        let result = self
+            .plan_phase(&mut cx, &actions, after, edge_to_loop)
+            .and_then(|(plans, order)| {
+                order
+                    .into_iter()
+                    .try_for_each(|i| self.emit_plan(&plans[i], pcg.borrow_pcg(), None))
+            });
+        self.phase.redirected.clear();
+        result
     }
 
     /// Emit the repacks of `phase` at `location`.

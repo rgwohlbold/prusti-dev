@@ -27,7 +27,7 @@ use task_encoder::{EncodeFullError, TaskEncoder};
 
 use super::{
     BodyLabel, ImpureEncVisitor, NodeLp, StmtEffect, local_node,
-    steps::{Plan, Step},
+    steps::{Plan, PlanningCtxt, Step},
 };
 use crate::encoders::{
     mir_shared::{EncodeResult, PureRvalueEnc},
@@ -331,7 +331,7 @@ fn collapse_effects<'vir>(
     }
 }
 
-/// The new names of renamed nodes, by their old names (see `Phase::renames`).
+/// The new names of renamed nodes, by their old names (see `PlanningCtxt::renames`).
 pub(super) type Renames<'vir> = FxHashMap<NodeLp<'vir>, NodeLp<'vir>>;
 
 /// The nodes that `action` renames.
@@ -365,6 +365,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// by their effects.
     pub(super) fn plan_phase<'a>(
         &mut self,
+        cx: &mut PlanningCtxt<'vir>,
         actions: &[&'a PcgAction<'vir>],
         after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
@@ -373,15 +374,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         // The renames before each action, and the nodes made current.
         let mut renames_before = Vec::with_capacity(actions.len());
         for action in actions {
-            renames_before.push(self.phase.renames.clone());
-            self.record_renames(renamed_nodes(action));
+            renames_before.push(cx.renames.clone());
+            cx.record_renames(renamed_nodes(action));
             for (from, to) in renamed_nodes(action).iter().filter_map(renamed_local) {
                 if from.label() == Some(LifetimeProjectionLabel::Future) && to.label().is_none() {
-                    self.phase.currents.insert(from, to);
+                    cx.currents.insert(from, to);
                 }
             }
         }
-        self.record_holder_unfolds(actions, &renames_before);
+        self.record_holder_unfolds(cx, actions, &renames_before);
         let mut held = Held {
             available: &available,
             consumed: FxHashSet::default(),
@@ -389,17 +390,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         };
         let mut plans = Vec::with_capacity(actions.len());
         let mut effects = Vec::with_capacity(actions.len());
-        let mut applied = std::mem::take(&mut self.phase.applied_calls);
         for (action, renames) in actions.iter().zip(renames_before) {
-            self.phase.renames = renames;
-            let plan = self.plan_action(action, after, edge_to_loop, &mut applied)?;
+            cx.renames = renames;
+            let plan = self.plan_action(cx, action, after, edge_to_loop)?;
             let plan_effects = self.plan_effects(&plan, &held)?;
             held.apply(&plan_effects);
             plans.push(plan);
             effects.push(plan_effects);
         }
-        self.phase.applied_calls = applied;
-        self.phase.renames.clear();
+        cx.renames.clear();
         collapse_effects(&plans, &mut effects, &available);
         let conditions = actions
             .iter()
@@ -444,9 +443,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         Ok((plans, order))
     }
 
-    /// Fills `Phase::holder_unfolds`.
+    /// Fills `PlanningCtxt::holder_unfolds`.
     fn record_holder_unfolds(
-        &mut self,
+        &self,
+        cx: &mut PlanningCtxt<'vir>,
         actions: &[&PcgAction<'vir>],
         renames_before: &[Renames<'vir>],
     ) {
@@ -471,8 +471,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 .find_map(|(from, to)| (*to == holder).then_some(*from))
                 .unwrap_or(holder);
             for (node, child) in self.holder_path(start_name, borrow.assigned_ref()) {
-                let (_, children) = self
-                    .phase
+                let (_, children) = cx
                     .holder_unfolds
                     .entry(node)
                     .or_insert_with(|| (edge.kind().clone(), Vec::new()));
