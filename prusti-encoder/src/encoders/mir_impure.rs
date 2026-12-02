@@ -119,7 +119,8 @@ impl<'vir> FromToVars<'vir> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum EdgeAction {
     Add,
-    Remove,
+    /// What the removal does with permissions, as the PCG states it.
+    Remove(PermissionSemantics),
 }
 
 impl EdgeAction {
@@ -127,7 +128,16 @@ impl EdgeAction {
         matches!(self, EdgeAction::Add)
     }
     pub(crate) fn is_remove(self) -> bool {
-        matches!(self, EdgeAction::Remove)
+        matches!(self, EdgeAction::Remove(_))
+    }
+
+    /// Whether the edge's permissions move: always for an addition, and for a
+    /// removal that returns them.
+    pub(crate) fn moves_permissions(self) -> bool {
+        matches!(
+            self,
+            EdgeAction::Add | EdgeAction::Remove(PermissionSemantics::Return)
+        )
     }
 }
 
@@ -141,7 +151,7 @@ impl FoldOrUnfold {
     pub(crate) fn for_action(action: EdgeAction) -> Self {
         match action {
             EdgeAction::Add => FoldOrUnfold::Unfold,
-            EdgeAction::Remove => FoldOrUnfold::Fold,
+            EdgeAction::Remove(_) => FoldOrUnfold::Fold,
         }
     }
 
@@ -150,7 +160,7 @@ impl FoldOrUnfold {
     pub(crate) fn for_joining_action(action: EdgeAction) -> Self {
         match action {
             EdgeAction::Add => FoldOrUnfold::Fold,
-            EdgeAction::Remove => FoldOrUnfold::Unfold,
+            EdgeAction::Remove(_) => FoldOrUnfold::Unfold,
         }
     }
 }
@@ -2997,24 +3007,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             ))
     }
 
-    /// Whether adding or removing an aggregate edge into `target` folds or
-    /// unfolds its predicates.
-    fn aggregate_moves_predicates(&self, target: NodeLp<'vir>, edge_action: EdgeAction) -> bool {
-        // A labelled target holds no predicates: a target with a
-        // version label was expanded since, and its parts' nodes hold
-        // them; one whose place is labelled passed them on with its
-        // value, e.g. when it was moved into another place. A future
-        // node holds none either: an aggregate is moved to it when
-        // its target is lent or expanded, and takes its predicates
-        // once it becomes current.
-        !(target.label() == Some(LifetimeProjectionLabel::Future)
-            || (edge_action.is_remove()
-                && (target.label().is_some() || !target.base().is_current())))
-    }
-
     /// Whether adding or removing an expansion of the lifetime projection
     /// `base` unfolds or folds its predicates (see the expansion's arm in
-    /// `plan_edge`).
+    /// `plan_edge`): as the PCG states, but the removal of an expansion of an
+    /// earlier version only folds it if the graph `after` the phase still
+    /// blocks it.
     fn expansion_moves_predicates(
         &self,
         base: NodeLp<'vir>,
@@ -3022,16 +3019,16 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         after: Option<&BorrowsGraph<'vir>>,
     ) -> bool {
         edge_action.is_add()
-            || base.label().is_none()
-            || base.label() != Some(LifetimeProjectionLabel::Future)
-                && after.is_some_and(|after| {
-                    after.edges().any(|edge| {
-                        edge.blocked_nodes(self.pcg_ctxt()).any(|node| {
-                            matches!(node, PcgNode::LifetimeProjection(node)
-                                if local_node(node) == Some(base))
+            || edge_action.moves_permissions()
+                && (base.label().is_none()
+                    || after.is_some_and(|after| {
+                        after.edges().any(|edge| {
+                            edge.blocked_nodes(self.pcg_ctxt()).any(|node| {
+                                matches!(node, PcgNode::LifetimeProjection(node)
+                                    if local_node(node) == Some(base))
+                            })
                         })
-                    })
-                })
+                    }))
     }
 
     /// At the return, gives the caller back what flows into its views of the
@@ -3113,7 +3110,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let mut cx = PlanningCtxt::default();
         for action in &actions {
             let edge_action = match action {
-                BorrowPcgUnblockAction::RemoveEdge(_) => EdgeAction::Remove,
+                BorrowPcgUnblockAction::RemoveEdge(_, semantics) => EdgeAction::Remove(*semantics),
                 BorrowPcgUnblockAction::AddEdge(..) => EdgeAction::Add,
             };
             self.pcs_handle_edge(
@@ -3138,7 +3135,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let actions = footprint.actions;
         for action in actions {
             let edge_action = match action {
-                BorrowPcgUnblockAction::RemoveEdge(_) => EdgeAction::Remove,
+                BorrowPcgUnblockAction::RemoveEdge(_, semantics) => EdgeAction::Remove(*semantics),
                 BorrowPcgUnblockAction::AddEdge(..) => EdgeAction::Add,
             };
             self.pcs_handle_edge(
@@ -3243,7 +3240,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let ctxt = self.pcg_ctxt();
         let mut unblocked_under = Vec::new();
         for action in footprint.actions {
-            let BorrowPcgUnblockAction::RemoveEdge(unblocking) = action else {
+            let BorrowPcgUnblockAction::RemoveEdge(unblocking, _) = action else {
                 continue;
             };
             if !unblocking.blocks_node(node, ctxt) {
@@ -3311,7 +3308,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 },
                 PcgAction::Owned(_) => None,
             })
-            .filter(|target| self.aggregate_moves_predicates(*target, EdgeAction::Remove))
             .collect();
         let mut cx = PlanningCtxt {
             unfolded_aggregates,

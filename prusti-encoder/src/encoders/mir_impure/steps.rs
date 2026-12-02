@@ -237,7 +237,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 ..
             } => {}
             BorrowPcgActionKind::RemoveEdge { edge, .. } => {
-                return self.plan_edge(cx, edge, EdgeAction::Remove, Some(after), edge_to_loop);
+                return self.plan_edge(
+                    cx,
+                    edge,
+                    EdgeAction::Remove(PermissionSemantics::Return),
+                    Some(after),
+                    edge_to_loop,
+                );
             }
             BorrowPcgActionKind::AddEdge { edge } => {
                 return self.plan_edge(cx, edge, EdgeAction::Add, Some(after), edge_to_loop);
@@ -382,7 +388,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             return false;
         };
         // Unless the phase's removal of the aggregate edge unfolds it.
-        if !self.aggregate_moves_predicates(holder, EdgeAction::Remove) {
+        if !cx.aggregate_removal_unfolds(holder) {
             steps.push(Step::node(
                 holder,
                 self.aggregate_operand_nodes(&aggregate, holder),
@@ -535,7 +541,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             // An aggregate edge joins the parts' nodes into the value's.
             BorrowPcgEdgeKind::Aggregate(aggregate) => {
                 let target = aggregate.target();
-                if self.aggregate_moves_predicates(target, edge_action) {
+                // An aggregate into a future node is added when its target is
+                // lent or expanded: the node takes the predicates once current.
+                if edge_action.moves_permissions()
+                    && !(edge_action.is_add()
+                        && target.label() == Some(LifetimeProjectionLabel::Future))
+                {
                     let mut children = self.aggregate_operand_nodes(aggregate, target);
                     if edge_action.is_remove() {
                         children.extend(self.held_reference_parts(target));
