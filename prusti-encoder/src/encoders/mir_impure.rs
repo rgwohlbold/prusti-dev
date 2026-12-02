@@ -4,7 +4,7 @@ use pcg::{
     action::{PcgAction, PcgActions},
     borrow_pcg::{
         FunctionData, GeneralizedLifetime,
-        action::BorrowPcgActionKind,
+        action::{BorrowPcgActionKind, PermissionSemantics},
         borrow_pcg_edge::{BlockedNode, BorrowPcgEdge},
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
@@ -272,8 +272,9 @@ where
 pub struct PhaseState<'enc, 'vir> {
     /// The PCG state at the start of the phase, and its label.
     pub start: Option<(Pcg<'enc, 'vir>, BodyLabel)>,
-    /// The removed edges that the phase redirects rather than ends, e.g. a
-    /// borrow whose reference is moved into another one.
+    /// The edges that the phase replaces or forgets rather than ends, e.g. a
+    /// borrow whose reference is moved into another one: their removal moves
+    /// no permissions.
     pub redirected: FxHashSet<BorrowPcgEdgeKind<'vir>>,
 }
 
@@ -590,11 +591,6 @@ pub(crate) enum ReturnedBy<'vir> {
     Referent(NodeLp<'vir>),
 }
 
-/// Whether `prefix` is `place` or a place `place` is a part of.
-fn is_place_prefix<'tcx>(prefix: Place<'tcx>, place: Place<'tcx>) -> bool {
-    prefix.local == place.local && place.projection.starts_with(prefix.projection)
-}
-
 /// Whether a lifetime projection of `graph` is of `place`.
 fn names_node<'vir>(
     graph: &BorrowsGraph<'vir>,
@@ -605,145 +601,6 @@ fn names_node<'vir>(
         matches!(node, PcgNode::LifetimeProjection(node)
             if local_node(*node).is_some_and(|node| node.base() == place))
     })
-}
-
-/// The edges whose removal by `actions` redirects them, and the edges that
-/// `actions` add in place of some of them (see `PhaseState::redirected`).
-type Redirected<'vir> = (
-    FxHashSet<BorrowPcgEdgeKind<'vir>>,
-    FxHashSet<BorrowPcgEdgeKind<'vir>>,
-);
-
-/// The edges whose removal by `actions` redirects them, and the aggregate
-/// edges they add in place of removed ones (see `PhaseState::redirected`).
-fn redirected_edges<'vir>(actions: &[&PcgAction<'vir>]) -> Redirected<'vir> {
-    let edges = |remove: bool| {
-        actions.iter().filter_map(move |action| match action {
-            PcgAction::Borrow(action) => match action.kind() {
-                BorrowPcgActionKind::RemoveEdge(edge) if remove => Some(edge.kind()),
-                BorrowPcgActionKind::AddEdge { edge } if !remove => Some(edge.kind()),
-                _ => None,
-            },
-            PcgAction::Owned(_) => None,
-        })
-    };
-    let borrows = |remove: bool| {
-        edges(remove).filter_map(|kind| match kind {
-            BorrowPcgEdgeKind::Borrow(borrow) => Some(borrow),
-            _ => None,
-        })
-    };
-    let base_of = |lp| local_node(lp).map(|lp: NodeLp<'vir>| lp.base());
-    let mut removed_edges = FxHashSet::default();
-    for removed in borrows(true) {
-        let Some(added) = borrows(false).find(|added| {
-            added.blocked_place() == removed.blocked_place()
-                && added.region() == removed.region()
-                && (added.assigned_ref(), added.holder())
-                    != (removed.assigned_ref(), removed.holder())
-        }) else {
-            continue;
-        };
-        removed_edges.insert(BorrowPcgEdgeKind::Borrow(removed.clone()));
-        let (from, to) = (removed.blocking_place(), added.blocking_place());
-        // The value moved: the place that blocked the borrow, or a part of
-        // it that contains the borrow's reference.
-        let moved_from = |lp| {
-            base_of(lp).is_some_and(|base: MaybeLabelledPlace<'vir>| {
-                base == from
-                    || (is_place_prefix(from.place(), base.place())
-                        && is_place_prefix(base.place(), removed.assigned_ref().place()))
-            })
-        };
-        for kind in edges(true) {
-            let passes_on = match kind {
-                BorrowPcgEdgeKind::BorrowFlow(flow) => {
-                    matches!(flow.kind(), BorrowFlowEdgeKind::Assignment(_))
-                        && moved_from(flow.long())
-                        && flow.short().base() == to
-                }
-                BorrowPcgEdgeKind::Aggregate(aggregate) => {
-                    aggregate.target().base() == to
-                        && aggregate.sources().iter().any(|source| moved_from(*source))
-                }
-                _ => false,
-            };
-            if passes_on {
-                removed_edges.insert(kind.clone());
-            }
-        }
-    }
-    // The flow edges with a node reached through `*r`, redirected to the
-    // node of `x` once the borrow `r = &mut x` expires: what moved into
-    // `*r`'s node is in `x`'s already, by the take of `r`'s lender.
-    let mut redirected_flows = FxHashSet::default();
-    for expired in borrows(true) {
-        if !expired.is_mut() || expired.holder().is_some() {
-            continue;
-        }
-        let MaybeLabelledPlace::Current(lender) = expired.blocked_place() else {
-            continue;
-        };
-        let reference = expired.assigned_ref().place();
-        // Whether `to` is `from` with a node reached through `*r` replaced by
-        // `x`'s.
-        let rebased = |from: NodeLp<'vir>, to: NodeLp<'vir>| {
-            let (from_place, to_place) = (from.base().place(), to.base().place());
-            let len = reference.projection.len();
-            from_place.local == reference.local
-                && from_place.projection.len() > len
-                && from_place.projection[..len] == reference.projection[..]
-                && from_place.projection[len] == mir::ProjectionElem::Deref
-                && to.base() == MaybeLabelledPlace::Current(to_place)
-                && to_place.local == lender.local
-                && to_place.projection[..]
-                    == [lender.projection, &from_place.projection[len + 1..]].concat()[..]
-                && to.region_idx() == from.region_idx()
-                && to.label() == from.label()
-        };
-        let same_or_rebased =
-            |from: NodeLp<'vir>, to: NodeLp<'vir>| from == to || rebased(from, to);
-        for removed in edges(true) {
-            let BorrowPcgEdgeKind::BorrowFlow(removed_flow) = removed else {
-                continue;
-            };
-            let Some(removed_long) = local_node(removed_flow.long()) else {
-                continue;
-            };
-            let added = edges(false).find(|added| {
-                let BorrowPcgEdgeKind::BorrowFlow(added_flow) = added else {
-                    return false;
-                };
-                added_flow.kind() == removed_flow.kind()
-                    && *added != removed
-                    && local_node(added_flow.long())
-                        .is_some_and(|added_long| same_or_rebased(removed_long, added_long))
-                    && same_or_rebased(removed_flow.short(), added_flow.short())
-            });
-            if let Some(added) = added {
-                removed_edges.insert(removed.clone());
-                redirected_flows.insert(added.clone());
-            }
-        }
-    }
-    // An aggregate edge added in place of a removed one, without the sources
-    // whose borrows were redirected.
-    let added_edges = edges(false)
-        .filter(|kind| {
-            let BorrowPcgEdgeKind::Aggregate(added) = kind else {
-                return false;
-            };
-            removed_edges.iter().any(|removed| {
-                matches!(removed, BorrowPcgEdgeKind::Aggregate(removed)
-                    if removed.target() == added.target()
-                        && removed.sources().len() > added.sources().len()
-                        && added.sources().iter().all(|s| removed.sources().contains(s)))
-            })
-        })
-        .cloned()
-        .chain(redirected_flows)
-        .collect();
-    (removed_edges, added_edges)
 }
 
 /// The place that `place` was moved into as the operand of an aggregate,
@@ -3425,20 +3282,31 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, (), E> {
         let actions = actions.iter().collect::<Vec<_>>();
-        let (redirected, replacements) = redirected_edges(&actions);
-        self.phase.redirected = redirected;
+        self.phase.redirected = actions
+            .iter()
+            .filter_map(|action| match action {
+                PcgAction::Borrow(action) => match action.kind() {
+                    BorrowPcgActionKind::ReplaceEdge { old: edge, .. }
+                    | BorrowPcgActionKind::RemoveEdge {
+                        edge,
+                        semantics: PermissionSemantics::Ignore,
+                    } => Some(edge.kind().clone()),
+                    _ => None,
+                },
+                PcgAction::Owned(_) => None,
+            })
+            .collect();
         let unfolded_aggregates = actions
             .iter()
             .filter_map(|action| match action {
                 PcgAction::Borrow(action) => match action.kind() {
-                    BorrowPcgActionKind::RemoveEdge(edge)
-                        if !self.phase.redirected.contains(edge.kind()) =>
-                    {
-                        match edge.kind() {
-                            BorrowPcgEdgeKind::Aggregate(aggregate) => Some(aggregate.target()),
-                            _ => None,
-                        }
-                    }
+                    BorrowPcgActionKind::RemoveEdge {
+                        edge,
+                        semantics: PermissionSemantics::Return,
+                    } => match edge.kind() {
+                        BorrowPcgEdgeKind::Aggregate(aggregate) => Some(aggregate.target()),
+                        _ => None,
+                    },
                     _ => None,
                 },
                 PcgAction::Owned(_) => None,
@@ -3446,7 +3314,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .filter(|target| self.aggregate_moves_predicates(*target, EdgeAction::Remove))
             .collect();
         let mut cx = PlanningCtxt {
-            replacements,
             unfolded_aggregates,
             ..PlanningCtxt::default()
         };

@@ -9,7 +9,7 @@ use pcg::{
     action::{BorrowPcgAction, PcgAction},
     borrow_pcg::{
         FunctionData, GeneralizedLifetime,
-        action::BorrowPcgActionKind,
+        action::{BorrowPcgActionKind, PermissionSemantics},
         borrow_pcg_edge::BorrowPcgEdge,
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
@@ -132,8 +132,6 @@ pub(super) struct PlanningCtxt<'vir> {
     pub(super) renames: Renames<'vir>,
     /// The future nodes the phase makes current, with their current names.
     pub(super) currents: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
-    /// The aggregate edges the phase adds in place of redirected ones.
-    pub(super) replacements: FxHashSet<BorrowPcgEdgeKind<'vir>>,
     /// The targets that the phase's aggregate edge removals unfold.
     pub(super) unfolded_aggregates: FxHashSet<NodeLp<'vir>>,
     /// For each node between a holder and a reference whose borrow the phase
@@ -232,11 +230,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     ) -> EncodeResult<'vir, Plan<'a, 'vir>, E> {
         let mut steps = Vec::new();
         match action.kind() {
-            // Redirected edges and their replacements do nothing.
-            BorrowPcgActionKind::RemoveEdge(edge)
-                if self.phase.redirected.contains(edge.kind()) => {}
-            BorrowPcgActionKind::AddEdge { edge } if cx.replacements.contains(edge.kind()) => {}
-            BorrowPcgActionKind::RemoveEdge(edge) => {
+            // Replacing or forgetting an edge moves no permissions.
+            BorrowPcgActionKind::ReplaceEdge { .. }
+            | BorrowPcgActionKind::RemoveEdge {
+                semantics: PermissionSemantics::Ignore,
+                ..
+            } => {}
+            BorrowPcgActionKind::RemoveEdge { edge, .. } => {
                 return self.plan_edge(cx, edge, EdgeAction::Remove, Some(after), edge_to_loop);
             }
             BorrowPcgActionKind::AddEdge { edge } => {
