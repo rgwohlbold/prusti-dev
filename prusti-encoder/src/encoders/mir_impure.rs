@@ -266,41 +266,29 @@ where
     pub encoded_blocks: Vec<vir::CfgBlock<'vir>>, // TODO: use IndexVec ?
 }
 
-/// What the encoding of the actions of a PCG phase knows about the phase.
-/// All but `start` are reset when the encoding of a phase's actions begins
-/// and ends (see `pcg_actions`).
+/// What the encoding of a PCG phase's actions knows about the phase. All but
+/// `start` are reset by `pcg_actions`.
 pub struct Phase<'enc, 'vir> {
-    /// The PCG state at the start of the phase whose actions are encoded,
-    /// and the label there.
+    /// The PCG state at the start of the phase, and its label.
     pub start: Option<(Pcg<'enc, 'vir>, BodyLabel)>,
-    /// The new names of the nodes that the actions of the phase before the
-    /// encoded one in the PCG's order renamed, by their names in
-    /// `phase_start`'s graph (see `plan_phase`).
+    /// The nodes renamed by the actions before the current one in the PCG's
+    /// order: new names by names at the start.
     pub renames: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
-    /// The edges whose removal in the phase redirects them rather than ends
-    /// them: a borrow the phase also adds assigned to another reference (the
-    /// one the borrow's reference is moved into), and the assignment edge
-    /// between the two references.
+    /// The removed edges that the phase redirects rather than ends, e.g. a
+    /// borrow whose reference is moved into another one.
     pub redirected: FxHashSet<BorrowPcgEdgeKind<'vir>>,
-    /// The aggregate edges the phase adds in place of ones whose removal
-    /// redirects them, without the redirected sources: what they say, the
-    /// removed edge's addition did.
+    /// The aggregate edges the phase adds in place of redirected ones.
     pub replacements: FxHashSet<BorrowPcgEdgeKind<'vir>>,
-    /// The targets of the aggregate edges whose removal in the phase unfolds
-    /// them (see `aggregate_removal_unfolds`).
+    /// The targets that the phase's aggregate edge removals unfold.
     pub unfolded_aggregates: FxHashSet<NodeLp<'vir>>,
-    /// For each node, by its name at the start of the phase, on the way from
-    /// a holder to a reference whose borrow the phase removes: the first such
-    /// removal in the PCG's order, which unfolds it, and its parts toward all
-    /// those references (see `holder_unfolds`).
+    /// For each node between a holder and a reference whose borrow the phase
+    /// removes: the first such removal, which unfolds it, and its parts
+    /// toward all those references (see `holder_unfolds`).
     pub holder_unfolds: FxHashMap<NodeLp<'vir>, (BorrowPcgEdgeKind<'vir>, Vec<Child<'vir>>)>,
-    /// The future nodes that an action of the phase makes current, by their
-    /// names in `phase_start`'s graph, with their current names: what flows
-    /// into such a node is taken from it (see `future_borrowers`).
+    /// The future nodes the phase makes current, with their current names.
     pub currents: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
-    /// The calls whose wands an action of the phase applied: the PCG removes
-    /// each edge of a call's result, and the first removal applies all the
-    /// call's wands.
+    /// The calls whose wands the phase applies (by its first removal of one
+    /// of their edges).
     pub applied_calls: Vec<mir::BasicBlock>,
 }
 
@@ -1596,8 +1584,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         Ok(())
     }
 
-    /// The `folds` of nodes of a place of type `ty`, enclosing positions
-    /// first, since the keys of the enclosed ones read their predicates.
+    /// `folds`, enclosing positions first: the enclosed ones' keys read them.
     fn outermost_first(
         &mut self,
         ty: ty::Ty<'vir>,
@@ -3488,9 +3475,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         )
     }
 
-    /// Encodes the analysis's `actions` in `pcg`, which they turn into `after`:
-    /// plans each into steps, and emits them in the order of their effects
-    /// (see `plan_phase`).
+    /// Encodes `actions`, which turn `pcg` into `after`: plans each into steps
+    /// and emits them in the order of their effects.
     fn pcg_actions(
         &mut self,
         pcg: &Pcg<'_, 'vir>,

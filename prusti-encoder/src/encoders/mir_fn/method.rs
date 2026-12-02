@@ -8,7 +8,7 @@ use vir::MethodIdn;
 
 use crate::encoders::{
     FunctionCallEnc, Impure, ImpureEncVisitor, MirLocalDefEnc, MirLocalDefEncTask, MirSpecEnc,
-    WandEnc, WandEncTask,
+    Phase, WandEnc, WandEncTask,
     mir_fn::{CallTaskDescription, RustSignature, SpecBlocks, SpecBlocksEnc},
     pure::spec::MirSpecEncMode,
     ty::generics::{
@@ -372,7 +372,7 @@ impl TaskEncoder for MethodEnc {
                     current_terminator: None,
                     indirect_predicate_state: Default::default(),
                     package_label: None,
-                    phase: crate::encoders::mir_impure::Phase::new(None),
+                    phase: Phase::new(None),
                     undone_coercions: Default::default(),
                     encoded_blocks,
                 };

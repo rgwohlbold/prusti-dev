@@ -297,9 +297,7 @@ impl<'vir> Held<'_, 'vir> {
     }
 }
 
-/// Adds to each collapse of the phase the places it consumes: the places one
-/// level below the place it collapses into that the phase holds at some
-/// point.
+/// Adds to each collapse the places one level below it that the phase holds.
 fn collapse_effects<'vir>(
     plans: &[Plan<'_, 'vir>],
     effects: &mut [Effects<Resource<'vir>>],
@@ -363,9 +361,8 @@ fn renamed_local<'vir>(
 }
 
 impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
-    /// The steps of the `actions` of the phase, each planned once after the
-    /// actions before it in the PCG's order (see `plan_action`), and the
-    /// order in which to emit them, by the effects of their steps.
+    /// Plans each of `actions` once, in the PCG's order, and orders the plans
+    /// by their effects.
     pub(super) fn plan_phase<'a>(
         &mut self,
         actions: &[&'a PcgAction<'vir>],
@@ -373,8 +370,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, (Vec<Plan<'a, 'vir>>, Vec<usize>), E> {
         let available = self.available_at_phase_start();
-        // The renames before each action, and the future nodes that the
-        // phase makes current.
+        // The renames before each action, and the nodes made current.
         let mut renames_before = Vec::with_capacity(actions.len());
         for action in actions {
             renames_before.push(self.phase.renames.clone());
@@ -448,10 +444,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         Ok((plans, order))
     }
 
-    /// Records, for each node on the way from a holder to a reference whose
-    /// borrow an action of the phase removes, the first such removal and the
-    /// parts toward all of them, by their names at the start of the phase
-    /// (see `holder_unfolds`).
+    /// Fills `Phase::holder_unfolds`.
     fn record_holder_unfolds(
         &mut self,
         actions: &[&PcgAction<'vir>],
@@ -598,8 +591,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 }
 
 impl<R: PartialEq> Effects<R> {
-    /// The effects of these, then `next`: what `next` takes of what these
-    /// make stays inside.
+    /// Appends `next`; what it consumes of what these produce cancels out.
     pub(super) fn then(&mut self, next: Effects<R>) {
         for resource in next.requires {
             if !self.produces.contains(&resource) {
