@@ -134,6 +134,9 @@ pub(super) struct PlanningCtxt<'vir> {
     pub(super) currents: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
     /// The targets that the phase's aggregate edge removals unfold.
     pub(super) unfolded_aggregates: FxHashSet<NodeLp<'vir>>,
+    /// The nodes joined from their parts that the phase's removal of a
+    /// `FromExpansion` edge into them unfolds again.
+    pub(super) unfolded_into_parts: FxHashSet<NodeLp<'vir>>,
     /// For each node between a holder and a reference whose borrow the phase
     /// removes: the first such removal, which unfolds it, and its parts
     /// toward all those references (see `holder_unfolds`).
@@ -479,14 +482,16 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 }
                 let holder = self.borrow_holder(edge, borrow.holder().is_some());
                 let reference = match holder {
-                    // Unfold the holder down to the reference first.
+                    // Unfold the holder down to the reference first, along
+                    // the path in the holder's version, whose label it has.
                     Some(holder) => {
+                        let path_to = borrow.assigned_ref();
                         for (base, children) in
-                            self.holder_unfolds(cx, edge.kind(), holder, assigned)
+                            self.holder_unfolds(cx, edge.kind(), holder, path_to)
                         {
                             steps.push(Step::node(base, children, FoldOrUnfold::Unfold));
                         }
-                        self.holder_path(holder, assigned)
+                        self.holder_path(holder, path_to)
                             .last()
                             .map(|(_, child)| child.node)
                     }
@@ -558,6 +563,27 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     ));
                 }
             }
+            // A node joined from its parts by `FromExpansion` edges gives them
+            // back what they gave it: the first such removal in the phase
+            // unfolds it into all of them (see `plan_fold_from_parts`).
+            BorrowPcgEdgeKind::BorrowFlow(borrow_flow)
+                if borrow_flow.kind().is_future_from_expansion()
+                    && edge_action.is_remove()
+                    && edge_action.moves_permissions() =>
+            {
+                let node = borrow_flow.short();
+                if cx.unfolded_into_parts.insert(node) {
+                    let start_name = cx
+                        .renames
+                        .iter()
+                        .find_map(|(from, to)| (*to == node).then_some(*from))
+                        .unwrap_or(node);
+                    let children = self.expansion_parts_of_future(cx, start_name, node);
+                    if !children.is_empty() {
+                        steps.push(Step::node(node, children, FoldOrUnfold::Unfold));
+                    }
+                }
+            }
             // `*x↓'b -> y↓'b` for `y = &mut *x` moves the referent's
             // predicates into the reborrow's; a `FromBorrow` edge gives them
             // back.
@@ -605,11 +631,21 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 deref,
                 fold_or_unfold: FoldOrUnfold::for_action(edge_action),
             }),
-            // A lifetime projection's expansion unfolds it into its parts (see
-            // `expansion_moves_predicates` for when removing one folds it).
+            // A lifetime projection's expansion unfolds it into its parts, and
+            // a removal that returns permissions folds it again.
             BorrowPcgEdgeKind::BorrowPcgExpansion(expansion)
                 if let PcgNode::LifetimeProjection(base) = expansion.base()
-                    && self.expansion_moves_predicates(base, edge_action, after) =>
+                    && edge_action.moves_permissions()
+                    && (edge_action.is_add()
+                        || base.label().is_none()
+                        || after.is_some_and(|after| {
+                            after.edges().any(|edge| {
+                                edge.blocked_nodes(self.pcg_ctxt()).any(|node| {
+                                    matches!(node, PcgNode::LifetimeProjection(node)
+                                        if local_node(node) == Some(base))
+                                })
+                            })
+                        })) =>
             {
                 let children = expansion
                     .expansion()
