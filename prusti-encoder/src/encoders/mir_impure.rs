@@ -3003,30 +3003,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             ))
     }
 
-    /// Whether adding or removing an expansion of the lifetime projection
-    /// `base` unfolds or folds its predicates (see the expansion's arm in
-    /// `plan_edge`): as the PCG states, but the removal of an expansion of an
-    /// earlier version only folds it if the graph `after` the phase still
-    /// blocks it.
-    fn expansion_moves_predicates(
-        &self,
-        base: NodeLp<'vir>,
-        edge_action: EdgeAction,
-        after: Option<&BorrowsGraph<'vir>>,
-    ) -> bool {
-        edge_action.is_add()
-            || edge_action.moves_permissions()
-                && (base.label().is_none()
-                    || after.is_some_and(|after| {
-                        after.edges().any(|edge| {
-                            edge.blocked_nodes(self.pcg_ctxt()).any(|node| {
-                                matches!(node, PcgNode::LifetimeProjection(node)
-                                    if local_node(node) == Some(base))
-                            })
-                        })
-                    }))
-    }
-
     /// At the return, gives the caller back what flows into its views of the
     /// arguments' lifetime projections, the remote nodes, by unblocking them
     /// in `state` as a package does. The PCG keeps the nodes that the body no
