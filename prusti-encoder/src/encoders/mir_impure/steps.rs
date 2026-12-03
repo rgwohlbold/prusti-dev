@@ -200,16 +200,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 self.plan_renames(cx, renamed, &mut steps)?;
                 Plan::unguarded(steps)
             }
-            PcgAction::Borrow(action) => {
-                self.plan_borrow_action(cx, action, after, edge_to_loop)?
-            }
+            PcgAction::Borrow(action) => self.plan_borrow_action(action, after, edge_to_loop)?,
             PcgAction::Owned(action) => Plan::unguarded(self.plan_repack(action.kind())?),
         })
     }
 
     fn plan_borrow_action<'a>(
         &mut self,
-        cx: &mut PlanningCtxt<'vir>,
         action: &'a BorrowPcgAction<'vir>,
         after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
@@ -224,7 +221,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             } => {}
             BorrowPcgActionKind::RemoveEdge { edge, .. } => {
                 return self.plan_edge(
-                    cx,
                     edge,
                     EdgeAction::Remove(PermissionSemantics::Return),
                     Some(after),
@@ -232,7 +228,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 );
             }
             BorrowPcgActionKind::AddEdge { edge } => {
-                return self.plan_edge(cx, edge, EdgeAction::Add, Some(after), edge_to_loop);
+                return self.plan_edge(edge, EdgeAction::Add, Some(after), edge_to_loop);
             }
             BorrowPcgActionKind::Weaken(weaken)
                 if matches!(
@@ -400,15 +396,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         children
     }
 
-    /// The node of the holder of `edge`'s borrow, if it has one.
-    pub(super) fn borrow_holder(
-        &self,
-        edge: &BorrowPcgEdge<'vir>,
-        has_holder: bool,
-    ) -> Option<NodeLp<'vir>> {
-        if !has_holder {
-            return None;
-        }
+    /// The lifetime projection that blocks `edge`'s borrow.
+    fn blocking_node(&self, edge: &BorrowPcgEdge<'vir>) -> Option<NodeLp<'vir>> {
         edge.blocked_by_nodes(self.pcg_ctxt())
             .find_map(|node| match node {
                 PcgNode::LifetimeProjection(node) => Some(node),
@@ -420,7 +409,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// `after` is `None` in an unblock graph.
     pub(super) fn plan_edge<'a>(
         &mut self,
-        cx: &mut PlanningCtxt<'vir>,
         edge: &'a BorrowPcgEdge<'vir>,
         edge_action: EdgeAction,
         after: Option<&BorrowsGraph<'vir>>,
@@ -440,26 +428,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 {
                     assigned = MaybeLabelledPlace::new(place, Some(at));
                 }
-                let holder = self.borrow_holder(edge, borrow.holder().is_some());
-                let reference = match holder {
-                    // Unfold the holder down to the reference first, unless
-                    // the graph at the start of the phase expands it. The
-                    // phase's unfolds of a node are merged (see
-                    // `merge_shared`).
-                    Some(holder) => {
-                        let path = self.holder_path(holder, assigned);
-                        for &(node, child) in &path {
-                            if !self.expanded_at_phase_start(cx, node) {
-                                steps.push(Step::node(node, vec![child], FoldOrUnfold::Unfold));
-                            }
-                        }
-                        path.last().map(|(_, child)| child.node)
-                    }
-                    None => self.borrow_holder(edge, true),
-                };
+                // The PCG expands a place storing the reference down to the
+                // reference's lifetime projection first, which then blocks the
+                // borrow.
+                let reference = self.blocking_node(edge);
                 steps.push(Step::GiveBack {
                     assigned,
-                    held: holder.is_some(),
+                    held: borrow.holder().is_some(),
                     reference,
                     lent: borrow.blocked_place(),
                 });
@@ -512,10 +487,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     && !(edge_action.is_add()
                         && target.label() == Some(LifetimeProjectionLabel::Future))
                 {
-                    let mut children = self.aggregate_operand_nodes(aggregate, target);
-                    if edge_action.is_remove() {
-                        children.extend(self.held_reference_parts(aggregate));
-                    }
+                    let children = self.aggregate_operand_nodes(aggregate, target);
                     steps.push(Step::node(
                         target,
                         children,
@@ -1061,15 +1033,22 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         in_package: bool,
         label: Option<&'vir str>,
     ) -> EncodeResult<'vir, (), E> {
-        let read = if held {
-            // Read the reference's value, at its label if labelled.
-            let read_label = match pcg::pcg::MaybeHasLocation::location(&assigned) {
-                Some(at) => Some(super::BodyLabel::Snapshot(at)),
-                None => self.phase_start_label(),
-            };
-            let state = read_label.and_then(|label| self.pcg_state_of(label));
-            match (read_label, state) {
-                (Some(read_label), Some(pcg)) => {
+        // A labelled reference is read at its label. A current one with its
+        // own predicate is unfolded under its current value, like any other
+        // place, as an earlier action of the phase may change it; one inside
+        // a folded place, or in a package, is read at the start of the phase.
+        let read_label = match (pcg::pcg::MaybeHasLocation::location(&assigned), assigned) {
+            (Some(at), _) => Some(super::BodyLabel::Snapshot(at)),
+            (None, MaybeLabelledPlace::Current(place))
+                if !in_package && self.has_own_predicate_at_phase_start(place) =>
+            {
+                None
+            }
+            (None, _) => self.phase_start_label(),
+        };
+        let read = if held && let Some(read_label) = read_label {
+            match self.pcg_state_of(read_label) {
+                Some(pcg) => {
                     let current = MaybeLabelledPlace::Current(assigned.place());
                     let at = read_label.snapshot_location();
                     match self.place_read_in(current, &pcg, Some(at))? {
@@ -1080,7 +1059,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         PlaceRead::Held(_) => None,
                     }
                 }
-                _ => None,
+                None => None,
             }
         }
         // A reference moved into an aggregate: its operand's value.
