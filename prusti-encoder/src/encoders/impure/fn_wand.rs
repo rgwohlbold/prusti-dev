@@ -84,6 +84,13 @@ impl<'vir, E: TaskEncoder> ImpureEncVisitor<'vir, '_, E> {
                 .rhs
                 .iter()
                 .flat_map(|g| {
+                    let state = self.wands.rhs_key_state(
+                        self.vcx,
+                        self.deps,
+                        *g,
+                        &wand_data.rhs,
+                        Some(vir::OldLabel::None),
+                    );
                     let mut resources = self
                         .wands
                         .encode_predicates_for_function_shape_node(
@@ -92,7 +99,7 @@ impl<'vir, E: TaskEncoder> ImpureEncVisitor<'vir, '_, E> {
                             *g,
                             None,
                             |i| args[i],
-                            Some(vir::OldLabel::None),
+                            state,
                         )
                         .into_iter()
                         .collect::<Vec<_>>();
@@ -272,6 +279,77 @@ impl<'vir> WandEncOutput<'vir> {
             .collect()
     }
 
+    /// The state in which the keys of `g`'s predicates on the right side
+    /// `rhs` of a wand extend its snapshot before the call: the wand's own
+    /// where it gives back the predicates `g`'s keys read through, as the
+    /// callee or the caller may have changed what they hold; otherwise `pre`,
+    /// so that the wand is self-framing.
+    pub(crate) fn rhs_key_state<E: TaskEncoder>(
+        &self,
+        vcx: &'vir vir::VirCtxt<'vir>,
+        deps: &mut TaskEncoderDependencies<'vir, E>,
+        g: WandRhsKey,
+        rhs: &[WandRhsKey],
+        pre: Option<vir::OldLabel<'vir>>,
+    ) -> Option<vir::OldLabel<'vir>> {
+        let rhs = rhs.iter().map(|other| (*other).into()).collect::<Vec<_>>();
+        if self.holds_enclosing(vcx, deps, g.into(), &rhs) {
+            None
+        } else {
+            pre
+        }
+    }
+
+    /// Whether a wand gives back a nested position keyed in place (see
+    /// `rhs_key_state`), which a package script applying it cannot key yet.
+    pub(crate) fn gives_back_in_place<E: TaskEncoder>(
+        &self,
+        vcx: &'vir vir::VirCtxt<'vir>,
+        deps: &mut TaskEncoderDependencies<'vir, E>,
+    ) -> bool {
+        self.wands.iter().any(|wand| {
+            wand.rhs.iter().any(|g| {
+                let rhs = wand
+                    .rhs
+                    .iter()
+                    .map(|other| (*other).into())
+                    .collect::<Vec<_>>();
+                self.node(vcx, deps, (*g).into())
+                    .is_some_and(|(nodes, lifetime)| {
+                        nodes
+                            .positions_of(lifetime)
+                            .into_iter()
+                            .any(|p| !nodes.enclosing(p).is_empty())
+                    })
+                    && self.holds_enclosing(vcx, deps, (*g).into(), &rhs)
+            })
+        })
+    }
+
+    /// Whether a side `side` of a wand holds, with `g`, the predicates of all
+    /// positions enclosing `g`'s, which `g`'s keys read.
+    fn holds_enclosing<E: TaskEncoder>(
+        &self,
+        vcx: &'vir vir::VirCtxt<'vir>,
+        deps: &mut TaskEncoderDependencies<'vir, E>,
+        g: FunctionShapeNode<Generalized>,
+        side: &[FunctionShapeNode<Generalized>],
+    ) -> bool {
+        let Some((nodes, lifetime)) = self.node(vcx, deps, g) else {
+            return true;
+        };
+        let given = side
+            .iter()
+            .filter(|other| other.mir_local() == g.mir_local())
+            .filter_map(|other| self.node(vcx, deps, *other))
+            .flat_map(|(nodes, lifetime)| nodes.positions_of(lifetime))
+            .collect::<Vec<_>>();
+        nodes
+            .positions_of(lifetime)
+            .into_iter()
+            .all(|p| nodes.enclosing(p).iter().all(|q| given.contains(q)))
+    }
+
     /// The predicates of `g` on the snapshot `snap` of its local, with keys
     /// that extend the snapshot in the state `state`. An input node refers to
     /// the state before the call, so the extension of its key must read that
@@ -285,13 +363,14 @@ impl<'vir> WandEncOutput<'vir> {
         snap: impl FnMut(mir::Local) -> vir::ExprSnap<'vir>,
         state: Option<vir::OldLabel<'vir>>,
     ) -> Option<vir::ExprBool<'vir>> {
-        self.encode_predicates_with_keys(vcx, deps, g, call_ctx, snap, |key| {
+        self.encode_predicates_with_keys(vcx, deps, g, call_ctx, snap, |_, key| {
             vcx.maybe_apply_label(key, state)
         })
     }
 
     /// Like `encode_predicates_for_function_shape_node`, with each key given
-    /// by `key` applied to its extension of the snapshot.
+    /// by `key` applied to whether its position is enclosed and to its
+    /// extension of the snapshot.
     fn encode_predicates_with_keys<E: TaskEncoder>(
         &self,
         vcx: &'vir vir::VirCtxt<'vir>,
@@ -299,7 +378,7 @@ impl<'vir> WandEncOutput<'vir> {
         g: impl Into<FunctionShapeNode<Generalized>>,
         call_ctx: WandCallContext<'vir>,
         mut snap: impl FnMut(mir::Local) -> vir::ExprSnap<'vir>,
-        key: impl FnMut(vir::ExprSnap<'vir>) -> vir::ExprSnap<'vir>,
+        key: impl FnMut(bool, vir::ExprSnap<'vir>) -> vir::ExprSnap<'vir>,
     ) -> Option<vir::ExprBool<'vir>> {
         let g = g.into();
         let (nodes, lifetime) = self.node(vcx, deps, g)?;
@@ -732,16 +811,18 @@ impl<'vir> WandEncOutput<'vir> {
             }
             None => pledge.expr(pledge_args),
         };
-        // The right side gives back inputs, as they were before the call.
+        // The right side gives back inputs, keyed by their snapshots before
+        // the call (see `rhs_key_state`).
         let pre = Some(pledge_old_label.map_or(vir::OldLabel::None, vir::OldLabel::Label));
         let rhs = wand_data.rhs.iter().filter_map(|g| {
+            let state = self.rhs_key_state(vcx, deps, *g, &wand_data.rhs, pre);
             self.encode_predicates_for_function_shape_node(
                 vcx,
                 deps,
                 *g,
                 call_ctx,
                 |i| pledge_args[i],
-                pre,
+                state,
             )
         });
         let rhs = rhs
@@ -761,7 +842,11 @@ impl<'vir> WandEncOutput<'vir> {
         let rhs = vcx.mk_conj(&rhs);
         let mut lhs = Vec::new();
         for g in &wand_data.lhs {
-            let key = |key: vir::ExprSnap<'vir>| match &mut lhs_keys {
+            // As on the right side, a key that extends the snapshot through a
+            // referent the left side holds too reads it as handed back.
+            let in_place = self.holds_enclosing(vcx, deps, *g, &wand_data.lhs);
+            let key = |enclosed: bool, key: vir::ExprSnap<'vir>| match &mut lhs_keys {
+                _ if in_place && enclosed => key,
                 #[cfg(test)]
                 LhsKeys::InPlace => key,
                 LhsKeys::AtLabel(label) => vcx.maybe_apply_label(key, Some(*label)),
@@ -1301,7 +1386,7 @@ mod tests {
             p_Ref_mutable_ind(result, s_Int_i32_type(), p_Ref_mutable_lft_0())
             --*
             p_Ref_mutable_ind(old(x), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())
-            p_Ref_mutable_ind(old(extend_Ref_mutable(old(x), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
+            p_Ref_mutable_ind(extend_Ref_mutable(old(x), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0()), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
             "#,
         );
     }
@@ -1315,13 +1400,53 @@ mod tests {
             p_Ref_mutable_ind(result, s_Int_i32_type(), p_Ref_mutable_lft_0())
             --*
             p_Ref_mutable_ind(old(s), s_S_type(), p_Ref_mutable_lft_0())
-            p_Ref_mutable_ind(old(extend_Ref_mutable(old(s), s_S_type(), p_Ref_mutable_lft_0())), s_S_type(), p_Ref_mutable_ty_0(p_Param_S(p_S_lft_0())))
+            p_Ref_mutable_ind(extend_Ref_mutable(old(s), s_S_type(), p_Ref_mutable_lft_0()), s_S_type(), p_Ref_mutable_ty_0(p_Param_S(p_S_lft_0())))
             "#,
         );
     }
 
     /// The lifetimes in `T` are nested in `*x`, like `'b` in
     /// `&'a mut S<'b>`, and expire separately from `'a`.
+    /// The caller can change the referent through the result, so the
+    /// wand gives back the inner lifetime's predicate keyed by the referent as
+    /// it gives it back, not as it was before the call.
+    #[test]
+    fn lifetime_in_referent_of_argument_held_by_result() {
+        assert_wands(
+            "struct Inner<'a> { x: &'a mut i32 }
+             struct Outer<'a> { val: i32, next: Option<&'a mut Inner<'a>> }
+             fn f<'a>(v: i32, tail: &'a mut Inner<'a>) -> Outer<'a> { Outer { val: v, next: Some(tail) } }",
+            r#"
+            p_Outer_ind(result, p_Outer_lft_0())
+            --*
+            p_Ref_mutable_ind(old(tail), s_Inner_type(), p_Ref_mutable_lft_0())
+            p_Ref_mutable_ind(extend_Ref_mutable(old(tail), s_Inner_type(), p_Ref_mutable_lft_0()), s_Inner_type(), p_Ref_mutable_ty_0(p_Param_Inner(p_Inner_lft_0())))
+            "#,
+        );
+    }
+
+    /// The `T` wand gives back a position the `'a` wand encloses, which it
+    /// does not give back itself: its key reads the referent as it was
+    /// before the call, so that the wand is self-framing.
+    #[test]
+    fn enclosing_lifetime_given_back_by_another_wand() {
+        assert_wands(
+            "#[derive(Clone, Copy)] struct Q<'a, T> { r: &'a T, t: T }
+             fn f<'a, T: Copy>(x: Q<'a, T>) -> (Q<'a, T>, Q<'a, T>) { (x, x) }",
+            r#"
+            p_2_Tuple_ind(result, s_Q_type(T$0), s_Q_type(T$0), p_2_Tuple_ty_0(p_Param_Q(p_Q_lft_0())))
+            p_2_Tuple_ind(result, s_Q_type(T$0), s_Q_type(T$0), p_2_Tuple_ty_1(p_Param_Q(p_Q_lft_0())))
+            --*
+            p_Q_ind(old(x), T$0, p_Q_lft_0())
+
+            p_2_Tuple_ind(extend_2_Tuple(result, s_Q_type(T$0), s_Q_type(T$0), p_2_Tuple_ty_0(p_Param_Q(p_Q_lft_0()))), s_Q_type(T$0), s_Q_type(T$0), p_2_Tuple_ty_0(p_Param_Q(p_Q_ty_0(p_Param_all()))))
+            p_2_Tuple_ind(extend_2_Tuple(result, s_Q_type(T$0), s_Q_type(T$0), p_2_Tuple_ty_1(p_Param_Q(p_Q_lft_0()))), s_Q_type(T$0), s_Q_type(T$0), p_2_Tuple_ty_1(p_Param_Q(p_Q_ty_0(p_Param_all()))))
+            --*
+            p_Q_ind(old(extend_Q(old(x), T$0, p_Q_lft_0())), T$0, p_Q_ty_0(p_Param_all()))
+            "#,
+        );
+    }
+
     #[test]
     fn generic_referent() {
         assert_wands(

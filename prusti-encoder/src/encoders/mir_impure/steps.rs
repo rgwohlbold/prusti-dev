@@ -514,7 +514,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 {
                     let mut children = self.aggregate_operand_nodes(aggregate, target);
                     if edge_action.is_remove() {
-                        children.extend(self.held_reference_parts(target));
+                        children.extend(self.held_reference_parts(aggregate));
                     }
                     steps.push(Step::node(
                         target,
@@ -1195,6 +1195,14 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .deps
             .require_dep::<WandEnc>(WandEncTask { data: function })?;
         let terminator = self.body[block].terminator.as_ref().unwrap();
+        // TODO: key what such wands give back in package scripts.
+        if self.package_label.is_some() && wands.gives_back_in_place(self.vcx, self.deps) {
+            return Err(EncodeFullError::unsupported(
+                "giving back an `&'a mut T<'a>` argument passed to this call is not supported yet"
+                    .to_string(),
+                vec![terminator.source_info.span],
+            ));
+        }
         let mir::TerminatorKind::Call {
             func,
             args,
