@@ -41,6 +41,7 @@ use prusti_rustc_interface::{
     },
     span::{Span, Spanned, def_id::DefId},
 };
+use prusti_utils::config;
 use rustc_hash::{FxHashMap, FxHashSet};
 use task_encoder::{EncodeFullError, TaskEncoder, TaskEncoderDependencies};
 use vir::{CastType, CompType, LocalDeclData};
@@ -4663,6 +4664,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 
                 self.vcx
                     .mk_goto_stmt(self.vcx.alloc(vir::CfgBlockLabelData::End))
+            }
+            // A call that never returns, such as a panic, ends the path. Without checking panics,
+            // the path is assumed to be unreachable, and the callee's precondition is not checked.
+            mir::TerminatorKind::Call { target: None, .. } if !config::check_panics() => {
+                self.vcx.mk_assume_false_stmt()
             }
             mir::TerminatorKind::Call {
                 func,

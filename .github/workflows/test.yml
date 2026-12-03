@@ -129,7 +129,7 @@ jobs:
           - name: verify_overflow
             filters: tests/verify_overflow/
           - name: pcg
-            filters: tests/pcg/
+            filters: pcg/test-files/
       fail-fast: false
     runs-on: ${{ matrix.os }}
     env:
