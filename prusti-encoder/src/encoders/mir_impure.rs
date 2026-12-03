@@ -2848,9 +2848,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let actions = UnblockGraph::for_nodes(given_back, state, ctxt)
             .actions(ctxt)
             .unwrap();
-        let units = self.plan_unblock(&actions)?;
-        let count = units.len();
-        self.emit_units(units, 0..count, state, None)
+        let (units, order) = self.plan_unblock(&actions, state.graph())?;
+        self.emit_units(units, order, state, None)
     }
 
     fn pcs_unblock_actions(
@@ -2858,9 +2857,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         borrows_state: &BorrowsState<'_, 'vir>,
         footprint: &mut Footprint<'_, 'vir>,
     ) -> EncodeResult<'vir, (), E> {
-        let units = self.plan_unblock(footprint.actions)?;
-        let count = units.len();
-        self.emit_units(units, 0..count, borrows_state, Some(footprint))
+        let (units, order) = self.plan_unblock(footprint.actions, borrows_state.graph())?;
+        self.emit_units(units, order, borrows_state, Some(footprint))
     }
 
     /// The proof script of a package giving back the nodes of `rhs`, each with

@@ -90,7 +90,8 @@ type Version<R> = (R, usize);
 ///
 /// A resource may stand for different values within a phase: a node can be
 /// renamed away and its name produced again. Each use is therefore bound to
-/// one version of its resource:
+/// one version of its resource, made by a step that can run together with
+/// the user:
 /// - the newest version produced by an earlier step, if there is one;
 /// - otherwise the one held at the start, if the resource is `available`;
 /// - otherwise the first version produced by a later step, if there is one:
@@ -119,11 +120,19 @@ pub(crate) fn schedule<R: Clone + Eq + Hash>(
         let Some(made) = producers.get(resource) else {
             return 0;
         };
-        let earlier = made.iter().take_while(|&&producer| producer < user).count();
-        if earlier > 0 || available(resource) {
-            earlier
-        } else if made.iter().any(|&producer| producer > user) {
-            1
+        let with_user = |producer: usize| !exclusive(producer, user);
+        if let Some(index) = made
+            .iter()
+            .rposition(|&producer| producer < user && with_user(producer))
+        {
+            index + 1
+        } else if available(resource) {
+            0
+        } else if let Some(index) = made
+            .iter()
+            .position(|&producer| producer > user && with_user(producer))
+        {
+            index + 1
         } else {
             0
         }
@@ -552,7 +561,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, (Vec<Unit<'a, 'vir>>, Vec<usize>), E> {
-        let available = self.available_at_phase_start();
+        let available = self.available(None);
         // The renames before each action, and the nodes made current.
         let mut renames_before = Vec::with_capacity(actions.len());
         for action in actions {
@@ -579,13 +588,64 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         }
         cx.renames.clear();
         let units = merge_shared(units, &cx.currents);
+        let ctxt = self.pcg_ctxt();
+        let order = self.order_units(&units, &available, "a PCG phase", |unit| {
+            match unit.action.map(|action| actions[action]) {
+                Some(PcgAction::Borrow(action)) => action.kind().to_short_string(ctxt),
+                Some(PcgAction::Owned(action)) => format!("{:?}", action.kind()),
+                None => "a fold of a node of the assigned place".to_string(),
+            }
+        })?;
+        Ok((units, order))
+    }
+
+    /// Plans each of the unblock graph's `actions`, which unblock nodes of
+    /// `graph`, merges the steps that they share (see `merge_shared`), and
+    /// orders the steps by their effects.
+    pub(super) fn plan_unblock<'a>(
+        &mut self,
+        actions: &'a [BorrowPcgUnblockAction<'vir>],
+        graph: &BorrowsGraph<'vir>,
+    ) -> EncodeResult<'vir, (Vec<Unit<'a, 'vir>>, Vec<usize>), E> {
+        let available = self.available(Some(graph));
+        let mut cx = PlanningCtxt::default();
+        let mut units = Vec::new();
+        for (i, action) in actions.iter().enumerate() {
+            let edge_action = match action {
+                BorrowPcgUnblockAction::RemoveEdge(_, semantics) => EdgeAction::Remove(*semantics),
+                BorrowPcgUnblockAction::AddEdge(..) => EdgeAction::Add,
+            };
+            let plan = self.plan_edge(&mut cx, action.edge(), edge_action, None, false)?;
+            self.push_units(&mut units, Some(i), plan, &cx.renames);
+        }
+        let units = merge_shared(units, &cx.currents);
+        let ctxt = self.pcg_ctxt();
+        let order = self.order_units(&units, &available, "an unblocking", |unit| {
+            unit.action
+                .map(|action| actions[action].edge().kind().to_short_string(ctxt))
+                .unwrap_or_default()
+        })?;
+        Ok((units, order))
+    }
+
+    /// The order in which to encode `units`, given in the PCG's order, by
+    /// their effects (see `schedule`), with `available` held before them.
+    /// An error names the units' actions by `describe`, and their phase or
+    /// unblocking by `of`.
+    fn order_units(
+        &mut self,
+        units: &[Unit<'_, 'vir>],
+        available: &Available<'vir>,
+        of: &str,
+        describe: impl Fn(&Unit<'_, 'vir>) -> String,
+    ) -> EncodeResult<'vir, Vec<usize>, E> {
         let mut held = Held {
-            available: &available,
+            available,
             consumed: FxHashSet::default(),
             produced: FxHashSet::default(),
         };
         let mut effects = Vec::with_capacity(units.len());
-        for unit in &units {
+        for unit in units {
             let mut unit_effects = Effects::default();
             for step in &unit.plan.steps {
                 let step_effects = self.step_effects(step, &held)?;
@@ -597,22 +657,18 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             held.apply(&unit_effects);
             effects.push(unit_effects);
         }
-        collapse_effects(&units, &mut effects, &available);
-        let order = schedule(
+        collapse_effects(units, &mut effects, available);
+        schedule(
             &effects,
             |resource| available.contains(resource),
             |a, b| units[a].exclusive(&units[b]),
         )
         .map_err(|error| {
             let ctxt = self.pcg_ctxt();
-            let describe = |i: usize| match units[i].action.map(|action| actions[action]) {
-                Some(PcgAction::Borrow(action)) => action.kind().to_short_string(ctxt),
-                Some(PcgAction::Owned(action)) => format!("{:?}", action.kind()),
-                None => "a fold of a node of the assigned place".to_string(),
-            };
+            let describe = |i: usize| describe(&units[i]);
             let message = match error {
                 ScheduleError::Cycle(waiting) => format!(
-                    "the actions of a PCG phase wait for each other: {}",
+                    "the actions of {of} wait for each other: {}",
                     waiting
                         .into_iter()
                         .map(describe)
@@ -624,34 +680,14 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     first,
                     second,
                 } => format!(
-                    "two actions of a PCG phase consume {}: {} and {}",
+                    "two actions of {of} consume {}: {} and {}",
                     resource.to_short_string(ctxt),
                     describe(first),
                     describe(second)
                 ),
             };
             EncodeFullError::internal(message, vec![self.current_span()])
-        })?;
-        Ok((units, order))
-    }
-
-    /// Plans each of the unblock graph's `actions` and merges the steps that
-    /// they share (see `merge_shared`), in the graph's order.
-    pub(super) fn plan_unblock<'a>(
-        &mut self,
-        actions: &'a [BorrowPcgUnblockAction<'vir>],
-    ) -> EncodeResult<'vir, Vec<Unit<'a, 'vir>>, E> {
-        let mut cx = PlanningCtxt::default();
-        let mut units = Vec::new();
-        for (i, action) in actions.iter().enumerate() {
-            let edge_action = match action {
-                BorrowPcgUnblockAction::RemoveEdge(_, semantics) => EdgeAction::Remove(*semantics),
-                BorrowPcgUnblockAction::AddEdge(..) => EdgeAction::Add,
-            };
-            let plan = self.plan_edge(&mut cx, action.edge(), edge_action, None, false)?;
-            self.push_units(&mut units, Some(i), plan, &cx.renames);
-        }
-        Ok(merge_shared(units, &cx.currents))
+        })
     }
 
     /// Splits `plan` into units, one per step that is not a comment, with the
@@ -748,7 +784,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .collect()
     }
 
-    fn available_at_phase_start(&self) -> Available<'vir> {
+    /// The resources held at the start of the phase (see `Available`), with
+    /// the nodes and wands of `graph` instead of the start's if given: the
+    /// state that an unblocking in the phase starts from.
+    fn available(&self, graph: Option<&BorrowsGraph<'vir>>) -> Available<'vir> {
         let mut available = Available {
             places: FxHashSet::default(),
             leaves: FxHashSet::default(),
@@ -777,7 +816,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         .into_iter()
         .flat_map(|capability| pcg.places_with_capability(capability))
         .collect();
-        let graph = pcg.borrow_pcg().graph();
+        let graph = graph.unwrap_or(pcg.borrow_pcg().graph());
         let lifetime_projection = |node: PcgNode<'vir>| match node {
             PcgNode::LifetimeProjection(node) => local_node(node),
             PcgNode::Place(_) => None,
@@ -964,6 +1003,21 @@ mod tests {
         assert_eq!(
             schedule(&actions, available(&["a"]), |_, _| true),
             Ok(vec![0, 1])
+        );
+    }
+
+    #[test]
+    fn a_consumer_binds_to_a_producer_that_runs_with_it() {
+        // The first action runs on another branch than the other two, so
+        // the consumer takes what the last action makes on its branch.
+        let actions = [
+            effects(&[], &[], &["a"]),
+            effects(&[], &["a"], &[]),
+            effects(&[], &[], &["a"]),
+        ];
+        assert_eq!(
+            schedule(&actions, available(&[]), |a, b| (a == 0) != (b == 0)),
+            Ok(vec![0, 2, 1])
         );
     }
 
