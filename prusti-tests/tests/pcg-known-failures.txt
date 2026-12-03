@@ -1,7 +1,6 @@
 002_list_zero.rs
 003_unnest.rs
 004_chunks.rs
-006_cursor.rs
 009_punct.rs
 017_entry.rs
 022_itoa_format.rs
@@ -20,7 +19,6 @@
 043_der_length.rs
 044_rand_weighted_index.rs
 045_closure.rs
-047_demo_choose.rs
 067_proc_macro2_trailing_backslash.rs
 068_miniz_push_dict_out.rs
 069_http_header_map.rs
@@ -63,9 +61,7 @@
 153_handles_encoding_source.rs
 157_slicevec_split_off.rs
 158_remove_future_lifetime.rs
-159_rustls_chunker.rs
 160_hybrid_dfa.rs
-161_load_command.rs
 162_prop_from_field.rs
 163_serde_flat_map.rs
 164_itertools_exactly_one_err.rs
@@ -78,7 +74,6 @@
 173_list_placeholder.rs
 178_polonius_yaml_stream_start.rs
 179_loop_future.rs
-183_oopsla_choose.rs
 184_oopsla_loop.rs
 185_multi_layer_loop.rs
 187_loop_requires_owned_expand.rs
