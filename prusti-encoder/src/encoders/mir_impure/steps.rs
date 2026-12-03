@@ -514,7 +514,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 {
                     let mut children = self.aggregate_operand_nodes(aggregate, target);
                     if edge_action.is_remove() {
-                        children.extend(self.held_reference_parts(target));
+                        children.extend(self.held_reference_parts(aggregate));
                     }
                     steps.push(Step::node(
                         target,
