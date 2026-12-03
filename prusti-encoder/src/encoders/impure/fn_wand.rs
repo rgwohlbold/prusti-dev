@@ -300,6 +300,32 @@ impl<'vir> WandEncOutput<'vir> {
         }
     }
 
+    /// Whether a wand gives back a nested position keyed in place (see
+    /// `rhs_key_state`), which a package script applying it cannot key yet.
+    pub(crate) fn gives_back_in_place<E: TaskEncoder>(
+        &self,
+        vcx: &'vir vir::VirCtxt<'vir>,
+        deps: &mut TaskEncoderDependencies<'vir, E>,
+    ) -> bool {
+        self.wands.iter().any(|wand| {
+            wand.rhs.iter().any(|g| {
+                let rhs = wand
+                    .rhs
+                    .iter()
+                    .map(|other| (*other).into())
+                    .collect::<Vec<_>>();
+                self.node(vcx, deps, (*g).into())
+                    .is_some_and(|(nodes, lifetime)| {
+                        nodes
+                            .positions_of(lifetime)
+                            .into_iter()
+                            .any(|p| !nodes.enclosing(p).is_empty())
+                    })
+                    && self.holds_enclosing(vcx, deps, (*g).into(), &rhs)
+            })
+        })
+    }
+
     /// Whether a side `side` of a wand holds, with `g`, the predicates of all
     /// positions enclosing `g`'s, which `g`'s keys read.
     fn holds_enclosing<E: TaskEncoder>(
