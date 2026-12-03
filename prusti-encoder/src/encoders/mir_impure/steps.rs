@@ -1033,15 +1033,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         in_package: bool,
         label: Option<&'vir str>,
     ) -> EncodeResult<'vir, (), E> {
-        let read = if held {
-            // Read the reference's value, at its label if labelled.
-            let read_label = match pcg::pcg::MaybeHasLocation::location(&assigned) {
-                Some(at) => Some(super::BodyLabel::Snapshot(at)),
-                None => self.phase_start_label(),
-            };
-            let state = read_label.and_then(|label| self.pcg_state_of(label));
-            match (read_label, state) {
-                (Some(read_label), Some(pcg)) => {
+        // A labelled reference is read at its label. A current one is
+        // unfolded under its current value, like any other place.
+        let read = if held && let Some(at) = pcg::pcg::MaybeHasLocation::location(&assigned) {
+            let read_label = super::BodyLabel::Snapshot(at);
+            match self.pcg_state_of(read_label) {
+                Some(pcg) => {
                     let current = MaybeLabelledPlace::Current(assigned.place());
                     let at = read_label.snapshot_location();
                     match self.place_read_in(current, &pcg, Some(at))? {
@@ -1052,7 +1049,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         PlaceRead::Held(_) => None,
                     }
                 }
-                _ => None,
+                None => None,
             }
         }
         // A reference moved into an aggregate: its operand's value.
