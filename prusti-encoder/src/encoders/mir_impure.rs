@@ -1829,6 +1829,21 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 
     /// Whether the PCG state `pcg` has the current `place` expanded into its
     /// parts, as an owned place or by a borrowed expansion.
+    /// Whether `place` is a leaf of its local's owned expansion at the start
+    /// of the phase, and so has its own predicate.
+    fn has_own_predicate_at_phase_start(&self, place: Place<'vir>) -> bool {
+        let Some((pcg, _)) = &self.phase.start else {
+            return false;
+        };
+        let local_state = &pcg.owned()[place.local];
+        local_state.is_allocated()
+            && local_state
+                .expansions()
+                .leaf_places(self.pcg_ctxt())
+                .into_iter()
+                .any(|leaf| Place::from(leaf) == place)
+    }
+
     fn is_expanded_in(&self, place: Place<'vir>, pcg: &Pcg<'_, 'vir>) -> bool {
         let ctxt = self.pcg_ctxt();
         let local_state = &pcg.owned()[place.local];

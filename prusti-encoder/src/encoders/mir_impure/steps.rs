@@ -1033,10 +1033,20 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         in_package: bool,
         label: Option<&'vir str>,
     ) -> EncodeResult<'vir, (), E> {
-        // A labelled reference is read at its label. A current one is
-        // unfolded under its current value, like any other place.
-        let read = if held && let Some(at) = pcg::pcg::MaybeHasLocation::location(&assigned) {
-            let read_label = super::BodyLabel::Snapshot(at);
+        // A labelled reference is read at its label. A current one with its
+        // own predicate is unfolded under its current value, like any other
+        // place, as an earlier action of the phase may change it; one inside
+        // a folded place, or in a package, is read at the start of the phase.
+        let read_label = match (pcg::pcg::MaybeHasLocation::location(&assigned), assigned) {
+            (Some(at), _) => Some(super::BodyLabel::Snapshot(at)),
+            (None, MaybeLabelledPlace::Current(place))
+                if !in_package && self.has_own_predicate_at_phase_start(place) =>
+            {
+                None
+            }
+            (None, _) => self.phase_start_label(),
+        };
+        let read = if held && let Some(read_label) = read_label {
             match self.pcg_state_of(read_label) {
                 Some(pcg) => {
                     let current = MaybeLabelledPlace::Current(assigned.place());
