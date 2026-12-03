@@ -12,10 +12,7 @@ use pcg::{
     borrow_pcg::{
         action::BorrowPcgActionKind,
         borrow_pcg_edge::BorrowPcgEdge,
-        edge::{
-            abstraction::FunctionCallOrLoop, borrow_flow::BorrowFlowEdgeKind,
-            kind::BorrowPcgEdgeKind,
-        },
+        edge::{abstraction::FunctionCallOrLoop, kind::BorrowPcgEdgeKind},
         edge_data::{EdgeData, NodeReplacement},
         graph::BorrowsGraph,
         region_projection::{LifetimeProjectionIdx, LifetimeProjectionLabel},
@@ -477,14 +474,6 @@ fn merge_shared<'a, 'vir>(
             merged.push(unit);
             continue;
         };
-        let if_held = matches!(unit.step(), Some(Step::Node { if_held: true, .. }));
-        if let Some(Step::Node {
-            if_held: first_if_held,
-            ..
-        }) = merged[first].step_mut()
-        {
-            *first_if_held &= if_held;
-        }
         if let Some(Step::Node { children, .. }) = unit.step() {
             let children = children
                 .iter()
@@ -589,8 +578,25 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             self.push_units(&mut units, Some(i), plan, &renames);
         }
         cx.renames.clear();
-        let mut units = merge_shared(units, &cx.currents);
-        let mut effects = self.drop_unheld_unfolds(&mut units, &available)?;
+        let units = merge_shared(units, &cx.currents);
+        let mut held = Held {
+            available: &available,
+            consumed: FxHashSet::default(),
+            produced: FxHashSet::default(),
+        };
+        let mut effects = Vec::with_capacity(units.len());
+        for unit in &units {
+            let mut unit_effects = Effects::default();
+            for step in &unit.plan.steps {
+                let step_effects = self.step_effects(step, &held)?;
+                unit_effects.requires.extend(step_effects.requires);
+                unit_effects.consumes.extend(step_effects.consumes);
+                unit_effects.relabels.extend(step_effects.relabels);
+                unit_effects.produces.extend(step_effects.produces);
+            }
+            held.apply(&unit_effects);
+            effects.push(unit_effects);
+        }
         collapse_effects(&units, &mut effects, &available);
         let order = schedule(
             &effects,
@@ -644,62 +650,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             let plan = self.plan_edge(action.edge(), edge_action, None, false)?;
             self.push_units(&mut units, Some(i), plan, &Renames::default());
         }
-        let mut units = merge_shared(units, &FxHashMap::default());
-        let available = self.available_at_phase_start();
-        self.drop_unheld_unfolds(&mut units, &available)?;
-        Ok(units)
-    }
-
-    /// The effects of `units`, in the PCG's order, after dropping each unfold
-    /// `if_held` whose node's predicates are not held before it: the node's
-    /// parts hold them, e.g. those of its expansion or of an aggregate edge's
-    /// removal, or an earlier step unfolded it.
-    fn drop_unheld_unfolds(
-        &mut self,
-        units: &mut [Unit<'_, 'vir>],
-        available: &Available<'vir>,
-    ) -> EncodeResult<'vir, Vec<Effects<Resource<'vir>>>, E> {
-        let mut held = Held {
-            available,
-            consumed: FxHashSet::default(),
-            produced: FxHashSet::default(),
-        };
-        let mut effects = Vec::with_capacity(units.len());
-        for unit in units.iter_mut() {
-            if let Some(Step::Node {
-                base,
-                fold_or_unfold: FoldOrUnfold::Unfold,
-                if_held: true,
-                ..
-            }) = unit.step()
-            {
-                let base = *base;
-                if !self
-                    .top_level(base)?
-                    .iter()
-                    .all(|resource| held.contains(resource))
-                {
-                    let comment = format!(
-                        "(not unfolded) {}: its parts hold its predicates",
-                        base.to_short_string(self.pcg_ctxt())
-                    );
-                    if let Some(step) = unit.step_mut() {
-                        *step = Step::Comment(comment);
-                    }
-                }
-            }
-            let mut unit_effects = Effects::default();
-            for step in &unit.plan.steps {
-                let step_effects = self.step_effects(step, &held)?;
-                unit_effects.requires.extend(step_effects.requires);
-                unit_effects.consumes.extend(step_effects.consumes);
-                unit_effects.relabels.extend(step_effects.relabels);
-                unit_effects.produces.extend(step_effects.produces);
-            }
-            held.apply(&unit_effects);
-            effects.push(unit_effects);
-        }
-        Ok(effects)
+        Ok(merge_shared(units, &FxHashMap::default()))
     }
 
     /// Splits `plan` into units, one per step that is not a comment, with the
@@ -844,18 +795,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .collect();
         // A node holds its predicates unless an edge passes them on. A
         // borrower's edge into its lender's future node does so only once the
-        // future node becomes current, and an outlives edge between unequal
-        // regions, e.g. of a shared borrow, never does.
+        // future node becomes current.
         let passed_on = graph
             .edges()
             .filter(|edge| match edge.kind() {
                 BorrowPcgEdgeKind::BorrowFlow(flow) => {
-                    !(matches!(
-                        flow.kind(),
-                        BorrowFlowEdgeKind::BorrowOutlives {
-                            regions_equal: false
-                        }
-                    ) || flow.kind().is_future_from_borrow()
+                    !(flow.kind().is_future_from_borrow()
                         && flow.short().label() == Some(LifetimeProjectionLabel::Future))
                 }
                 _ => true,

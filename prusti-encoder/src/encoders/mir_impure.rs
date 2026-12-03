@@ -1250,7 +1250,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 children: Vec::new(),
                 fold_or_unfold: FoldOrUnfold::Fold,
                 coercion: None,
-                if_held: false,
             })
             .collect())
     }

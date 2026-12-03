@@ -59,24 +59,15 @@ pub(super) enum Step<'a, 'vir> {
     Rename(&'a [NodeReplacement<'vir>]),
     /// Folds `base` from its `children` or unfolds it into them; with a
     /// `coercion`, `base` is its result, whose predicates are the operand's
-    /// once the coercion is undone. An unfold `if_held`, of a holder on the
-    /// way to a borrow's reference, is dropped if `base`'s predicates are not
-    /// held before it: its parts hold them (see `drop_unheld_unfolds`).
+    /// once the coercion is undone.
     Node {
         base: NodeLp<'vir>,
         children: Vec<Child<'vir>>,
         fold_or_unfold: FoldOrUnfold,
         coercion: Option<Coercion<'vir>>,
-        if_held: bool,
     },
     /// `to` takes `from`'s predicates as they are; emits nothing.
     Move {
-        from: NodeLp<'vir>,
-        to: NodeLp<'vir>,
-    },
-    /// `to` takes back the predicates that `from` got from it, which the
-    /// unfold of `from`'s reference gives back; emits nothing.
-    Return {
         from: NodeLp<'vir>,
         to: NodeLp<'vir>,
     },
@@ -183,7 +174,6 @@ impl<'vir> Step<'_, 'vir> {
             children,
             fold_or_unfold,
             coercion: None,
-            if_held: false,
         }
     }
 }
@@ -341,7 +331,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 children: vec![lender],
                 fold_or_unfold: FoldOrUnfold::Unfold,
                 coercion,
-                if_held: false,
             });
         }
         Ok(())
@@ -448,22 +437,22 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 }
                 let holder = self.borrow_holder(edge, borrow.holder().is_some());
                 let reference = match holder {
-                    // Unfold the holder down to the reference first, as the
-                    // PCG names it. A node whose parts hold its predicates is
-                    // not unfolded, and the phase's unfolds of a node are
-                    // merged (see `drop_unheld_unfolds` and `merge_shared`).
+                    // Unfold the holder down to the reference first. The
+                    // PCG makes the part of an expanded holder that holds the
+                    // reference block the borrow, so the holder is folded.
+                    // The phase's unfolds of a node are merged (see
+                    // `merge_shared`).
                     Some(holder) => {
-                        let path = self.holder_path(holder, borrow.assigned_ref());
+                        let path = self.holder_path(holder, assigned);
                         for &(node, child) in &path {
-                            steps.push(Step::Node {
-                                base: node,
-                                children: vec![child],
-                                fold_or_unfold: FoldOrUnfold::Unfold,
-                                coercion: None,
-                                if_held: true,
-                            });
+                            steps.push(Step::node(node, vec![child], FoldOrUnfold::Unfold));
                         }
-                        path.last().map(|(_, child)| child.node)
+                        // A holder that is the reference is its node.
+                        if holder.base().place() == assigned.place() {
+                            Some(holder)
+                        } else {
+                            path.last().map(|(_, child)| child.node)
+                        }
                     }
                     None => self.borrow_holder(edge, true),
                 };
@@ -556,25 +545,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     children,
                     FoldOrUnfold::Fold,
                 ));
-            }
-            // Removing such an edge with `Return` gives the referent's node its
-            // predicates back. The unfold of the reborrow already did so in
-            // Viper, so this only records it.
-            BorrowPcgEdgeKind::BorrowFlow(borrow_flow)
-                if matches!(
-                    borrow_flow.kind(),
-                    BorrowFlowEdgeKind::BorrowOutlives {
-                        regions_equal: true
-                    }
-                ) && edge_action.is_remove()
-                    && edge_action.moves_permissions() =>
-            {
-                if let Some(to) = local_node(borrow_flow.long()) {
-                    steps.push(Step::Return {
-                        from: borrow_flow.short(),
-                        to,
-                    });
-                }
             }
             // A `FromBorrow` edge into a current node, e.g. `y|'a -> (*x)|'a`
             // added by a package, gives the lender what the borrower holds.
@@ -724,7 +694,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 children,
                 fold_or_unfold,
                 coercion,
-                ..
             } => {
                 let mut effects = self.node_effects(*base, children, *fold_or_unfold)?;
                 if coercion.is_some() {
@@ -733,7 +702,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 effects
             }
             Step::Move { from, to } => self.move_effects(*from, *to)?,
-            Step::Return { from, to } => self.return_effects(*from, *to)?,
             Step::GiveBack {
                 assigned,
                 held,
@@ -829,9 +797,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     children,
                     fold_or_unfold,
                     coercion,
-                    ..
                 } => self.fold_or_unfold_node_as(*base, children, *fold_or_unfold, *coercion)?,
-                Step::Move { .. } | Step::Return { .. } => {}
+                Step::Move { .. } => {}
                 Step::UndoUnsize { operand, cast, .. } => {
                     self.undo_unsize(*operand, *cast, label)?
                 }
@@ -988,10 +955,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     }
 
     /// `node`'s predicates at its outermost positions.
-    pub(super) fn top_level(
-        &mut self,
-        node: NodeLp<'vir>,
-    ) -> EncodeResult<'vir, Vec<Resource<'vir>>, E> {
+    fn top_level(&mut self, node: NodeLp<'vir>) -> EncodeResult<'vir, Vec<Resource<'vir>>, E> {
         if node.label() == Some(LifetimeProjectionLabel::Future) || !self.holds_predicates(node) {
             return Ok(Vec::new());
         }
@@ -1048,20 +1012,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
         }
         Ok(effects)
-    }
-
-    /// `to` takes `from`'s predicates, after the actions that use them, e.g.
-    /// the unfold of `from`'s reference, which gives them back.
-    fn return_effects(
-        &mut self,
-        from: NodeLp<'vir>,
-        to: NodeLp<'vir>,
-    ) -> EncodeResult<'vir, Effects<Resource<'vir>>, E> {
-        Ok(Effects {
-            relabels: self.top_level(from)?,
-            produces: self.top_level(to)?,
-            ..Effects::default()
-        })
     }
 
     fn move_effects(
