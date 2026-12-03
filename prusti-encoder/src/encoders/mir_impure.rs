@@ -2611,25 +2611,31 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .collect()
     }
 
-    /// The parts of `target`, a node of a place that holds the references of
-    /// borrows, toward each of them (see `holder_path`): when the phase removes
-    /// the aggregate edge into `target`, that removal unfolds `target` into
+    /// The parts of `aggregate`'s target, a node of a place that holds the
+    /// references of borrows, toward each of them (see `holder_path`): when
+    /// the phase removes `aggregate`, that removal unfolds the target into
     /// them too, since the PCG took the references out of the edge, unless it
     /// moves a borrow back to the edge's operand.
-    fn held_reference_parts(&self, target: NodeLp<'vir>) -> Vec<Child<'vir>> {
+    pub(super) fn held_reference_parts(&self, aggregate: &AggregateEdge<'vir>) -> Vec<Child<'vir>> {
         let Some((pcg, _)) = self.phase.start.as_ref() else {
             return Vec::new();
         };
+        let target = aggregate.target();
         let mut parts: Vec<Child<'vir>> = Vec::new();
         for edge in pcg.borrow_pcg().graph().edges() {
             let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind() else {
                 continue;
             };
-            // A borrow the phase moves back to the operand of the aggregate
-            // edge is given back by the operand (see `PhaseState::redirected`).
+            // A borrow the PCG moves back to the operand is given back by the
+            // operand: in the body (see `PhaseState::redirected`) and in an
+            // unblock graph.
             if !borrow.is_mut()
                 || borrow.holder().map(|holder| holder.place()) != Some(target.base().place())
                 || self.phase.redirected.contains(edge.kind())
+                || matches!(
+                    aggregate.redirected_held_borrow(borrow, self.pcg_ctxt()),
+                    Ok(Some(_))
+                )
             {
                 continue;
             }

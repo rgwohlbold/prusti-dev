@@ -257,7 +257,7 @@ impl<'vir: 'a, 'a, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             self.pcg_ctxt().extract_regions(ty.ty);
         let lifetime = lifetimes[r.region_idx()];
         // The keys extend the snapshot in the state the node refers to.
-        Ok(nodes.of(lifetime, snap, |key| {
+        Ok(nodes.of(lifetime, snap, |_, key| {
             self.configure_old(place, key, old_outer)
         }))
     }
