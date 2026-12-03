@@ -396,15 +396,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         children
     }
 
-    /// The node of the holder of `edge`'s borrow, if it has one.
-    pub(super) fn borrow_holder(
-        &self,
-        edge: &BorrowPcgEdge<'vir>,
-        has_holder: bool,
-    ) -> Option<NodeLp<'vir>> {
-        if !has_holder {
-            return None;
-        }
+    /// The lifetime projection that blocks `edge`'s borrow.
+    fn blocking_node(&self, edge: &BorrowPcgEdge<'vir>) -> Option<NodeLp<'vir>> {
         edge.blocked_by_nodes(self.pcg_ctxt())
             .find_map(|node| match node {
                 PcgNode::LifetimeProjection(node) => Some(node),
@@ -435,30 +428,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 {
                     assigned = MaybeLabelledPlace::new(place, Some(at));
                 }
-                let holder = self.borrow_holder(edge, borrow.holder().is_some());
-                let reference = match holder {
-                    // Unfold the holder down to the reference first. The
-                    // PCG makes the part of an expanded holder that holds the
-                    // reference block the borrow, so the holder is folded.
-                    // The phase's unfolds of a node are merged (see
-                    // `merge_shared`).
-                    Some(holder) => {
-                        let path = self.holder_path(holder, assigned);
-                        for &(node, child) in &path {
-                            steps.push(Step::node(node, vec![child], FoldOrUnfold::Unfold));
-                        }
-                        // A holder that is the reference is its node.
-                        if holder.base().place() == assigned.place() {
-                            Some(holder)
-                        } else {
-                            path.last().map(|(_, child)| child.node)
-                        }
-                    }
-                    None => self.borrow_holder(edge, true),
-                };
+                // The PCG expands a place storing the reference down to the
+                // reference's lifetime projection first, which then blocks the
+                // borrow.
+                let reference = self.blocking_node(edge);
                 steps.push(Step::GiveBack {
                     assigned,
-                    held: holder.is_some(),
+                    held: borrow.holder().is_some(),
                     reference,
                     lent: borrow.blocked_place(),
                 });
@@ -511,10 +487,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     && !(edge_action.is_add()
                         && target.label() == Some(LifetimeProjectionLabel::Future))
                 {
-                    let mut children = self.aggregate_operand_nodes(aggregate, target);
-                    if edge_action.is_remove() {
-                        children.extend(self.held_reference_parts(aggregate));
-                    }
+                    let children = self.aggregate_operand_nodes(aggregate, target);
                     steps.push(Step::node(
                         target,
                         children,
