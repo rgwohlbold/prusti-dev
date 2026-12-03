@@ -41,6 +41,7 @@ use prusti_rustc_interface::{
     },
     span::{Span, Spanned, def_id::DefId},
 };
+use prusti_utils::config;
 use rustc_hash::{FxHashMap, FxHashSet};
 use task_encoder::{EncodeFullError, TaskEncoder, TaskEncoderDependencies};
 use vir::{CastType, CompType, LocalDeclData};
@@ -993,10 +994,14 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        // A part can have an edge on each of several paths, under a different
+        // label on each, which the phase's renames give the same current name.
+        let mut seen = FxHashSet::default();
         parts
             .into_iter()
             .map(|part| cx.renames.get(&part).copied().unwrap_or(part))
             .filter(|part| part.label() != Some(LifetimeProjectionLabel::Future))
+            .filter(|part| seen.insert(*part))
             .filter_map(|part| Child::of_place(to, part))
             .collect()
     }
@@ -4294,6 +4299,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 
                 self.vcx
                     .mk_goto_stmt(self.vcx.alloc(vir::CfgBlockLabelData::End))
+            }
+            // A call that never returns, such as a panic, ends the path. Without checking panics,
+            // the path is assumed to be unreachable, and the callee's precondition is not checked.
+            mir::TerminatorKind::Call { target: None, .. } if !config::check_panics() => {
+                self.vcx.mk_assume_false_stmt()
             }
             mir::TerminatorKind::Call {
                 func,
