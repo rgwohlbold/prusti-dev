@@ -1122,9 +1122,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         ))
     }
 
-    /// Applying the wands of the call in `block` gives back the predicates of
-    /// the nodes that the call's edges in the PCG state at the start of the
-    /// phase block.
+    /// Applying the wands of the call in `block` takes the predicates of the
+    /// nodes that block the call's edges in the PCG state at the start of the
+    /// phase, which are the wands' left sides, and gives back those of the
+    /// nodes that the edges block.
     fn apply_wands_effects(
         &mut self,
         block: mir::BasicBlock,
@@ -1138,6 +1139,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         };
         let ctxt = self.pcg_ctxt();
         let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
         for edge in pcg.borrow_pcg().graph().edges() {
             let BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(FunctionCallOrLoop::FunctionCall(
                 call_edge,
@@ -1156,6 +1158,16 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     inputs.push(node);
                 }
             }
+            for node in edge.blocked_by_nodes(ctxt) {
+                if let PcgNode::LifetimeProjection(node) = node
+                    && !outputs.contains(&node)
+                {
+                    outputs.push(node);
+                }
+            }
+        }
+        for node in outputs {
+            effects.consumes.extend(self.top_level(node)?);
         }
         for node in inputs {
             effects.produces.extend(self.all_positions(node)?);
