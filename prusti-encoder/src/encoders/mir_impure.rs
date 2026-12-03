@@ -994,10 +994,14 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        // A part can have an edge on each of several paths, under a different
+        // label on each, which the phase's renames give the same current name.
+        let mut seen = FxHashSet::default();
         parts
             .into_iter()
             .map(|part| cx.renames.get(&part).copied().unwrap_or(part))
             .filter(|part| part.label() != Some(LifetimeProjectionLabel::Future))
+            .filter(|part| seen.insert(*part))
             .filter_map(|part| Child::of_place(to, part))
             .collect()
     }
