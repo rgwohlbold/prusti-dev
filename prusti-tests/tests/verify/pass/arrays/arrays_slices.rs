@@ -38,6 +38,18 @@ fn test5() {
 #[requires(x[1] == 3)]
 fn test5_2(x: [i32; 3]) {}
 
+// The slice expires on each branch: the array gets it back on both.
+fn test6(c: bool) {
+    let mut x = [1, 2];
+    let y: &mut [i32] = &mut x;
+    if c {
+        y[0] = 3;
+        assert!(x[0] == 3);
+    } else {
+        assert!(x[0] == 1);
+    }
+}
+
 fn main() {
     // create arrays
     let x = [13, 37, 72];
