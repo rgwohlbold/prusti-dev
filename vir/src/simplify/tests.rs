@@ -339,7 +339,6 @@ fn old() {
     check("old((x) + (y))", |c| {
         c.old(c.old(c.bin(Add, c.i("x"), c.i("y"))))
     });
-    // The inner `old` decides the heap, whatever the outer one's label.
     check("old[l]((x) + (y))", |c| {
         c.old(c.old_at("l", c.bin(Add, c.i("x"), c.i("y"))))
     });
