@@ -19,5 +19,3 @@ fn swap_fields() {
     *p.left = 20;
     assert!(b == 20);
 }
-
-fn main() {}
