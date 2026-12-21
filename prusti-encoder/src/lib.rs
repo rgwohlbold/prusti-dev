@@ -23,6 +23,7 @@ use crate::encoders::{
         generics::{
             GArgsCastEnc, IndirectCastersEnc,
             builtin_impls::BuiltinImplEnc,
+            merge_split::MergeSplitEnc,
             selector::SelectorEnc,
             r#trait::{AssocTypeBoundEnc, TraitEnc},
             trait_fn::TraitFnEnc,
@@ -142,6 +143,7 @@ pub fn test_entrypoint<'tcx>(
     SelectorEnc::emit_outputs(&mut program);
     IndirectPredEnc::emit_outputs(&mut program);
     IndirectCastersEnc::emit_outputs(&mut program);
+    MergeSplitEnc::emit_outputs(&mut program);
     TraitFnEnc::emit_outputs(&mut program);
     TraitImplEnc::emit_outputs(&mut program);
     TraitImplConditionEnc::emit_outputs(&mut program);
