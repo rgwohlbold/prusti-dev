@@ -9,5 +9,3 @@ struct Two<T> {
 fn replace_first<T>(t: &mut Two<T>, v: T) {
     t.first = v;
 }
-
-fn main() {}
