@@ -427,10 +427,19 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, Plan<'a, 'vir>, E> {
         let mut steps = Vec::new();
+        let ctxt = self.pcg_ctxt();
         match edge.kind() {
             // Removing `x = &mut y` gives `y` back.
             BorrowPcgEdgeKind::Borrow(borrow) if borrow.is_mut() && edge_action.is_remove() => {
-                let assigned = borrow.assigned_ref();
+                let mut assigned = borrow.assigned_ref();
+                // A reference with a labelled node is read at that label.
+                if let MaybeLabelledPlace::Current(place) = assigned
+                    && let Some(PcgNode::LifetimeProjection(node)) =
+                        edge.blocked_by_nodes(ctxt).next()
+                    && let Some(LifetimeProjectionLabel::Location(at)) = node.label()
+                {
+                    assigned = MaybeLabelledPlace::new(place, Some(at));
+                }
                 let holder = self.borrow_holder(edge, borrow.holder().is_some());
                 let reference = match holder {
                     // Unfold the holder down to the reference first, unless
@@ -1211,7 +1220,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .iter()
             .map(|&arg| vcx.mk_local_labelled_old_expr(arg, label_pre))
             .collect::<Vec<_>>();
-        let before = wands.before_apply(vcx, self.deps, result, label_post, call_ctx)?;
+        let before =
+            wands.before_apply(vcx, self.deps, result, &arg_snaps, label_post, call_ctx)?;
         let after = wands.after_apply(vcx, self.deps, &arg_snaps, label_pre, call_ctx)?;
         let call_wands = wands.call_wands(&wand_args, label_pre, label_post, call_ctx, self)?;
         self.stmts(before);
