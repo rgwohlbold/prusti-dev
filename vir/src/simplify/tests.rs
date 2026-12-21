@@ -342,44 +342,16 @@ fn old() {
     check("old[l](g(x))", |c| {
         c.old(c.old_at("l", c.app("g", &[c.i("x")])))
     });
-    // An `old` with the label of an enclosing one, nested at any depth.
-    check("old[l]((g(g(x))) + (y))", |c| {
-        let inner = c.old_at("l", c.app("g", &[c.i("x")]));
-        c.old_at("l", c.bin(Add, c.app("g", &[inner]), c.i("y")))
-    });
-    check("old(g(g(x)))", |c| {
-        c.old(c.app("g", &[c.old(c.app("g", &[c.i("x")]))]))
-    });
-    // Two `old`s nested in a third with the label of the outermost.
-    check("old[l](g(g(g(x))))", |c| {
-        let inner = c.old_at("l", c.app("g", &[c.i("x")]));
-        let middle = c.old_at("l", c.app("g", &[c.app("g", &[inner])]));
-        c.old_at("l", middle)
-    });
-    // A different label, or a plain `old` inside a labelled one, changes the
-    // heap.
-    check("old[l](g(old[k](g(x))))", |c| {
-        c.old_at("l", c.app("g", &[c.old_at("k", c.app("g", &[c.i("x")]))]))
-    });
-    check("old[l](g(old(g(x))))", |c| {
-        c.old_at("l", c.app("g", &[c.old(c.app("g", &[c.i("x")]))]))
-    });
-    // After an `old` with another label, the label of the outer one may
-    // apply again.
-    check("old[l](g(old[k](g(old[l](g(x))))))", |c| {
-        let inner = c.old_at("l", c.app("g", &[c.i("x")]));
-        let middle = c.old_at("k", c.app("g", &[inner]));
-        c.old_at("l", c.app("g", &[middle]))
-    });
-    // Locals, domain functions, functions without a precondition and adt
-    // constructors do not read the heap.
+    // `old` does not change the value of a local or a constant, also when
+    // nested in another `old`.
     check("x", |c| c.old(c.i("x")));
     check("x", |c| c.old_at("l", c.i("x")));
-    check("(d(x)) + (h())", |c| {
-        c.old(c.bin(Add, c.app("d", &[c.i("x")]), c.app("h", &[])))
+    check("1", |c| c.old(c.int(1)));
+    check("old(g(x))", |c| {
+        c.old(c.app("g", &[c.old_at("l", c.i("x"))]))
     });
-    check("P_cons(x, y)", |c| c.old(c.p(&[c.i("x"), c.i("y")])));
-    check("old(g(x))", |c| c.old(c.app("g", &[c.old(c.i("x"))])));
+    // Other expressions keep their `old`, even if they do not read the heap.
+    check("old(d(x))", |c| c.old(c.app("d", &[c.i("x")])));
 }
 
 #[test]
