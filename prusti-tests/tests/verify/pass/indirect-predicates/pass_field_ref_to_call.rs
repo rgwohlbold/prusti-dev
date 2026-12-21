@@ -24,5 +24,3 @@ fn through_call() {
     *r = 11;
     assert!(a == 11);
 }
-
-fn main() {}
