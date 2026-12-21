@@ -6,6 +6,8 @@ mod args_ty;
 mod args;
 pub mod r#trait;
 pub mod builtin_impls;
+pub mod selector;
+pub mod lifetime_position;
 pub mod trait_fn;
 pub mod trait_impls;
 mod ty_expr;
