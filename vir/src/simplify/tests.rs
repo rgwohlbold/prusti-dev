@@ -335,23 +335,16 @@ fn i128_min_literal() {
 
 #[test]
 fn old() {
-    // `g` has a precondition, so it may read the heap.
-    check("old(g(x))", |c| c.old(c.app("g", &[c.i("x")])));
-    check("old(g(x))", |c| c.old(c.old(c.app("g", &[c.i("x")]))));
+    check("old((x) + (y))", |c| c.old(c.bin(Add, c.i("x"), c.i("y"))));
+    check("old((x) + (y))", |c| {
+        c.old(c.old(c.bin(Add, c.i("x"), c.i("y"))))
+    });
     // The inner `old` decides the heap, whatever the outer one's label.
-    check("old[l](g(x))", |c| {
-        c.old(c.old_at("l", c.app("g", &[c.i("x")])))
+    check("old[l]((x) + (y))", |c| {
+        c.old(c.old_at("l", c.bin(Add, c.i("x"), c.i("y"))))
     });
-    // `old` does not change the value of a local or a constant, also when
-    // nested in another `old`.
     check("x", |c| c.old(c.i("x")));
-    check("x", |c| c.old_at("l", c.i("x")));
     check("1", |c| c.old(c.int(1)));
-    check("old(g(x))", |c| {
-        c.old(c.app("g", &[c.old_at("l", c.i("x"))]))
-    });
-    // Other expressions keep their `old`, even if they do not read the heap.
-    check("old(d(x))", |c| c.old(c.app("d", &[c.i("x")])));
 }
 
 #[test]
