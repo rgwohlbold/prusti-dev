@@ -21,7 +21,7 @@ use crate::encoders::{
     custom::{PairUseEnc, ReadPermEnc},
     ty::{
         generics::{
-            GArgsCastEnc,
+            GArgsCastEnc, IndirectCastersEnc,
             builtin_impls::BuiltinImplEnc,
             selector::SelectorEnc,
             r#trait::{AssocTypeBoundEnc, TraitEnc},
@@ -30,6 +30,7 @@ use crate::encoders::{
                 TraitImplConditionEnc, TraitImplDefaultFnEnc, TraitImplEnc, TraitImplItemEnc,
             },
         },
+        indirect_pred::IndirectPredEnc,
         interpretation::{bitvec::BitVecEnc, float::FloatLitEnc, float_conv::FloatBitVecConvEnc},
         lifted::TyConstructorEnc,
     },
@@ -139,6 +140,8 @@ pub fn test_entrypoint<'tcx>(
     AssocTypeBoundEnc::emit_outputs(&mut program);
     BuiltinImplEnc::emit_outputs(&mut program);
     SelectorEnc::emit_outputs(&mut program);
+    IndirectPredEnc::emit_outputs(&mut program);
+    IndirectCastersEnc::emit_outputs(&mut program);
     TraitFnEnc::emit_outputs(&mut program);
     TraitImplEnc::emit_outputs(&mut program);
     TraitImplConditionEnc::emit_outputs(&mut program);
