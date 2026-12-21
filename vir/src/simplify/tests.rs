@@ -85,6 +85,10 @@ impl<'vir> Builder<'vir, '_> {
     fn old(&self, e: ExprDyn<'vir>) -> ExprDyn<'vir> {
         self.vcx.mk_old_expr(e).as_dyn()
     }
+    /// `old[label](e)`.
+    fn old_at(&self, label: &'vir str, e: ExprDyn<'vir>) -> ExprDyn<'vir> {
+        self.vcx.mk_local_labelled_old_expr(e, label)
+    }
     fn p(&self, args: &[ExprDyn<'vir>]) -> ExprDyn<'vir> {
         self.vcx
             .mk_func_app("P_cons", self.vcx.alloc_slice(args), self.p_ty, &[])
@@ -327,6 +331,19 @@ fn i128_min_literal() {
         })));
         assert_eq!(super::equations::as_int(min), Some(i128::MIN));
     });
+}
+
+#[test]
+fn old() {
+    check("old((x) + (y))", |c| c.old(c.bin(Add, c.i("x"), c.i("y"))));
+    check("old((x) + (y))", |c| {
+        c.old(c.old(c.bin(Add, c.i("x"), c.i("y"))))
+    });
+    check("old[l]((x) + (y))", |c| {
+        c.old(c.old_at("l", c.bin(Add, c.i("x"), c.i("y"))))
+    });
+    check("x", |c| c.old(c.i("x")));
+    check("1", |c| c.old(c.int(1)));
 }
 
 #[test]
