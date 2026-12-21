@@ -8,5 +8,3 @@ struct Cell<'a, T> {
 fn unwrap_cell<'a, T>(c: Cell<'a, T>) -> &'a mut T {
     c.r
 }
-
-fn main() {}
