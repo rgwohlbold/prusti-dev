@@ -1,7 +1,11 @@
 pub mod pure;
 pub mod inhabited;
 pub mod indirect;
+// Not used until the body encoding switches to the indirect predicates.
+#[allow(dead_code)]
 pub mod indirect_pred;
+// Not used until the body encoding switches to the indirect predicates.
+#[allow(dead_code)]
 pub mod indirect_nodes;
 pub mod impure;
 pub mod kinds;
@@ -14,6 +18,7 @@ pub mod generics;
 mod data;
 mod rust_ty;
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) mod test_util;
 pub mod interpretation;
 

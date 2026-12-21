@@ -385,6 +385,8 @@ impl TaskEncoder for CastersEnc<Impure> {
 /// The casts between `p_X_ind(k, ts.., sel)` and
 /// `p_Param_ind(make_generic_s_X(k, ts..), X_type(ts..), make_generic_sel_X(sel))`.
 #[derive(Debug, Clone, Copy)]
+// Not used until the body encoding switches to the indirect predicates.
+#[allow(dead_code)]
 pub struct IndirectCasters<'vir> {
     pub make_generic: IndirectCastIdn<'vir>,
     pub make_concrete: IndirectCastIdn<'vir>,
