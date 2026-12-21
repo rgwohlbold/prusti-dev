@@ -6,7 +6,8 @@ use prusti_rustc_interface::data_structures::fx::{FxHashMap, FxHashSet};
 
 use super::SimplifyCtx;
 use crate::{
-    collect_locals, gendata::*, refs::*, CastType, Foldable, Folder, VirCtxt, Visitable, Visitor,
+    collect_locals, gendata::*, refs::*, CastType, Foldable, Folder, OldLabel, VirCtxt, Visitable,
+    Visitor,
 };
 
 type Ptr<'vir> = *const ExprGenData<'vir, (), !, crate::Dyn>;
@@ -44,6 +45,12 @@ pub(super) struct Simplifier<'a, 'vir, 'tcx> {
     simplified: FxHashMap<(Ptr<'vir>, usize), Option<ExprDyn<'vir>>>,
     /// Memoized [`Self::is_impure`].
     impure: FxHashMap<Ptr<'vir>, bool>,
+    /// Memoized [`Self::reads_heap`].
+    heap: FxHashMap<Ptr<'vir>, bool>,
+    /// The label of the innermost `old` around the current node, `None`
+    /// outside of any `old`. Constant within a scope, since entering an
+    /// `old` enters a scope.
+    old_label: Option<OldLabel<'vir>>,
 }
 
 /// Magic wands are left untouched, wherever they occur: Viper matches
@@ -71,6 +78,8 @@ impl<'a, 'vir, 'tcx> Simplifier<'a, 'vir, 'tcx> {
             scopes: 0,
             simplified: FxHashMap::default(),
             impure: FxHashMap::default(),
+            heap: FxHashMap::default(),
+            old_label: None,
         }
     }
 
@@ -133,9 +142,19 @@ impl<'a, 'vir, 'tcx> Simplifier<'a, 'vir, 'tcx> {
                     self.node_at(e, ExprKindGenData::Let(self.vcx.alloc(l)))
                 })
             }
+            // An `old[l](..)` inside another `old[l](..)` reads the heap the
+            // outer one already fixes, wherever it is nested.
+            ExprKindGenData::Old(o) if self.old_label == Some(o.label) => {
+                return Some(self.simplify(o.expr).unwrap_or(o.expr));
+            }
             // `old(..)` evaluates in another heap and the body of `unfolding`
             // with other permissions, so only trivial values move into them.
-            ExprKindGenData::Old(_) => self.scoped(|_, b| b.trivial, |s| e.super_fold_with(s)),
+            ExprKindGenData::Old(o) => {
+                let outer = self.old_label.replace(o.label);
+                let children = self.scoped(|_, b| b.trivial, |s| e.super_fold_with(s));
+                self.old_label = outer;
+                children
+            }
             ExprKindGenData::Unfolding(u) => {
                 let target = u.target.fold_with(self);
                 let body = self.scoped(|_, b| b.trivial, |s| s.simplify(u.expr));
@@ -327,6 +346,37 @@ impl<'a, 'vir, 'tcx> Simplifier<'a, 'vir, 'tcx> {
         };
         self.impure.insert(std::ptr::from_ref(e), impure);
         impure
+    }
+
+    /// Whether evaluating `e` reads the heap it is evaluated in: a field
+    /// read, an access predicate, an application of a function that may read
+    /// the heap, and anything this traversal does not know. The body of an
+    /// `old` reads another heap.
+    pub(super) fn reads_heap(&mut self, e: ExprDyn<'vir>) -> bool {
+        if let Some(&reads) = self.heap.get(&std::ptr::from_ref(e)) {
+            return reads;
+        }
+        let reads = match e.kind {
+            ExprKindGenData::Old(_) => false,
+            ExprKindGenData::FuncApp(app) if !self.ctx.heap_free_functions.contains(app.target) => {
+                true
+            }
+            ExprKindGenData::Field(..)
+            | ExprKindGenData::AccField(_)
+            | ExprKindGenData::Unfolding(_)
+            | ExprKindGenData::PredicateApp(_)
+            | ExprKindGenData::Wand(_)
+            | ExprKindGenData::InhaleExhale(_)
+            | ExprKindGenData::Lazy(_)
+            | ExprKindGenData::Todo(_) => true,
+            _ => {
+                let mut children = Children(Vec::new());
+                e.super_visit_with(&mut children);
+                children.0.into_iter().any(|child| self.reads_heap(child))
+            }
+        };
+        self.heap.insert(std::ptr::from_ref(e), reads);
+        reads
     }
 }
 

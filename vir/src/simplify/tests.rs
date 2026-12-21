@@ -85,6 +85,10 @@ impl<'vir> Builder<'vir, '_> {
     fn old(&self, e: ExprDyn<'vir>) -> ExprDyn<'vir> {
         self.vcx.mk_old_expr(e).as_dyn()
     }
+    /// `old[label](e)`.
+    fn old_at(&self, label: &'vir str, e: ExprDyn<'vir>) -> ExprDyn<'vir> {
+        self.vcx.mk_local_labelled_old_expr(e, label)
+    }
     fn p(&self, args: &[ExprDyn<'vir>]) -> ExprDyn<'vir> {
         self.vcx
             .mk_func_app("P_cons", self.vcx.alloc_slice(args), self.p_ty, &[])
@@ -331,11 +335,51 @@ fn i128_min_literal() {
 
 #[test]
 fn old() {
-    check("old(x)", |c| c.old(c.old(c.i("x"))));
+    // `g` has a precondition, so it may read the heap.
+    check("old(g(x))", |c| c.old(c.app("g", &[c.i("x")])));
+    check("old(g(x))", |c| c.old(c.old(c.app("g", &[c.i("x")]))));
     // The inner `old` decides the heap, whatever the outer one's label.
-    check("old[l](x)", |c| {
-        c.old(c.vcx.mk_local_labelled_old_expr(c.i("x"), "l"))
+    check("old[l](g(x))", |c| {
+        c.old(c.old_at("l", c.app("g", &[c.i("x")])))
     });
+    // An `old` with the label of an enclosing one, nested at any depth.
+    check("old[l]((g(g(x))) + (y))", |c| {
+        let inner = c.old_at("l", c.app("g", &[c.i("x")]));
+        c.old_at("l", c.bin(Add, c.app("g", &[inner]), c.i("y")))
+    });
+    check("old(g(g(x)))", |c| {
+        c.old(c.app("g", &[c.old(c.app("g", &[c.i("x")]))]))
+    });
+    // Two `old`s nested in a third with the label of the outermost.
+    check("old[l](g(g(g(x))))", |c| {
+        let inner = c.old_at("l", c.app("g", &[c.i("x")]));
+        let middle = c.old_at("l", c.app("g", &[c.app("g", &[inner])]));
+        c.old_at("l", middle)
+    });
+    // A different label, or a plain `old` inside a labelled one, changes the
+    // heap.
+    check("old[l](g(old[k](g(x))))", |c| {
+        c.old_at("l", c.app("g", &[c.old_at("k", c.app("g", &[c.i("x")]))]))
+    });
+    check("old[l](g(old(g(x))))", |c| {
+        c.old_at("l", c.app("g", &[c.old(c.app("g", &[c.i("x")]))]))
+    });
+    // After an `old` with another label, the label of the outer one may
+    // apply again.
+    check("old[l](g(old[k](g(old[l](g(x))))))", |c| {
+        let inner = c.old_at("l", c.app("g", &[c.i("x")]));
+        let middle = c.old_at("k", c.app("g", &[inner]));
+        c.old_at("l", c.app("g", &[middle]))
+    });
+    // Locals, domain functions, functions without a precondition and adt
+    // constructors do not read the heap.
+    check("x", |c| c.old(c.i("x")));
+    check("x", |c| c.old_at("l", c.i("x")));
+    check("(d(x)) + (h())", |c| {
+        c.old(c.bin(Add, c.app("d", &[c.i("x")]), c.app("h", &[])))
+    });
+    check("P_cons(x, y)", |c| c.old(c.p(&[c.i("x"), c.i("y")])));
+    check("old(g(x))", |c| c.old(c.app("g", &[c.old(c.i("x"))])));
 }
 
 #[test]

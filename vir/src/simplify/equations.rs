@@ -26,10 +26,14 @@ impl<'vir> Simplifier<'_, 'vir, '_> {
         }
     }
 
-    /// `old[l](e)`: `old[l](old[k](a))` is `old[k](a)`, since the inner `old`
-    /// already fixes the heap that `a` is evaluated in.
+    /// `old[l](e)` is `e` when `e` does not read the heap: `old` only
+    /// changes the heap that reads are evaluated in, not the values of
+    /// locals. In particular, `old[l](old[k](a))` is `old[k](a)`, since the
+    /// inner `old` already fixes the heap that `a` is evaluated in. (An
+    /// `old[l]` nested anywhere in another `old[l]` is dropped by the
+    /// traversal.)
     fn fold_old(&mut self, e: ExprDyn<'vir>) -> Option<ExprDyn<'vir>> {
-        matches!(e.kind, ExprKindGenData::Old(_)).then_some(e)
+        (!self.reads_heap(e)).then_some(e)
     }
 
     /// `let x = v in b`:
