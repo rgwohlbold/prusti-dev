@@ -53,5 +53,3 @@ fn struct_holding_reference() {
     hit(&mut c);
     assert!(c.hits == 1);
 }
-
-fn main() {}

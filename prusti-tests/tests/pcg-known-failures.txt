@@ -37,7 +37,6 @@
 103_function_w_reborrow.rs
 105_loop.rs
 107_swap2.rs
-108_double_ref.rs
 112_oopsla_nested.rs
 114_loop_oopsla.rs
 116_jonas_loop.rs
@@ -49,7 +48,6 @@
 131_hashset_insert_unique_unchecked.rs
 132_oopsla_loop_fix.rs
 133_multi_block.rs
-134_nested_variance.rs
 135_nested_in_struct.rs
 137_list_push.rs
 140_loop_fix_2.rs
@@ -89,7 +87,6 @@
 209_rfmig_demos.rs
 213_unsound.rs
 214_guide.rs
-216_nested.rs
 220_alias.rs
 224.rs
 229_closure_body_annotations.rs
