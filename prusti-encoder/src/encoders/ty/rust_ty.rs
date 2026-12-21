@@ -1,7 +1,13 @@
 use std::ops::Deref;
 
 use prusti_interface::environment::EnvQuery;
-use prusti_rustc_interface::{abi, hir::attrs::LangItem, index, middle::ty, span::symbol};
+use prusti_rustc_interface::{
+    abi,
+    hir::attrs::LangItem,
+    index,
+    middle::ty,
+    span::{def_id::DefId, symbol},
+};
 
 use super::{
     data::*,
@@ -76,6 +82,7 @@ impl<'tcx> RustTyDecomposition<'tcx> {
             special: RustTySpecial::None,
             sizedness: RustTySizedness::None,
             user_level: false,
+            adt: None,
         };
         let specifics = TySpecifics::Param(RustParamData::Generic);
         TyData::<RustTyDatas>::new(data, specifics).alloc()
@@ -276,6 +283,8 @@ pub struct RustTyData<'tcx> {
     /// rustc or the encoding adds, which the simplifier may fold away (see
     /// `add_user_adt`).
     pub user_level: bool,
+    /// The definition of the type, if it is an ADT.
+    pub adt: Option<DefId>,
 }
 
 /// Which of the sizedness traits (`Sized`, `MetaSized`, `PointeeSized`) the
@@ -440,6 +449,7 @@ impl<'tcx> TyData<'tcx, RustTyDatas> {
                 ty::TyKind::Array(..) | ty::TyKind::Slice(_) => true,
                 _ => false,
             },
+            adt: ty.ty_adt_def().map(|adt| adt.did()),
         };
         RustTyDecomposition::new(Self::new(data, specifics).alloc(), args)
     }
@@ -454,6 +464,7 @@ impl<'tcx> TyData<'tcx, RustTyDatas> {
             special: RustTySpecial::None,
             sizedness: RustTySizedness::from_ty(ty),
             user_level: false,
+            adt: None,
         };
         let specifics = TySpecifics::from_prim_ty(ty);
         RustTyDecomposition::new(Self::new(data, specifics).alloc(), args)
