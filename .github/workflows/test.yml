@@ -178,6 +178,9 @@ jobs:
       - name: Run cargo tests
         run: python x.py test --all --test main -- ${{ matrix.tests.filters }}
         #run: python x.py test --all
+      - name: Run the encoder's unit tests
+        if: strategy.job-index == 0
+        run: python x.py test -p prusti-encoder --lib
       - name: Check prusti-contracts
         if: strategy.job-index == 0
         run: |
