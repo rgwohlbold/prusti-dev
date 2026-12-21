@@ -76,19 +76,22 @@ impl<'vir> NodePredicates<'vir> {
     }
 
     /// Predicates for `lifetime`'s positions on `snap`, outermost first;
-    /// `in_state` maps each key to its target state.
+    /// `in_state` maps each key (with `enclosed` flag) to its target state.
     pub fn of(
         &self,
         lifetime: PcgLifetime<'vir>,
         snap: vir::ExprSnap<'vir>,
-        mut in_state: impl FnMut(vir::ExprSnap<'vir>) -> vir::ExprSnap<'vir>,
+        mut in_state: impl FnMut(bool, vir::ExprSnap<'vir>) -> vir::ExprSnap<'vir>,
     ) -> Vec<vir::ExprBool<'vir>> {
         let block = self.block(snap);
         block
             .positions()
             .into_iter()
             .filter(|&p| is_position_of(self.lifetimes[p], lifetime))
-            .map(|p| block.predicate(in_state(block.key(p)), self.graph.selector(p)))
+            .map(|p| {
+                let enclosed = !self.enclosing(p).is_empty();
+                block.predicate(in_state(enclosed, block.key(p)), self.graph.selector(p))
+            })
             .collect()
     }
 
@@ -388,7 +391,7 @@ mod tests {
     fn node(src: &str, name: &str) -> Vec<String> {
         with_node(src, name, |nodes, lifetime, x| {
             nodes
-                .of(lifetime, x, |key| key)
+                .of(lifetime, x, |_, key| key)
                 .into_iter()
                 .map(|pred| format!("{:?}", simplified(pred)))
                 .collect()
