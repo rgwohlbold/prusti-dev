@@ -26,11 +26,6 @@ impl<'vir> Simplifier<'_, 'vir, '_> {
         }
     }
 
-    /// `old[l](e)` is `e` when `e` is
-    ///  - another `old`, which already fixes the heap that its body is
-    ///    evaluated in, or
-    ///  - a local or a constant, whose value `old` does not change: it only
-    ///    changes the heap that reads are evaluated in.
     fn fold_old(&mut self, e: ExprDyn<'vir>) -> Option<ExprDyn<'vir>> {
         matches!(
             e.kind,
