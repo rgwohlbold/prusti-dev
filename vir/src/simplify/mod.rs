@@ -60,10 +60,6 @@ pub struct SimplifyCtx<'vir> {
     /// and functions without preconditions (which therefore cannot read the
     /// heap either).
     total_functions: FxHashSet<&'vir str>,
-    /// Names of the functions that cannot read the heap, user-level or not:
-    /// domain functions, adt constructors and functions without
-    /// preconditions.
-    heap_free_functions: FxHashSet<&'vir str>,
     /// The declared literal inverses, by the name of `outer`.
     literal_inverses: FxHashMap<&'vir str, LiteralInverse<'vir>>,
 }
@@ -88,20 +84,6 @@ impl<'vir> SimplifyCtx<'vir> {
                     .map(|f| f.name),
             )
             .collect();
-        let heap_free_functions = domains
-            .iter()
-            .flat_map(|d| d.functions.iter().map(|f| f.name.to_str()))
-            .chain(
-                functions
-                    .iter()
-                    .filter(|f| f.pres.is_empty())
-                    .map(|f| f.name),
-            )
-            .chain(
-                adts.iter()
-                    .flat_map(|adt| adt.constructors.iter().map(|cons| cons.name)),
-            )
-            .collect();
         let mut constructors = FxHashMap::default();
         let mut destructors = FxHashMap::default();
         let mut eta = FxHashSet::default();
@@ -122,7 +104,6 @@ impl<'vir> SimplifyCtx<'vir> {
             destructors,
             eta,
             total_functions,
-            heap_free_functions,
             literal_inverses: literal_inverses
                 .iter()
                 .map(|inverse| (inverse.outer.to_str(), *inverse))
