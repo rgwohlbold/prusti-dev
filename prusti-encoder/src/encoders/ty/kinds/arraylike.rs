@@ -46,8 +46,7 @@ pub(crate) fn ty_pure<'vir>(
                     ==> (([index_access](([from_seq](s)), i)) == (((s)[i_value]) as PSnap))
         },
     );
-    // The array-like with the element at an index replaced, for the keys of
-    // indirect predicates rebuilt from an element's key.
+    // Replaces one element, for rebuilding array keys from an element's key.
     let update = builder.function(
         "update",
         (builder.self_type(), usize_snap, vir::TYPE_PSNAP),
