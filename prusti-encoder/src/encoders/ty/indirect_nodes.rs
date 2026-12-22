@@ -52,8 +52,7 @@ impl<'vir> NodePredicates<'vir> {
         })
     }
 
-    /// Re-resolves positions against `ty` to preserve inference regions erased
-    /// in the decomposition.
+    /// Replaces `self.lifetimes` by reading them from `ty`.
     pub fn in_ty(mut self, ty: ty::Ty<'vir>) -> Self {
         self.lifetimes = self
             .graph

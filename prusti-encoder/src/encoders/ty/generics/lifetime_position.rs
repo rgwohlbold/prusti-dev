@@ -67,8 +67,7 @@ impl<'vir> EnclosureGraph<'vir> {
         self.lifetimes[p]
     }
 
-    /// Resolves `p`'s lifetime in `ty`, preserving inference regions erased in
-    /// the graph's decomposition.
+    /// Reads `p`'s lifetime from `ty` instead of `self.lifetimes`.
     pub fn lifetime_in(
         &self,
         p: LifetimePosition,
