@@ -34,18 +34,16 @@ impl Idx for LifetimePosition {
     }
 }
 
-/// The lifetime positions of a type, in order, and which of them enclose
-/// which, read off the outlives requirements that rustc infers.
+/// Lifetime positions of a type and their enclosure order from rustc's outlives bounds.
 #[derive(Debug, Clone)]
 pub struct EnclosureGraph<'vir> {
     lifetimes: IndexVec<LifetimePosition, GeneralizedLifetime<'vir>>,
-    /// The selector of each position (see [`path_selector`]).
+    /// Cached selector for each position (see [`path_selector`]).
     selectors: IndexVec<LifetimePosition, vir::ExprSel<'vir>>,
-    /// For each position, the positions enclosing it, transitively, outermost first.
+    /// For each position, its enclosing positions transitively, outermost first.
     ancestors: IndexVec<LifetimePosition, Vec<LifetimePosition>>,
-    /// For each position, the indices of the generic arguments that lead from
-    /// the type to its lifetime: the last one is a lifetime argument, or the
-    /// path ends at a type parameter, whose regions the position covers.
+    /// Generic argument index paths from the type root to each position
+    /// (ending at a lifetime or a type parameter).
     paths: IndexVec<LifetimePosition, Vec<usize>>,
 }
 
@@ -54,9 +52,7 @@ impl<'vir> EnclosureGraph<'vir> {
         self.lifetimes.indices()
     }
 
-    /// The positions, each after the positions enclosing it. A position
-    /// enclosing another one has fewer ancestors, since ancestors are
-    /// transitive and the graph has no cycles.
+    /// Outer positions first (fewer transitive ancestors guarantees topological order in a DAG).
     pub fn positions_outermost_first(&self) -> impl Iterator<Item = LifetimePosition> {
         let mut positions = self.positions().collect::<Vec<_>>();
         positions.sort_by_key(|&p| self.ancestors[p].len());
@@ -71,10 +67,8 @@ impl<'vir> EnclosureGraph<'vir> {
         self.lifetimes[p]
     }
 
-    /// The lifetime of `p` in `ty`, a type whose decomposition this graph is
-    /// for but whose regions may differ from the decomposition's: the
-    /// decomposition erases inference regions, e.g. those of a body's types.
-    /// The type parameter of a `RegionsIn` lifetime is decomposed in `context`.
+    /// Resolves `p`'s lifetime in `ty`, preserving inference regions erased in
+    /// the graph's decomposition.
     pub fn lifetime_in(
         &self,
         p: LifetimePosition,
@@ -92,24 +86,19 @@ impl<'vir> EnclosureGraph<'vir> {
         GeneralizedLifetime::RegionsIn(RustTyDecomposition::from_ty(ty, context))
     }
 
-    /// The selector of `p`: of a single lifetime, or of all regions in a
-    /// type parameter.
     pub fn selector(&self, p: LifetimePosition) -> vir::ExprSel<'vir> {
         self.selectors[p]
     }
 
-    /// The indices of the generic arguments that lead from the type to `p`.
     pub fn path(&self, p: LifetimePosition) -> &[usize] {
         &self.paths[p]
     }
 
-    /// The positions enclosing `p`, transitively, outermost first.
     pub fn ancestors(&self, p: LifetimePosition) -> &[LifetimePosition] {
         &self.ancestors[p]
     }
 
-    /// The positions of the generic argument `arg`, in the order of the
-    /// argument type's own positions.
+    /// Positions belonging to generic argument `arg`, in argument order.
     pub fn arg_positions(&self, arg: usize) -> Vec<LifetimePosition> {
         self.positions()
             .filter(|&p| self.paths[p].first() == Some(&arg))
@@ -150,7 +139,6 @@ impl TaskEncoder for LifetimePositionEnc {
                 paths.push(Vec::new());
             }
             _ => {
-                // The positions of each generic argument, by its index.
                 let mut arg_positions = Vec::new();
                 for (arg_index, arg) in task_key.args.args().iter().enumerate() {
                     let base = direct.len();
@@ -273,7 +261,6 @@ fn transitive_closure(
         }
         ancestors.push(reached);
     }
-    // Sort outermost first: a position has fewer ancestors than the positions it encloses.
     let counts = ancestors
         .iter()
         .map(Vec::len)
@@ -294,9 +281,7 @@ mod tests {
     use super::{CyclicEnclosure, GeneralizedLifetime, LifetimePositionEnc};
     use crate::encoders::ty::test_util::{simplified, with_type_alias};
 
-    /// The positions of the type alias `X` defined in `src`, as
-    /// `lifetime @ selector`, followed by `behind [i, ..]` with the indices
-    /// of the positions enclosing it, if any.
+    /// Positions of `type X` in `src`, formatted as `lifetime @ selector [behind [...]]`.
     fn positions(src: &str) -> Vec<String> {
         with_type_alias(src, |ty| {
             let (_, _, graph) = LifetimePositionEnc::encode(ty, true, DUMMY_SP)
@@ -327,8 +312,6 @@ mod tests {
         })
     }
 
-    /// Whether the positions of the type alias `X` defined in `src` enclose
-    /// each other.
     fn is_cyclic(src: &str) -> bool {
         with_type_alias(src, |ty| {
             matches!(
@@ -426,7 +409,6 @@ mod tests {
         );
     }
 
-    /// A lifetime encloses another one through the definition of a struct.
     #[test]
     fn enclosure_through_definition() {
         assert_eq!(
@@ -438,7 +420,6 @@ mod tests {
         );
     }
 
-    /// An enclosed lifetime may come first.
     #[test]
     fn enclosed_lifetime_first() {
         assert_eq!(
@@ -450,7 +431,6 @@ mod tests {
         );
     }
 
-    /// The enclosure in a type argument combines with that of the type.
     #[test]
     fn enclosure_in_type_argument() {
         assert_eq!(
@@ -466,7 +446,7 @@ mod tests {
         );
     }
 
-    /// A struct's enclosure is not that of the structs it contains.
+    /// Enclosure is not inherited from field types' own outlives bounds.
     #[test]
     fn enclosure_of_field() {
         let src = "struct A<'a, 'b>(&'a mut i32, &'b mut i32);
@@ -481,8 +461,7 @@ mod tests {
         );
     }
 
-    /// A lifetime that outlives another one because of a shared reference is
-    /// enclosed by it as well, although no mutable reference encloses it.
+    /// Shared-reference outlives bounds still induce enclosure even without `&mut` nesting.
     #[test]
     fn shared_reference_outlives() {
         assert_eq!(

@@ -397,9 +397,8 @@ pub type IndirectCastIdn<'vir> =
 
 impl<'vir> task_encoder::OutputRefAny for IndirectCasters<'vir> {}
 
-/// Trusted methods exchanging a type's indirect predicate with that of a type parameter,
-/// which state that extending through the predicate gives the same result on both sides, and
-/// axioms stating the same for making any snapshot shallow and for grafting.
+/// Trusted methods casting between a concrete type's indirect predicate and a
+/// type parameter's, plus axioms commuting `shallow` and `graft` with the cast.
 pub struct IndirectCastersEnc;
 
 impl TaskEncoder for IndirectCastersEnc {
@@ -481,9 +480,8 @@ impl TaskEncoder for IndirectCastersEnc {
             };
             let concrete_extend = generic(concrete_ind.extend.call()(k, tys, consts, sel));
             let generic_extend = param_ind.extend.call()(generic_k, &[ty], no_consts, generic_sel);
-            // Making a snapshot shallow and grafting do not depend on the heap, so they are the
-            // same on both sides everywhere, not only after a cast. Making it shallow is related
-            // from either side: a key read from a value makes it shallow before the cast.
+            // Heap-independent, so these hold everywhere (not just after a cast).
+            // Triggered from both sides since keys made shallow before casting need the reverse.
             let concrete_shallow = concrete_ind.shallow.call()(s, tys, consts);
             let generic_shallow = param_ind.shallow.call()(generic(s), &[ty], no_consts);
             let same_shallow = generic(concrete_shallow);
@@ -496,8 +494,7 @@ impl TaskEncoder for IndirectCastersEnc {
                 vir::vir_format_identifier!(vcx, "shallow_cast_{base_name}"),
                 same_shallow,
             );
-            // Grafting is related for the selectors of the parameter that are selectors of
-            // `X`, those that casting to `X` and back keeps.
+            // Restricted to parameter selectors that round-trip through `X`.
             let param_sel_decl = vcx.mk_local_decl("p", param_selector.ty);
             let param_sel = vcx.mk_local_ex(param_sel_decl);
             let concrete_sel = (sel_casts.make_concrete)(param_sel);
