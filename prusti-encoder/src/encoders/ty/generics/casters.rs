@@ -187,8 +187,6 @@ impl TaskEncoder for CastersEnc<Pure> {
             let p = vcx.mk_local_ex(p_decl);
             let mc_p = make_concrete_destr.call()(p);
             let typ_p = typ_idn(p);
-            // Triggered on the type, so a param fires only its own type's bridge, even
-            // without a `make_concrete` term; a zero-field param is rebuilt from its value.
             let payload = match unit_value {
                 Some(unit_value) => unit_value,
                 None => mc_p,
