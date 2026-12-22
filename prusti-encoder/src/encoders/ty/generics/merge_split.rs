@@ -29,10 +29,10 @@ pub type MergeSplitIdn<'vir> = MethodIdn<'vir, (vir::Snap, vir::ManyTyVal, vir::
 
 impl<'vir> task_encoder::OutputRefAny for MergeSplit<'vir> {}
 
-/// The instantiated type has a const parameter, which canonical keys do not
-/// support yet.
+/// `ty` contains a const parameter, which `RustTyDecomposition::canonical`
+/// does not support yet.
 #[derive(Debug, Clone)]
-pub struct ConstParamInBlock;
+pub struct UnsupportedConstParam;
 
 impl TaskEncoder for MergeSplitEnc {
     task_encoder::encoder_cache!(MergeSplitEnc);
@@ -41,7 +41,7 @@ impl TaskEncoder for MergeSplitEnc {
     type TaskDescription<'vir> = (RustTyDecomposition<'vir>, &'vir [usize]);
     type OutputRef<'vir> = MergeSplit<'vir>;
     type OutputFullLocal<'vir> = [vir::Method<'vir>; 2];
-    type EncodingError = ConstParamInBlock;
+    type EncodingError = UnsupportedConstParam;
 
     // Instantiations that differ only in their context or lifetimes share the
     // methods.
@@ -55,7 +55,7 @@ impl TaskEncoder for MergeSplitEnc {
     ) -> EncodeFullResult<'vir, Self> {
         let (ty, path) = *task_key;
         if ty.canonical().is_none() {
-            return Err(EncodeFullError::EncodingError(ConstParamInBlock, None));
+            return Err(EncodeFullError::EncodingError(UnsupportedConstParam, None));
         }
         let graph = deps.require_dep::<LifetimePositionEnc>(ty)?;
         // The positions at a path are consecutive.
