@@ -5,8 +5,9 @@ use crate::encoders::{
     ty::{
         RustTyDecomposition,
         generics::{
-            GArgs, GArgsCastEnc, GArgsTyEnc, GParams, GenericParamsEnc,
-            lifetime_position::LifetimePositionEnc, merge_split::MergeSplitEnc,
+            GArgs, GArgsCastEnc, GArgsTyEnc, GParams, GenericParamsEnc, IndirectCastIdn,
+            IndirectCasters, IndirectCastersEnc, lifetime_position::LifetimePositionEnc,
+            merge_split::MergeSplitEnc, selector::SelectorEnc,
         },
         indirect_nodes::NodePredicates,
     },
@@ -458,6 +459,20 @@ impl<'vir> WandEncOutput<'vir> {
             .tcx()
             .mk_args_from_iter(params.into_iter().map(ty::GenericArg::from));
         let args = deps.require_dep::<GArgsTyEnc>(GArgs::new(call_ctx.context(), params))?;
+        // A callee that sees only a type parameter takes the predicate of all
+        // positions of the caller's type cast to the parameter's. If the
+        // caller's type is a type parameter too, it is already the parameter's.
+        let to_param = if caller_decomp.ty.specifics.is_param() {
+            None
+        } else {
+            let casters = deps.require_ref::<IndirectCastersEnc>((
+                RustTyDecomposition::param(),
+                caller_decomp.ty,
+            ))?;
+            let all = deps.require_ref::<SelectorEnc>(caller_decomp.ty)?.all;
+            let cast_args = deps.require_dep::<GArgsTyEnc>(caller_decomp.args)?;
+            Some((casters, all, cast_args))
+        };
         let (placeholder, subst) = self.placeholder_subst(Some(call_ctx), snap, vcx, deps);
         let mut stmts = Vec::new();
         for p in nodes.positions_of(lifetime) {
@@ -466,8 +481,7 @@ impl<'vir> WandEncOutput<'vir> {
                 deps.require_ref::<MergeSplitEnc>((caller_decomp, vcx.alloc_slice(path)))?;
             // The position at the empty path is the only one of a value whose
             // type is a type parameter or an alias, such as an associated type:
-            // it is keyed by the value's snapshot, which the methods cast to the
-            // generic one themselves.
+            // it is keyed by the value's snapshot.
             let key = if path.is_empty() {
                 snap
             } else {
@@ -482,11 +496,23 @@ impl<'vir> WandEncOutput<'vir> {
                     _ => key,
                 }
             };
-            let method = match side {
-                CallSide::Before(_) => merge_split.merge,
-                CallSide::After(_) => merge_split.split,
+            let cast = |make: fn(IndirectCasters<'vir>) -> IndirectCastIdn<'vir>| {
+                to_param
+                    .filter(|_| path.is_empty())
+                    .map(|(casters, all, cast_args)| {
+                        make(casters)(key, cast_args.get_ty(), cast_args.get_const(), all()).alloc()
+                    })
             };
-            stmts.push(method(key, args.get_ty(), args.get_const()).alloc());
+            match side {
+                CallSide::Before(_) => {
+                    stmts.push((merge_split.merge)(key, args.get_ty(), args.get_const()).alloc());
+                    stmts.extend(cast(|casters| casters.make_generic));
+                }
+                CallSide::After(_) => {
+                    stmts.extend(cast(|casters| casters.make_concrete));
+                    stmts.push((merge_split.split)(key, args.get_ty(), args.get_const()).alloc());
+                }
+            }
         }
         Ok(stmts)
     }
