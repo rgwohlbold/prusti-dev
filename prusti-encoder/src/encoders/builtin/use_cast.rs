@@ -1,7 +1,4 @@
-use prusti_rustc_interface::{
-    index::Idx,
-    middle::{mir, ty},
-};
+use prusti_rustc_interface::{index::Idx, middle::mir};
 use task_encoder::{EncodeFullError, EncodeFullResult, TaskEncoder, TaskEncoderDependencies};
 use vir::CastType;
 
@@ -91,13 +88,8 @@ impl<'vir> ReferentBlock<'vir> {
         let path = vir::with_vcx(|vcx| vcx.alloc_slice(&[1]));
         let block = (ty, path);
         let merge_split = deps.require_ref::<MergeSplitEnc>(block)?;
-        let (_, params) = ty
-            .canonical_with_params()
-            .expect("the merge/split encoder rejects const parameters");
-        let params = vir::with_vcx(|vcx| {
-            vcx.tcx()
-                .mk_args_from_iter(params.into_iter().map(ty::GenericArg::from))
-        });
+        let (_, params) = ty.canonical_with_params();
+        let params = vir::with_vcx(|vcx| vcx.tcx().mk_args(&params));
         let args = deps.require_dep::<GArgsTyEnc>(GArgs::new(ty.args.context(), params))?;
         Ok(Self {
             ty,

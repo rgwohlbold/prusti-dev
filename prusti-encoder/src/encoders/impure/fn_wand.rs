@@ -451,13 +451,9 @@ impl<'vir> WandEncOutput<'vir> {
         let caller_ty = g.ty(self.fn_sig(vcx, Some(call_ctx)));
         let caller_decomp = RustTyDecomposition::from_ty(caller_ty, call_ctx.context());
         // The merge/split methods are shared by the instantiations with the
-        // same canonical form and take its type parameters.
-        let (_, params) = caller_decomp
-            .canonical_with_params()
-            .expect("the merge/split encoder rejects const parameters");
-        let params = vcx
-            .tcx()
-            .mk_args_from_iter(params.into_iter().map(ty::GenericArg::from));
+        // same canonical form and take its type and const parameters.
+        let (_, params) = caller_decomp.canonical_with_params();
+        let params = vcx.tcx().mk_args(&params);
         let args = deps.require_dep::<GArgsTyEnc>(GArgs::new(call_ctx.context(), params))?;
         // A callee that sees only a type parameter takes the predicate of all
         // positions of the caller's type cast to the parameter's. If the
