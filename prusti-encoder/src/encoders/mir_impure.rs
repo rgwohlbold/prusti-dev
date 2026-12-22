@@ -1185,8 +1185,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 .collect::<Vec<_>>();
             let ty = place.place().ty(self.pcg_ctxt()).ty;
             let nodes =
-                NodePredicates::new(RustTyDecomposition::from_ty(ty, self.def_id), self.deps)?
-                    .in_ty(ty);
+                NodePredicates::new(RustTyDecomposition::from_ty(ty, self.def_id), self.deps)?;
             let positions = nodes
                 .positions()
                 .into_iter()
@@ -1253,8 +1252,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         node: NodeLp<'vir>,
     ) -> EncodeResult<'vir, (ty::Ty<'vir>, NodePredicates<'vir>, Vec<LifetimePosition>), E> {
         let ty = self.encode_place(node.base().place())?.ty.ty;
-        let nodes = NodePredicates::new(RustTyDecomposition::from_ty(ty, self.def_id), self.deps)?
-            .in_ty(ty);
+        let nodes = NodePredicates::new(RustTyDecomposition::from_ty(ty, self.def_id), self.deps)?;
         let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> = self.pcg_ctxt().extract_regions(ty);
         let positions = nodes.positions_of(lifetimes[node.region_idx()]);
         Ok((ty, nodes, positions))
@@ -1867,9 +1865,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     for node in created_since {
                         excluded.extend(self.node_positions(node)?.2);
                     }
-                    NodePredicates::new(decomposition, self.deps)?
-                        .in_ty(ty)
-                        .deep_snap_except(snap, &excluded)
+                    NodePredicates::new(decomposition, self.deps)?.deep_snap_except(snap, &excluded)
                 }
             }
             PlaceRead::Value(value) => value,
@@ -1921,9 +1917,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let parts = self.view_parts_in(place, pcg);
         if parts.is_empty() {
             let decomposition = RustTyDecomposition::from_ty(ty.ty, self.def_id);
-            return Ok(NodePredicates::new(decomposition, self.deps)?
-                .in_ty(ty.ty)
-                .deep_snap(snap));
+            return Ok(NodePredicates::new(decomposition, self.deps)?.deep_snap(snap));
         }
         if ty.ty.is_enum() && ty.variant_index.is_none() {
             let variant = parts.into_iter().find(|part| {
@@ -2169,8 +2163,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             let element_nodes = NodePredicates::new(
                 RustTyDecomposition::from_ty(*element_ty, self.def_id),
                 self.deps,
-            )?
-            .in_ty(*element_ty);
+            )?;
             let mut casts = Vec::new();
             for (index, child) in self.array_elements(ty, children)? {
                 let element_keys = match child.and_then(|child| child_keys(child.part)) {
@@ -2292,8 +2285,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         let field_nodes = NodePredicates::new(
                             RustTyDecomposition::from_ty(field_ty, self.def_id),
                             self.deps,
-                        )?
-                        .in_ty(field_ty);
+                        )?;
                         let field_value = pure_field.read(value);
                         keys.iter()
                             .filter_map(|&(p, _)| {
@@ -2365,7 +2357,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             Some((operand, cast)) => {
                 let ty = operand.place().ty(self.pcg_ctxt()).ty;
                 let decomposition = RustTyDecomposition::from_ty(ty, self.def_id);
-                let nodes = NodePredicates::new(decomposition, self.deps)?.in_ty(ty);
+                let nodes = NodePredicates::new(decomposition, self.deps)?;
                 let keys = keys
                     .into_iter()
                     .map(|(p, key)| (p, cast.uncast(key.downcast_ty()).upcast_ty()))
@@ -2507,8 +2499,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let part_nodes = NodePredicates::new(
             RustTyDecomposition::from_ty(part_ty, self.def_id),
             self.deps,
-        )?
-        .in_ty(part_ty);
+        )?;
         let of_lifetime = part_nodes.positions_of(lifetimes[base.region_idx()]);
         Ok(of_child
             .into_iter()

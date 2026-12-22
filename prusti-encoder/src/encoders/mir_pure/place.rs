@@ -168,9 +168,15 @@ impl<'vir: 'enc, 'enc> Enc<'vir, 'enc> {
         place: Place<'vir>,
         snap: ExprRet<'vir>,
     ) -> EncodeResult<'vir, ExprRet<'vir>, MirPureEnc> {
-        let ty = RustTyDecomposition::from_ty(self.body.local_decls[place.local].ty, self.context);
+        let local_ty = place
+            .local
+            .as_usize()
+            .checked_sub(1)
+            .and_then(|arg| self.arg_tys?.get(arg).copied())
+            .unwrap_or(self.body.local_decls[place.local].ty);
+        let ty = RustTyDecomposition::from_ty(local_ty, self.context);
         let nodes = NodePredicates::new(ty, self.deps)?;
-        let positions = self.read_positions(nodes.clone(), place);
+        let positions = self.read_positions(&nodes, place);
         Ok(self.vcx.mk_lazy_expr(
             "deep_snap",
             snap.ty(),
@@ -193,13 +199,12 @@ impl<'vir: 'enc, 'enc> Enc<'vir, 'enc> {
     /// which case all positions are read.
     fn read_positions(
         &self,
-        nodes: NodePredicates<'vir>,
+        nodes: &NodePredicates<'vir>,
         place: Place<'vir>,
     ) -> Option<Vec<LifetimePosition>> {
         let tcx = self.vcx.tcx();
         let arg = place.local.as_usize().checked_sub(1)?;
         let mut ty = *self.arg_tys?.get(arg)?;
-        let nodes = nodes.in_ty(ty);
         let mut variant = None;
         let mut positions = Vec::new();
         for elem in place.projection {
