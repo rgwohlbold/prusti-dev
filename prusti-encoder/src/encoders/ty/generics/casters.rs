@@ -454,12 +454,8 @@ impl TaskEncoder for IndirectCastersEnc {
             let param_selector = deps.require_ref::<SelectorEnc>(*param)?;
 
             let k_decl = vcx.mk_local_decl("k", snapshot);
-            let s_decl = vcx.mk_local_decl("s", snapshot);
-            let t_decl = vcx.mk_local_decl("t", snapshot);
             let sel_decl = vcx.mk_local_decl("sel", selector.ty);
             let k: vir::ExprSnap<'vir> = vcx.mk_local_ex(k_decl);
-            let s: vir::ExprSnap<'vir> = vcx.mk_local_ex(s_decl);
-            let t: vir::ExprSnap<'vir> = vcx.mk_local_ex(t_decl);
             let sel = vcx.mk_local_ex(sel_decl);
             let generic_sel = (sel_casts.make_generic)(sel);
             let tys = generics.ty_exprs();
@@ -480,15 +476,29 @@ impl TaskEncoder for IndirectCastersEnc {
             let concrete_extend = generic(concrete_ind.extend.call()(k, tys, consts, sel));
             let generic_extend = param_ind.extend.call()(generic_k, &[ty], no_consts, generic_sel);
             // Making a snapshot shallow and grafting do not depend on the heap, so they are the
-            // same on both sides everywhere, not only after a cast. Making it shallow is related
-            // from either side: a key read from a value makes it shallow before the cast.
-            let concrete_shallow = concrete_ind.shallow.call()(s, tys, consts);
-            let generic_shallow = param_ind.shallow.call()(generic(s), &[ty], no_consts);
+            // same on both sides everywhere, not only after a cast. The axioms quantify over the
+            // parameter's snapshots and are triggered only by the parameter's function: an
+            // instance creates no term of that function, so it cannot trigger another one. Bound
+            // to a concrete snapshot `s` instead, a trigger `shallow_Param(make_generic_s_X(s))`
+            // loops on a snapshot that is known to equal its own shallow version, as every
+            // instance adds `make_generic_s_X(shallow_X(s))` to that snapshot's class.
+            let param_typ = deps.require_dep::<ParamTypEnc>(())?;
+            let q_decl = vcx.mk_local_decl("q", vir::TYPE_PSNAP);
+            let r_decl = vcx.mk_local_decl("r", vir::TYPE_PSNAP);
+            let q = vcx.mk_local_ex(q_decl);
+            let r = vcx.mk_local_ex(r_decl);
+            let q_is_x = vcx.mk_eq_expr((param_typ.typ)(q), ty);
+            let r_is_x = vcx.mk_eq_expr((param_typ.typ)(r), ty);
+            let concrete_of = |e: vir::ExprPSnap<'vir>| -> vir::ExprSnap<'vir> {
+                pure_casters.make_concrete.call()(e).upcast_ty()
+            };
+            let concrete_shallow = concrete_ind.shallow.call()(concrete_of(q), tys, consts);
+            let generic_shallow = param_ind.shallow.call()(q.upcast_ty(), &[ty], no_consts);
             let same_shallow = generic(concrete_shallow);
             let same_shallow = vir::expr! { vcx;
-                forall [s_decl], ..[generics.ty_decls()], ..[generics.const_decls()]
-                    :: { [generic_shallow] } { [same_shallow] }
-                    ([generic_shallow]) == ([same_shallow])
+                forall [q_decl], ..[generics.ty_decls()], ..[generics.const_decls()]
+                    :: { [generic_shallow] }
+                    ([q_is_x]) ==> (([generic_shallow]) == ([same_shallow]))
             };
             let shallow_axiom = vcx.mk_domain_axiom(
                 vir::vir_format_identifier!(vcx, "shallow_cast_{base_name}"),
@@ -500,15 +510,22 @@ impl TaskEncoder for IndirectCastersEnc {
             let param_sel = vcx.mk_local_ex(param_sel_decl);
             let concrete_sel = (sel_casts.make_concrete)(param_sel);
             let is_concrete_sel = vcx.mk_eq_expr((sel_casts.make_generic)(concrete_sel), param_sel);
-            let concrete_graft = concrete_ind.graft.call()(s, tys, consts, t, concrete_sel);
+            let concrete_graft = concrete_ind.graft.call()(
+                concrete_of(q),
+                tys,
+                consts,
+                concrete_of(r),
+                concrete_sel,
+            );
             let generic_graft =
-                param_ind.graft.call()(generic(s), &[ty], no_consts, generic(t), param_sel);
+                param_ind.graft.call()(q.upcast_ty(), &[ty], no_consts, r.upcast_ty(), param_sel);
             let same_graft = generic(concrete_graft);
+            let graft_guard = vcx.mk_conj(&[q_is_x, r_is_x, is_concrete_sel]);
             let same_graft = vir::expr! { vcx;
-                forall [s_decl], [t_decl], [param_sel_decl],
+                forall [q_decl], [r_decl], [param_sel_decl],
                     ..[generics.ty_decls()], ..[generics.const_decls()]
                     :: { [generic_graft] }
-                    ([is_concrete_sel]) ==> (([generic_graft]) == ([same_graft]))
+                    ([graft_guard]) ==> (([generic_graft]) == ([same_graft]))
             };
             let graft_axiom = vcx.mk_domain_axiom(
                 vir::vir_format_identifier!(vcx, "graft_cast_{base_name}"),
