@@ -207,7 +207,7 @@ fn outlives(ty: RustTyDecomposition<'_>) -> Vec<(usize, usize)> {
                     }
                     _ => return None,
                 };
-                // A lifetime outlives itself, e.g. `'a` in a field of type `&'a mut Node<'a>`.
+                // Drop self-edges so they don't trigger `CyclicEnclosure`.
                 (longer != shorter).then_some((longer, shorter))
             })
             .collect()
