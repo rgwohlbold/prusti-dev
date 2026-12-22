@@ -108,23 +108,23 @@ impl TaskEncoder for LifetimePositionEnc {
     ) -> EncodeFullResult<'vir, Self> {
         deps.emit_output_ref(*task_key, ())?;
         let mut lifetimes = IndexVec::new();
-        let mut direct: IndexVec<LifetimePosition, Vec<LifetimePosition>> = IndexVec::new();
+        let mut enclosers: IndexVec<LifetimePosition, Vec<LifetimePosition>> = IndexVec::new();
         let mut paths: IndexVec<LifetimePosition, Vec<usize>> = IndexVec::new();
         match task_key.ty.specifics {
             TySpecifics::ImmRef(_) => {}
             TySpecifics::Param(RustParamData::Generic) => {
                 lifetimes.push(GeneralizedLifetime::RegionsIn(*task_key));
-                direct.push(Vec::new());
+                enclosers.push(Vec::new());
                 paths.push(Vec::new());
             }
             _ => {
                 let mut arg_positions = Vec::new();
                 for (arg_index, arg) in task_key.args.args().iter().enumerate() {
-                    let base = direct.len();
+                    let base = enclosers.len();
                     match arg.kind() {
                         ty::GenericArgKind::Lifetime(region) => {
                             lifetimes.push(GeneralizedLifetime::Region(region));
-                            direct.push(Vec::new());
+                            enclosers.push(Vec::new());
                             paths.push(vec![arg_index]);
                         }
                         ty::GenericArgKind::Type(arg_ty) => {
@@ -135,7 +135,7 @@ impl TaskEncoder for LifetimePositionEnc {
                                 |p: LifetimePosition| LifetimePosition::new(base + p.index());
                             for p in arg_graph.positions() {
                                 lifetimes.push(arg_graph.lifetime(p));
-                                direct.push(
+                                enclosers.push(
                                     arg_graph.ancestors(p).iter().copied().map(shift).collect(),
                                 );
                                 paths.push(
@@ -148,7 +148,7 @@ impl TaskEncoder for LifetimePositionEnc {
                         ty::GenericArgKind::Const(_) => {}
                     }
                     arg_positions.push(
-                        (base..direct.len())
+                        (base..enclosers.len())
                             .map(LifetimePosition::new)
                             .collect::<Vec<_>>(),
                     );
@@ -157,12 +157,12 @@ impl TaskEncoder for LifetimePositionEnc {
                 // the latter enclose those of the former.
                 for (longer, shorter) in outlives(*task_key) {
                     for &p in &arg_positions[longer] {
-                        direct[p].extend(arg_positions[shorter].iter().copied());
+                        enclosers[p].extend(arg_positions[shorter].iter().copied());
                     }
                 }
             }
         }
-        let ancestors = transitive_closure(direct)
+        let ancestors = transitive_closure(enclosers)
             .map_err(|error| EncodeFullError::EncodingError(error, None))?;
         let selectors = paths
             .iter()
@@ -221,18 +221,18 @@ fn early_param_index(region: ty::Region<'_>) -> Option<usize> {
     }
 }
 
-/// The transitive closure of the direct enclosers `direct` of each position, outermost first.
+/// The transitive closure of the enclosers of each position, outermost first.
 fn transitive_closure(
-    direct: IndexVec<LifetimePosition, Vec<LifetimePosition>>,
+    enclosers: IndexVec<LifetimePosition, Vec<LifetimePosition>>,
 ) -> Result<IndexVec<LifetimePosition, Vec<LifetimePosition>>, CyclicEnclosure> {
     let mut ancestors = IndexVec::new();
-    for p in direct.indices() {
+    for p in enclosers.indices() {
         let mut reached = Vec::new();
-        let mut stack = direct[p].clone();
+        let mut stack = enclosers[p].clone();
         while let Some(q) = stack.pop() {
             if !reached.contains(&q) {
                 reached.push(q);
-                stack.extend(direct[q].iter().copied());
+                stack.extend(enclosers[q].iter().copied());
             }
         }
         if reached.contains(&p) {
