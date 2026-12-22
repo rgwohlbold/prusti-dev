@@ -163,6 +163,7 @@ impl TaskEncoder for CastersEnc<Pure> {
                 .iter()
                 .map(|d| vcx.mk_local_ex(*d))
                 .collect::<Vec<_>>();
+            let ty = (ty_constructor.ty_constructor)(&tys, &consts);
             let mg_app = make_generic_ident(vcx.mk_local_ex(x_decl), &tys, &consts);
             let qvars = std::iter::once(x_decl.as_dyn())
                 .chain(generics.ty_decls().iter().map(|d| d.as_dyn()))
@@ -171,10 +172,7 @@ impl TaskEncoder for CastersEnc<Pure> {
             let def = vcx.mk_forall_expr(
                 vcx.alloc_slice(&qvars),
                 vcx.alloc_slice(&[vcx.mk_trigger(&[mg_app])]),
-                vcx.mk_eq_expr(
-                    typ_idn(mg_app),
-                    (ty_constructor.ty_constructor)(&tys, &consts),
-                ),
+                vcx.mk_eq_expr(typ_idn(mg_app), ty),
             );
             axioms.push(vcx.mk_domain_axiom(
                 vir::vir_format_identifier!(vcx, "{}_def_{}", typ_idn.name(), constructor.name),
@@ -187,13 +185,8 @@ impl TaskEncoder for CastersEnc<Pure> {
             let p = vcx.mk_local_ex(p_decl);
             let mc_p = make_concrete_destr.call()(p);
             let typ_p = typ_idn(p);
-            let payload = match unit_value {
-                Some(unit_value) => unit_value,
-                None => mc_p,
-            };
-            let ty = (ty_constructor.ty_constructor)(&tys, &consts);
             let has_typ = (param_typ.has_typ)(p, ty);
-            let rebuilt = make_generic_ident(payload, &tys, &consts);
+            let rebuilt = make_generic_ident(unit_value.unwrap_or(mc_p), &tys, &consts);
             let bridge = vir::expr! { vcx;
                 forall [p_decl], ..[generics.ty_decls()], ..[generics.const_decls()]
                     :: { [has_typ] }
