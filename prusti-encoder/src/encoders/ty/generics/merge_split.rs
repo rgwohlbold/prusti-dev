@@ -14,11 +14,9 @@ use super::{
     selector::path_selector,
 };
 
-/// Trusted methods merging/splitting the indirect predicates for the block of
-/// lifetime positions under `path` (e.g. a type argument passed to a generic
-/// callee) into the type's own predicate (all positions at an empty `path`).
-/// Both preserve equality of the extended snapshot. A callee that sees only a
-/// type parameter gets the merged predicate cast (see `IndirectCastersEnc`).
+/// Trusted methods converting between the per-position indirect predicates
+/// under `path` and the single `all` predicate at `path` (`p_X_all()` when
+/// `path` is empty, otherwise `p_Param_all()` wrapped along `path`).
 pub struct MergeSplitEnc;
 
 #[derive(Debug, Clone, Copy)]
