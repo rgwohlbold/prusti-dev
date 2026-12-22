@@ -5,9 +5,7 @@ use prusti_rustc_interface::{
 use task_encoder::{EncodeFullError, EncodeFullResult, TaskEncoder, TaskEncoderDependencies};
 
 use crate::encoders::ty::{
-    RustParamData, RustTyDatas, RustTyDecomposition, TySpecifics,
-    data::TyData,
-    generics::{GParams, selector::path_selector},
+    RustParamData, RustTyDecomposition, TySpecifics, generics::selector::path_selector,
 };
 
 /// Encodes the lifetime positions of a type and which of them enclose which.
@@ -65,24 +63,6 @@ impl<'vir> EnclosureGraph<'vir> {
 
     pub fn lifetime(&self, p: LifetimePosition) -> GeneralizedLifetime<'vir> {
         self.lifetimes[p]
-    }
-
-    /// Reads `p`'s lifetime from `ty` instead of `self.lifetimes`.
-    pub fn lifetime_in(
-        &self,
-        p: LifetimePosition,
-        mut ty: ty::Ty<'vir>,
-        context: GParams<'vir>,
-    ) -> GeneralizedLifetime<'vir> {
-        for &arg in &self.paths[p] {
-            let (_, args) = TyData::<RustTyDatas>::identity_for_ty(ty);
-            match args[arg].kind() {
-                ty::GenericArgKind::Lifetime(region) => return GeneralizedLifetime::Region(region),
-                ty::GenericArgKind::Type(arg_ty) => ty = arg_ty,
-                ty::GenericArgKind::Const(_) => unreachable!("a path leads through a constant"),
-            }
-        }
-        GeneralizedLifetime::RegionsIn(RustTyDecomposition::from_ty(ty, context))
     }
 
     pub fn selector(&self, p: LifetimePosition) -> vir::ExprSel<'vir> {
