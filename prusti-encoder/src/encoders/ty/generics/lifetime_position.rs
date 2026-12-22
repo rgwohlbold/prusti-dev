@@ -38,13 +38,13 @@ impl Idx for LifetimePosition {
 #[derive(Debug, Clone)]
 pub struct EnclosureGraph<'vir> {
     lifetimes: IndexVec<LifetimePosition, GeneralizedLifetime<'vir>>,
-    /// Cached selector for each position (see [`path_selector`]).
-    selectors: IndexVec<LifetimePosition, vir::ExprSel<'vir>>,
-    /// For each position, its enclosing positions transitively, outermost first.
-    ancestors: IndexVec<LifetimePosition, Vec<LifetimePosition>>,
     /// Generic argument index paths from the type root to each position
     /// (ending at a lifetime or a type parameter).
     paths: IndexVec<LifetimePosition, Vec<usize>>,
+    /// For each position, its enclosing positions transitively, outermost first.
+    ancestors: IndexVec<LifetimePosition, Vec<LifetimePosition>>,
+    /// Cached selector for each position (see [`path_selector`]).
+    selectors: IndexVec<LifetimePosition, vir::ExprSel<'vir>>,
 }
 
 impl<'vir> EnclosureGraph<'vir> {
@@ -193,9 +193,9 @@ impl TaskEncoder for LifetimePositionEnc {
             (),
             EnclosureGraph {
                 lifetimes,
-                selectors,
-                ancestors,
                 paths,
+                ancestors,
+                selectors,
             },
         ))
     }
