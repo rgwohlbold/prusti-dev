@@ -477,10 +477,8 @@ impl TaskEncoder for IndirectCastersEnc {
             let concrete_extend = generic(concrete_ind.extend.call()(k, tys, consts, sel));
             let generic_extend = param_ind.extend.call()(generic_k, &[ty], no_consts, generic_sel);
             // Heap-independent, so these hold everywhere (not just after a cast).
-            // Quantified over the parameter's snapshot and triggered only on its side: an instance
-            // adds no `shallow_Param` or `graft_Param` term, so it cannot trigger another. A trigger
-            // `shallow_Param(make_generic_s_X(s))` over a concrete `s` loops on a snapshot equal to
-            // its own shallow version, each instance adding `make_generic_s_X(shallow_X(s))` to it.
+            // Triggered only on `shallow_Param`/`graft_Param` so instances can't re-trigger
+            // (triggering on `shallow_Param(make_generic_s_X(s))` looped when `s == shallow_X(s)`).
             let param_typ = deps.require_dep::<ParamTypEnc>(())?;
             let q_decl = vcx.mk_local_decl("q", vir::TYPE_PSNAP);
             let r_decl = vcx.mk_local_decl("r", vir::TYPE_PSNAP);
