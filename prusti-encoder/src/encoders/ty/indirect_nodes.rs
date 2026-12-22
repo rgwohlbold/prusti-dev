@@ -1,8 +1,5 @@
 use pcg::borrow_pcg::{GeneralizedLifetime as PcgLifetime, region_projection::PcgRegion};
-use prusti_rustc_interface::{
-    index::{Idx, IndexVec},
-    middle::ty,
-};
+use prusti_rustc_interface::index::Idx;
 use task_encoder::{EncodeFullError, TaskEncoder, TaskEncoderDependencies};
 use vir::CastType;
 
@@ -11,7 +8,7 @@ use crate::encoders::Pure;
 use super::{
     RustTyDecomposition, RustTyNormalized,
     generics::{
-        GArgsCastEnc, GArgsTyEnc, GParams, IndirectCastersEnc, TyExprEnc,
+        GArgsCastEnc, GArgsTyEnc, IndirectCastersEnc, TyExprEnc,
         lifetime_position::{
             EnclosureGraph, GeneralizedLifetime, LifetimePosition, LifetimePositionEnc,
         },
@@ -26,9 +23,6 @@ use super::{
 pub struct NodePredicates<'vir> {
     ty: RustTyDecomposition<'vir>,
     graph: EnclosureGraph<'vir>,
-    /// Position lifetimes matched against the PCG's lifetimes.
-    lifetimes: IndexVec<LifetimePosition, GeneralizedLifetime<'vir>>,
-    context: GParams<'vir>,
     ind: IndirectPredRef<'vir>,
     tys: &'vir [vir::ExprTyVal<'vir>],
     consts: &'vir [vir::ExprCSnap<'vir>],
@@ -43,23 +37,11 @@ impl<'vir> NodePredicates<'vir> {
         let graph = deps.require_dep::<LifetimePositionEnc>(ty)?;
         Ok(Self {
             ty,
-            lifetimes: graph.positions().map(|p| graph.lifetime(p)).collect(),
             graph,
-            context: ty.args.context(),
             ind: deps.require_ref::<IndirectPredEnc>(ty.ty)?,
             tys: args.get_ty(),
             consts: args.get_const(),
         })
-    }
-
-    /// Replaces `self.lifetimes` by reading them from `ty`.
-    pub fn in_ty(mut self, ty: ty::Ty<'vir>) -> Self {
-        self.lifetimes = self
-            .graph
-            .positions()
-            .map(|p| self.graph.lifetime_in(p, ty, self.context))
-            .collect();
-        self
     }
 
     fn block(&self, snap: vir::ExprSnap<'vir>) -> LifetimePositionBlock<'vir, '_> {
@@ -86,7 +68,7 @@ impl<'vir> NodePredicates<'vir> {
         block
             .positions()
             .into_iter()
-            .filter(|&p| is_position_of(self.lifetimes[p], lifetime))
+            .filter(|&p| is_position_of(self.graph.lifetime(p), lifetime))
             .map(|p| {
                 let enclosed = !self.enclosing(p).is_empty();
                 block.predicate(in_state(enclosed, block.key(p)), self.graph.selector(p))
@@ -158,7 +140,7 @@ impl<'vir> NodePredicates<'vir> {
     pub fn has_positions(&self, lifetime: PcgLifetime<'vir>) -> bool {
         self.graph
             .positions()
-            .any(|p| is_position_of(self.lifetimes[p], lifetime))
+            .any(|p| is_position_of(self.graph.lifetime(p), lifetime))
     }
 
     /// Positions outermost first.
@@ -174,7 +156,7 @@ impl<'vir> NodePredicates<'vir> {
     pub fn positions_of(&self, lifetime: PcgLifetime<'vir>) -> Vec<LifetimePosition> {
         self.positions()
             .into_iter()
-            .filter(|&p| is_position_of(self.lifetimes[p], lifetime))
+            .filter(|&p| is_position_of(self.graph.lifetime(p), lifetime))
             .collect()
     }
 
@@ -360,8 +342,6 @@ mod tests {
             let (pure, _, _) = TyPureEnc::encode(ty.ty, true, DUMMY_SP).unwrap().unwrap();
             let nodes = NodePredicates {
                 ty,
-                lifetimes: graph.positions().map(|p| graph.lifetime(p)).collect(),
-                context: ty.args.context(),
                 graph,
                 ind,
                 tys: args.get_ty(),
