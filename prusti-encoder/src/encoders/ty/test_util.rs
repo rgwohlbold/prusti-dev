@@ -16,9 +16,8 @@ use vir::{Foldable, simplify::SimplifyCtx};
 
 use crate::encoders::ty::RustTyDecomposition;
 
-/// Compiles `src` as a library and calls `f` after the analysis, with the
-/// encoder's context set up. As in Prusti, the MIR bodies are kept for the
-/// encoder.
+/// Compiles `src` as a library with MIR bodies retained for the encoder and
+/// runs `f` after analysis with `vir` initialized.
 pub(crate) fn with_crate<R: Send>(
     src: &str,
     f: impl for<'tcx> FnOnce(TyCtxt<'tcx>) -> R + Send,
@@ -73,8 +72,7 @@ pub(crate) fn with_crate<R: Send>(
     callbacks.result.unwrap()
 }
 
-/// Compiles `src`, which defines the type alias `X`, and calls `f` with the
-/// aliased type, decomposed in the generic context of `X`.
+/// Compiles `src` and passes the decomposed type alias `X` to `f`.
 pub(super) fn with_type_alias<R: Send>(
     src: &str,
     f: impl for<'tcx> FnOnce(RustTyDecomposition<'tcx>) -> R + Send,
@@ -105,9 +103,7 @@ pub(crate) fn simplified<'vir, E: Foldable<'vir, (), !> + Copy>(e: E) -> E {
     })
 }
 
-/// `s` without its first and last line and without the indentation that its
-/// lines have in common, so that expected output can be written as an
-/// indented raw string.
+/// Strips the outer blank lines and common indentation from a raw string literal.
 pub(crate) fn dedent(s: &str) -> String {
     let lines = s.lines().collect::<Vec<_>>();
     let lines = &lines[1..lines.len() - 1];

@@ -24,11 +24,9 @@ use super::{
 /// occurrence of the node's generalized lifetime in the type.
 #[derive(Debug, Clone)]
 pub struct NodePredicates<'vir> {
-    /// The type the predicates are for.
     ty: RustTyDecomposition<'vir>,
     graph: EnclosureGraph<'vir>,
-    /// The lifetime of each position, against which the PCG's lifetimes are
-    /// matched.
+    /// Position lifetimes matched against the PCG's lifetimes.
     lifetimes: IndexVec<LifetimePosition, GeneralizedLifetime<'vir>>,
     context: GParams<'vir>,
     ind: IndirectPredRef<'vir>,
@@ -54,9 +52,8 @@ impl<'vir> NodePredicates<'vir> {
         })
     }
 
-    /// Matches the PCG's lifetimes against the regions of `ty`, the type the
-    /// predicates are for, rather than those of its decomposition, which
-    /// erases inference regions such as those of a body's types.
+    /// Re-resolves positions against `ty` to preserve inference regions erased
+    /// in the decomposition.
     pub fn in_ty(mut self, ty: ty::Ty<'vir>) -> Self {
         self.lifetimes = self
             .graph
@@ -66,7 +63,6 @@ impl<'vir> NodePredicates<'vir> {
         self
     }
 
-    /// All positions of the type, merged on the snapshot `snap`.
     fn block(&self, snap: vir::ExprSnap<'vir>) -> LifetimePositionBlock<'vir, '_> {
         LifetimePositionBlock {
             graph: &self.graph,
@@ -79,10 +75,8 @@ impl<'vir> NodePredicates<'vir> {
         }
     }
 
-    /// The predicates of the node of `lifetime` on a place with snapshot
-    /// `snap`, outermost first. `in_state` puts each key, which extends
-    /// `snap`, in the state the node refers to; it is told whether the
-    /// position is enclosed by others, whose predicates the key reads.
+    /// Predicates for `lifetime`'s positions on `snap`, outermost first;
+    /// `in_state` maps each key (with `enclosed` flag) to its target state.
     pub fn of(
         &self,
         lifetime: PcgLifetime<'vir>,
@@ -101,8 +95,7 @@ impl<'vir> NodePredicates<'vir> {
             .collect()
     }
 
-    /// The predicates of all positions on a place with snapshot `snap`,
-    /// outermost first.
+    /// Predicates for all positions on `snap`, outermost first.
     pub fn all(&self, snap: vir::ExprSnap<'vir>) -> Vec<vir::ExprBool<'vir>> {
         let block = self.block(snap);
         block
@@ -163,25 +156,22 @@ impl<'vir> NodePredicates<'vir> {
         }))
     }
 
-    /// Whether the node of `lifetime` has any predicates.
     pub fn has_positions(&self, lifetime: PcgLifetime<'vir>) -> bool {
         self.graph
             .positions()
             .any(|p| is_position_of(self.lifetimes[p], lifetime))
     }
 
-    /// The positions of the type, each after the positions enclosing it.
+    /// Positions outermost first.
     pub fn positions(&self) -> Vec<LifetimePosition> {
         self.graph.positions_outermost_first().collect()
     }
 
-    /// The positions enclosing `p`, whose predicates its key reads through.
+    /// Enclosing positions whose predicates `p`'s key reads through.
     pub fn enclosing(&self, p: LifetimePosition) -> &[LifetimePosition] {
         self.graph.ancestors(p)
     }
 
-    /// The positions of the node of `lifetime`, each after the positions
-    /// enclosing it.
     pub fn positions_of(&self, lifetime: PcgLifetime<'vir>) -> Vec<LifetimePosition> {
         self.positions()
             .into_iter()
@@ -189,14 +179,12 @@ impl<'vir> NodePredicates<'vir> {
             .collect()
     }
 
-    /// The key of position `p` on a place with snapshot `snap`.
     pub fn key(&self, p: LifetimePosition, snap: vir::ExprSnap<'vir>) -> vir::ExprSnap<'vir> {
         self.block(snap).key(p)
     }
 
-    /// The key of the positions that exactly `enclosing` enclose, on a place
-    /// with snapshot `snap`; e.g. of the referent of a `&mut`, which may have
-    /// no positions.
+    /// Key for positions enclosed by exactly `enclosing` (e.g. a `&mut`
+    /// referent with no positions).
     pub fn key_enclosed_by(
         &self,
         enclosing: &[LifetimePosition],
@@ -205,8 +193,7 @@ impl<'vir> NodePredicates<'vir> {
         self.block(snap).fold(enclosing)
     }
 
-    /// The key of position `p` on a place with snapshot `snap`, with the data
-    /// at the enclosing positions taken from `from`, another key of `p`.
+    /// Key of `p` on `snap` with enclosing positions grafted from `from`.
     pub fn graft_enclosing(
         &self,
         p: LifetimePosition,
@@ -216,12 +203,12 @@ impl<'vir> NodePredicates<'vir> {
         self.block(snap).graft_enclosing(p, from)
     }
 
-    /// `value` with every reference collapsed, the shallow snapshot.
     /// Whether the predicates have a body (see `IndirectPredRef::has_body`).
     pub fn has_body(&self) -> bool {
         self.ind.has_body
     }
 
+    /// Shallow snapshot (`value` with every reference collapsed).
     pub fn shallow(&self, value: vir::ExprSnap<'vir>) -> vir::ExprSnap<'vir> {
         if self.graph.is_empty() {
             return value;
@@ -229,9 +216,8 @@ impl<'vir> NodePredicates<'vir> {
         self.ind.shallow.call()(value, self.tys, self.consts)
     }
 
-    /// The key of position `p` on a place with the value `value`, which
-    /// includes the referents: its shallow snapshot with the values at the
-    /// positions enclosing `p` taken from `value`.
+    /// Key of `p` for a full `value` (shallow snapshot with `p`'s enclosing
+    /// positions grafted back from `value`).
     pub fn key_of_value(
         &self,
         p: LifetimePosition,
@@ -240,7 +226,6 @@ impl<'vir> NodePredicates<'vir> {
         self.graft_enclosing(p, self.shallow(value), value)
     }
 
-    /// The predicate of position `p` on a place with snapshot `snap`.
     pub fn predicate(
         &self,
         p: LifetimePosition,
@@ -249,7 +234,6 @@ impl<'vir> NodePredicates<'vir> {
         self.predicate_with_key(p, self.key(p, snap))
     }
 
-    /// The predicate of position `p` with key `key`.
     pub fn predicate_with_key(
         &self,
         p: LifetimePosition,
@@ -258,8 +242,7 @@ impl<'vir> NodePredicates<'vir> {
         (self.ind.predicate)(key, self.tys, self.consts, self.graph.selector(p))(None)
     }
 
-    /// For an array, the predicate of position `p` of the element `value` at
-    /// `index`, which the array's predicate of `p` holds.
+    /// For an array, the element predicate at `index`/`value` for position `p`.
     pub fn element_predicate(
         &self,
         p: LifetimePosition,
@@ -276,15 +259,11 @@ impl<'vir> NodePredicates<'vir> {
         )(None))
     }
 
-    /// The positions of the generic argument `arg`, in the order of the
-    /// argument type's own positions.
     pub fn arg_positions(&self, arg: usize) -> Vec<LifetimePosition> {
         self.graph.arg_positions(arg)
     }
 
-    /// For a reference, the positions of its referent, in the order of the
-    /// referent type's own positions: a reference's generic arguments are
-    /// its lifetime and its referent.
+    /// Positions of a reference's referent (generic argument 1).
     pub fn referent_positions(&self) -> Vec<LifetimePosition> {
         self.arg_positions(1)
     }
@@ -298,8 +277,7 @@ impl<'vir> NodePredicates<'vir> {
         block.fold(&block.positions())
     }
 
-    /// `snap` extended through the predicates of `positions` and of the
-    /// positions enclosing them, outermost first.
+    /// Extends `snap` through `positions` and their enclosing positions.
     pub fn deep_snap_at(
         &self,
         snap: vir::ExprSnap<'vir>,
@@ -318,8 +296,6 @@ impl<'vir> NodePredicates<'vir> {
         block.fold(&included)
     }
 
-    /// `snap` extended through the predicates of its positions other than
-    /// `excluded`, outermost first.
     pub fn deep_snap_except(
         &self,
         snap: vir::ExprSnap<'vir>,
@@ -335,9 +311,8 @@ impl<'vir> NodePredicates<'vir> {
     }
 }
 
-/// Whether a position of `position`'s lifetime belongs to the node of the PCG
-/// lifetime `lifetime`. Positions are matched by lifetime, not by the PCG's
-/// lifetime index, which counts each lifetime once.
+/// Matches by lifetime value rather than PCG lifetime index, which counts each
+/// lifetime only once.
 fn is_position_of<'tcx>(position: GeneralizedLifetime<'tcx>, lifetime: PcgLifetime<'tcx>) -> bool {
     match (position, lifetime) {
         (GeneralizedLifetime::Region(r), PcgLifetime::Region(l)) => PcgRegion::from(r) == l,
@@ -365,9 +340,7 @@ mod tests {
         test_util::{simplified, with_type_alias},
     };
 
-    /// Calls `f` with the node predicates of the type alias `X` defined in
-    /// `src`, the generalized lifetime named `name` in `X`, which is a region
-    /// or a type parameter, and the snapshot `x` of a place of type `X`.
+    /// Calls `f` with `type X`'s node predicates, the named lifetime/param, and snapshot `x`.
     fn with_node<R: Send>(
         src: &str,
         name: &str,
@@ -415,7 +388,6 @@ mod tests {
         })
     }
 
-    /// The predicates of the node of `name` on a place `x` of type `X`.
     fn node(src: &str, name: &str) -> Vec<String> {
         with_node(src, name, |nodes, lifetime, x| {
             nodes
