@@ -1,5 +1,5 @@
 use prusti_rustc_interface::index::Idx;
-use task_encoder::{EncodeFullError, EncodeFullResult, TaskEncoder, TaskEncoderDependencies};
+use task_encoder::{EncodeFullResult, TaskEncoder, TaskEncoderDependencies};
 use vir::{CastType, MethodIdn};
 
 use crate::encoders::ty::{
@@ -29,11 +29,6 @@ pub type MergeSplitIdn<'vir> = MethodIdn<'vir, (vir::Snap, vir::ManyTyVal, vir::
 
 impl<'vir> task_encoder::OutputRefAny for MergeSplit<'vir> {}
 
-/// `ty` contains a const parameter, which `RustTyDecomposition::canonical`
-/// does not support yet.
-#[derive(Debug, Clone)]
-pub struct UnsupportedConstParam;
-
 impl TaskEncoder for MergeSplitEnc {
     task_encoder::encoder_cache!(MergeSplitEnc);
     const ENCODER_NAME: &'static str = "merge/split encoder";
@@ -41,12 +36,11 @@ impl TaskEncoder for MergeSplitEnc {
     type TaskDescription<'vir> = (RustTyDecomposition<'vir>, &'vir [usize]);
     type OutputRef<'vir> = MergeSplit<'vir>;
     type OutputFullLocal<'vir> = [vir::Method<'vir>; 2];
-    type EncodingError = UnsupportedConstParam;
 
     // Instantiations that differ only in their context or lifetimes share the
     // methods.
     fn task_to_key<'vir>((ty, path): &Self::TaskDescription<'vir>) -> Self::TaskKey<'vir> {
-        (ty.canonical().unwrap_or(*ty), *path)
+        (ty.canonical(), *path)
     }
 
     fn do_encode_full<'vir>(
@@ -54,9 +48,6 @@ impl TaskEncoder for MergeSplitEnc {
         deps: &mut TaskEncoderDependencies<'vir, Self>,
     ) -> EncodeFullResult<'vir, Self> {
         let (ty, path) = *task_key;
-        if ty.canonical().is_none() {
-            return Err(EncodeFullError::EncodingError(UnsupportedConstParam, None));
-        }
         let graph = deps.require_dep::<LifetimePositionEnc>(ty)?;
         // The positions at a path are consecutive.
         let in_block = graph

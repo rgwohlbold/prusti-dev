@@ -61,7 +61,10 @@ impl<'tcx> GParams<'tcx> {
         self.ty_params().count() + self.const_params().count()
     }
 
-    pub(super) fn expect_const(self, idx: usize) -> (ty::ParamConst, ty::Ty<'tcx>) {
+    pub(in crate::encoders::ty) fn expect_const(
+        self,
+        idx: usize,
+    ) -> (ty::ParamConst, ty::Ty<'tcx>) {
         self.const_ty(self.params[idx].expect_const())
     }
 
