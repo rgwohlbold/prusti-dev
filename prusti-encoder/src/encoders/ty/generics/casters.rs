@@ -481,7 +481,7 @@ impl TaskEncoder for IndirectCastersEnc {
             let concrete_extend = generic(concrete_ind.extend.call()(k, tys, consts, sel));
             let generic_extend = param_ind.extend.call()(generic_k, &[ty], no_consts, generic_sel);
             // Heap-independent, so these hold everywhere (not just after a cast).
-            // Triggered from both sides since keys made shallow before casting need the reverse.
+            // Trigger on both orders: shallow(cast(s)) and cast(shallow(s)).
             let concrete_shallow = concrete_ind.shallow.call()(s, tys, consts);
             let generic_shallow = param_ind.shallow.call()(generic(s), &[ty], no_consts);
             let same_shallow = generic(concrete_shallow);
@@ -494,7 +494,7 @@ impl TaskEncoder for IndirectCastersEnc {
                 vir::vir_format_identifier!(vcx, "shallow_cast_{base_name}"),
                 same_shallow,
             );
-            // Restricted to parameter selectors that round-trip through `X`.
+            // Guarded because `p` has type `p_Param_lft_index`, which also wraps other types' selectors.
             let param_sel_decl = vcx.mk_local_decl("p", param_selector.ty);
             let param_sel = vcx.mk_local_ex(param_sel_decl);
             let concrete_sel = (sel_casts.make_concrete)(param_sel);
