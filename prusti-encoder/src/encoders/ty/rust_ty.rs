@@ -74,24 +74,28 @@ impl<'tcx> RustTyDecomposition<'tcx> {
         Self::new(ty, args)
     }
 
-    /// Renames type params to `P0`, `P1`, ... (first-seen order) in a minimal
-    /// context and erases lifetimes/trait objects so equivalent instantiations
-    /// share a key. Returns `None` if `args` contains a const param.
-    pub fn canonical(self) -> Option<Self> {
-        self.canonical_with_params().map(|(canonical, _)| canonical)
+    /// Renames type and const params to `P0`/`C0`, `P1`/`C1`, ... (first-seen
+    /// order) in a minimal context and erases lifetimes/trait objects so
+    /// equivalent instantiations share a key.
+    pub fn canonical(self) -> Self {
+        self.canonical_with_params().0
     }
 
-    /// Like [`Self::canonical`], also returning the original type params that
-    /// `P0`, `P1`, ... replace.
-    pub fn canonical_with_params(self) -> Option<(Self, Vec<ty::Ty<'tcx>>)> {
+    /// Like [`Self::canonical`], also returning the original type and const
+    /// params that the canonical ones replace.
+    pub fn canonical_with_params(self) -> (Self, Vec<ty::GenericArg<'tcx>>) {
         vir::with_vcx(|vcx| {
             let tcx = vcx.tcx();
-            let new_param = |index: usize| {
-                let name = symbol::Symbol::intern(&format!("P{index}"));
-                ty::Ty::new_param(tcx, index as u32, name)
-            };
-            let mut params = Vec::new();
-            let mut has_const_param = false;
+            struct State<'tcx> {
+                params: Vec<ty::GenericArg<'tcx>>,
+                context: Vec<ty::GenericArg<'tcx>>,
+                clauses: Vec<ty::Clause<'tcx>>,
+            }
+            let state = std::cell::RefCell::new(State {
+                params: Vec::new(),
+                context: Vec::new(),
+                clauses: Vec::new(),
+            });
             let mut folder = ty::BottomUpFolder {
                 tcx,
                 ty_op: |t: ty::Ty<'tcx>| {
@@ -106,16 +110,45 @@ impl<'tcx> RustTyDecomposition<'tcx> {
                     let ty::TyKind::Param(_) = t.kind() else {
                         return t;
                     };
-                    let index = params.iter().position(|&p| p == t).unwrap_or_else(|| {
-                        params.push(t);
-                        params.len() - 1
-                    });
-                    new_param(index)
+                    let mut state = state.borrow_mut();
+                    let arg = ty::GenericArg::from(t);
+                    if let Some(index) = state.params.iter().position(|&p| p == arg) {
+                        return state.context[index].expect_ty();
+                    }
+                    let index = state.params.len();
+                    let name = symbol::Symbol::intern(&format!("P{index}"));
+                    let new_ty = ty::Ty::new_param(tcx, index as u32, name);
+                    state.params.push(arg);
+                    state.context.push(new_ty.into());
+                    new_ty
                 },
                 lt_op: |_| tcx.lifetimes.re_erased,
                 ct_op: |c: ty::Const<'tcx>| {
-                    has_const_param |= matches!(c.kind(), ty::ConstKind::Param(_));
-                    c
+                    let ty::ConstKind::Param(p) = c.kind() else {
+                        return c;
+                    };
+                    let mut state = state.borrow_mut();
+                    let arg = ty::GenericArg::from(c);
+                    if let Some(index) = state.params.iter().position(|&q| q == arg) {
+                        return state.context[index].expect_const();
+                    }
+                    let index = state.params.len();
+                    let name = symbol::Symbol::intern(&format!("C{index}"));
+                    let new_const = ty::Const::new_param(
+                        tcx,
+                        ty::ParamConst {
+                            index: index as u32,
+                            name,
+                        },
+                    );
+                    let const_ty = self.args.context().expect_const(p.index as usize).1;
+                    let predicate = tcx.mk_predicate(ty::Binder::dummy(ty::PredicateKind::Clause(
+                        ty::ClauseKind::ConstArgHasType(new_const, const_ty),
+                    )));
+                    state.params.push(arg);
+                    state.context.push(new_const.into());
+                    state.clauses.push(predicate.expect_clause());
+                    new_const
                 },
             };
             let args = tcx.mk_args_from_iter(
@@ -124,13 +157,15 @@ impl<'tcx> RustTyDecomposition<'tcx> {
                     .iter()
                     .map(|arg| ty::TypeFoldable::fold_with(*arg, &mut folder)),
             );
-            if has_const_param {
-                return None;
-            }
-            let context = tcx
-                .mk_args_from_iter((0..params.len()).map(|i| ty::GenericArg::from(new_param(i))));
-            let canonical = Self::new(self.ty, GArgs::new(GParams::empty_env(context), args));
-            Some((canonical, params))
+            let state = state.into_inner();
+            let context = tcx.mk_args(&state.context);
+            let gparams = if state.clauses.is_empty() {
+                GParams::empty_env(context)
+            } else {
+                GParams::new(context, ty::ParamEnv::new(tcx.mk_clauses(&state.clauses)))
+            };
+            let canonical = Self::new(self.ty, GArgs::new(gparams, args));
+            (canonical, state.params)
         })
     }
 
