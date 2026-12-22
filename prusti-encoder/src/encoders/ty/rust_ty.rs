@@ -74,18 +74,15 @@ impl<'tcx> RustTyDecomposition<'tcx> {
         Self::new(ty, args)
     }
 
-    /// The decomposition with the type parameters in `args` renamed to `P0`,
-    /// `P1`, .. in order of first occurrence and bound by a context of just
-    /// those, and with lifetimes erased: instantiations that differ only in
-    /// their context or lifetimes become equal, as do trait objects. `None` if `args` contain a
-    /// const parameter, whose type the new context would have to give.
+    /// Renames type params to `P0`, `P1`, ... (first-seen order) in a minimal
+    /// context and erases lifetimes/trait objects so equivalent instantiations
+    /// share a key. Returns `None` if `args` contains a const param.
     pub fn canonical(self) -> Option<Self> {
         self.canonical_with_params().map(|(canonical, _)| canonical)
     }
 
-    /// `canonical`, together with the type parameters of `args` that `P0`,
-    /// `P1`, .. replace: the arguments that instantiate the canonical
-    /// decomposition's context to this one.
+    /// Like [`Self::canonical`], also returning the original type params that
+    /// `P0`, `P1`, ... replace.
     pub fn canonical_with_params(self) -> Option<(Self, Vec<ty::Ty<'tcx>>)> {
         vir::with_vcx(|vcx| {
             let tcx = vcx.tcx();
@@ -369,7 +366,6 @@ pub struct RustTyData<'tcx> {
     /// rustc or the encoding adds, which the simplifier may fold away (see
     /// `add_user_adt`).
     pub user_level: bool,
-    /// The definition of the type, if it is an ADT.
     pub adt: Option<DefId>,
 }
 

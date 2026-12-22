@@ -4,51 +4,37 @@ use vir::{CallableIdn, FunctionIdn};
 
 use crate::encoders::ty::{RustTy, RustTyDecomposition};
 
-/// Encodes the selector ADT `p_X_lft_index` of a type constructor `X`, whose
-/// values name lifetime positions of `X` by their path through its generic
-/// arguments: `p_X_all()` names all of them, `p_X_lft_i()` the `i`-th
-/// lifetime parameter, and `p_X_ty_j(s)` the positions `s` of the `j`-th type
-/// parameter. As `X`'s definition does not know what a type parameter is
-/// instantiated with, `s` is a selector of a type parameter, a value of the
-/// one ADT `p_Param_lft_index`, which wraps the selectors of the types
-/// instantiating parameters. Selectors are compared by term equality.
-///
-/// At a type parameter, the selector ADT is `p_Param_lft_index` itself.
+/// Encodes `p_X_lft_index`, an ADT identifying lifetime positions of `X` by
+/// generic argument path (`p_X_all()`, `p_X_lft_i()`, `p_X_ty_j(s)`).
+/// Type-parameter payloads use the shared open ADT `p_Param_lft_index` so `X`
+/// doesn't depend on instantiation types. For type params, the ADT is
+/// `p_Param_lft_index` itself.
 pub struct SelectorEnc;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Selector<'vir> {
-    /// The selector type, `p_X_lft_index`.
     pub ty: vir::TypeSel<'vir>,
-    /// The selector of all positions.
     pub all: FunctionIdn<'vir, (), vir::Sel>,
-    /// The selectors of the generic arguments of the identity decomposition,
-    /// by their index.
+    /// Selectors for the identity decomposition's generic args, by index.
     pub args: &'vir [SelectorArg<'vir>],
-    /// The casts from and to the selectors of a type parameter, `None` at a
-    /// type parameter.
+    /// Casts to/from `p_Param_lft_index` (`None` at a type parameter).
     pub casts: Option<SelectorCasts<'vir>>,
 }
 
-/// The selector of a generic argument of a type constructor.
 #[derive(Debug, Clone, Copy)]
 pub enum SelectorArg<'vir> {
-    /// `p_X_lft_i()`.
     Lifetime(FunctionIdn<'vir, (), vir::Sel>),
-    /// `p_X_ty_j(s)`, with its destructor, which reads `s`, and the name of
-    /// the constructor, which its discriminator `is` tests for.
+    /// `p_X_ty_j(s)`, with field destructor `index` and constructor `name` (for discriminators).
     Type {
         constructor: FunctionIdn<'vir, vir::Sel, vir::Sel>,
         index: vir::AdtDestructor<'vir, vir::Sel, vir::Sel>,
         name: &'vir str,
     },
-    /// A const argument, which has no positions.
     Const,
 }
 
 impl<'vir> SelectorArg<'vir> {
-    /// Whether `sel` selects positions of this argument: is it this lifetime
-    /// or does it select positions of this type parameter.
+    /// Predicate testing whether `sel` picks this argument's positions.
     pub fn selects(self, sel: vir::ExprSel<'vir>) -> vir::ExprBool<'vir> {
         vir::with_vcx(|vcx| match self {
             SelectorArg::Lifetime(lifetime) => vcx.mk_eq_expr(sel, lifetime()),
@@ -58,21 +44,18 @@ impl<'vir> SelectorArg<'vir> {
     }
 }
 
-/// `make_generic_sel_X(s)`, which casts a selector of `X` to the selector of
-/// a type parameter instantiated with `X`, and `make_concrete_sel_X(p)`, its
-/// inverse on the selectors of `X` and `p_Param_all()`.
+/// Casts between selectors of `X` and `p_Param_lft_index` (inverses on valid
+/// selectors of `X` and `p_Param_all()`).
 #[derive(Debug, Clone, Copy)]
 pub struct SelectorCasts<'vir> {
     pub make_generic: FunctionIdn<'vir, vir::Sel, vir::Sel>,
     pub make_concrete: FunctionIdn<'vir, vir::Sel, vir::Sel>,
-    /// `p_Param_X(s)`, the selector `s` of `X` as one of a type parameter.
+    /// `p_Param_X(s)`, wrapping a selector of `X` into `p_Param_lft_index`.
     wrap: FunctionIdn<'vir, vir::Sel, vir::Sel>,
 }
 
 impl<'vir> task_encoder::OutputRefAny for Selector<'vir> {}
 
-/// The declarations of a type's selector: its ADT, its constructor in
-/// `p_Param_lft_index` and its casts.
 #[derive(Debug, Clone)]
 pub struct SelectorDecls<'vir> {
     adt: vir::Adt<'vir>,
@@ -122,8 +105,7 @@ impl TaskEncoder for SelectorEnc {
                 (),
                 param_ty,
             );
-            // Every type parameter, and `dyn Trait`, has the selectors of a
-            // type parameter.
+            // Type params and `dyn Trait` share `p_Param_lft_index`.
             if task_key.specifics.is_param() {
                 deps.emit_output_ref(
                     *task_key,
@@ -183,7 +165,6 @@ impl TaskEncoder for SelectorEnc {
                 });
             }
 
-            // The selector of `X` as one of a type parameter.
             let wrap = FunctionIdn::new(
                 vir::vir_format_identifier!(vcx, "p_{}_{name}", Self::PARAM_NAME),
                 ty,
@@ -222,10 +203,8 @@ impl TaskEncoder for SelectorEnc {
                 },
             )?;
 
-            // All positions of `X` are all positions of the parameter, and
-            // any other selector is wrapped. The ADT axioms make the casts
-            // inverse to each other, except on `p_Param_X(p_X_all())`, which
-            // no selector is.
+            // Maps `p_X_all()` <-> `p_Param_all()` and wraps all other selectors;
+            // `p_Param_X(p_X_all())` is unreachable as a valid selector.
             let s_decl = vcx.mk_local_decl("s", ty);
             let s = vcx.mk_local_ex(s_decl);
             let is_all = vcx.mk_eq_expr(s, all());
@@ -268,13 +247,9 @@ impl TaskEncoder for SelectorEnc {
         })
     }
 
-    /// Emits the selector ADTs and casts of the types, and the ADT
-    /// `p_Param_lft_index` of the selectors of a type parameter: all of them,
-    /// those of each type, wrapped, and the fallback `p_Param_Unknown` for
-    /// those of types without a selector ADT in this program. The fallback
-    /// keeps the ADT open, as `s_Param_Unknown` keeps the `s_Param` ADT open:
-    /// without it, generic code could reason by case analysis over the types
-    /// of this program, which would make its verdict depend on them.
+    /// Emits each type's selector ADT/casts plus the shared `p_Param_lft_index`
+    /// ADT. Includes `p_Param_Unknown` to keep the ADT open (like
+    /// `s_Param_Unknown`), preventing closed-world case analysis in generic code.
     fn emit_outputs<'vir>(program: &mut task_encoder::Program<'vir>) {
         let outputs = Self::all_outputs_local(program);
         if outputs.is_empty() {
@@ -303,10 +278,8 @@ impl TaskEncoder for SelectorEnc {
     }
 }
 
-/// The selector of the positions at `path` in `ty`, a path of generic argument
-/// indices as [`EnclosureGraph::path`] gives it: that of a lifetime if the path
-/// ends at one, otherwise of the positions `tail` of the type argument it ends
-/// at, all of them if `tail` is `None`.
+/// Selector for `path` in `ty` (see [`EnclosureGraph::path`]); uses `tail`
+/// (or all positions if `None`) when `path` ends at a type parameter.
 ///
 /// [`EnclosureGraph::path`]: super::lifetime_position::EnclosureGraph::path
 pub fn path_selector<'vir, E: TaskEncoder>(
@@ -330,9 +303,8 @@ pub fn path_selector<'vir, E: TaskEncoder>(
         }
         (SelectorArg::Type { constructor, .. }, ty::GenericArgKind::Type(arg_ty)) => {
             let arg_ty = RustTyDecomposition::from_ty(arg_ty, ty.args.context());
-            // All positions of the argument, and those of a type parameter, are
-            // already a selector of a type parameter. A concrete argument's own
-            // selector is wrapped into one.
+            // Whole-argument and type-param selectors are already `p_Param_lft_index`;
+            // wrap a concrete argument's own selector.
             let inner = if rest.is_empty() && !arg_ty.ty.specifics.is_param() {
                 match tail {
                     Some(tail) => tail,

@@ -19,24 +19,13 @@ use super::{
     selector::{SelectorEnc, path_selector},
 };
 
-/// Trusted methods that merge the indirect predicates of the lifetime
-/// positions of an instantiated type at a path of generic arguments, the
-/// block of positions of one of its type arguments, into one predicate
-/// selecting all of them, and split it again. A call to a generic function
-/// merges each block of positions that a position of the callee covers, the
-/// regions in one of its type parameters, into the callee's predicate before
-/// the call, and splits it after the call. A block may be empty, when the
-/// type parameter is instantiated with a type without lifetimes: its
-/// predicate is merged from nothing. Both methods state that extending
-/// through the merged predicate reads what extending through each position's
-/// predicate on its key reads, grafted together.
+/// Trusted methods merging/splitting the indirect predicates for the block of
+/// lifetime positions under `path` (e.g. a type argument passed to a generic
+/// callee). Both preserve equality of the extended snapshot.
 ///
-/// A block at a non-empty path is merged into the instantiated type's own
-/// predicate, selecting the type argument at the path: the callee sees the
-/// outer type. A block at the empty path, all positions of the type, is
-/// merged into the predicate of a type parameter instantiated with the type,
-/// on the generic snapshot: the callee sees only the parameter. If the type
-/// is itself a type parameter, the two are the same predicate.
+/// A non-empty `path` merges into the outer type's own predicate. An empty
+/// `path` merges into the type-parameter predicate on the generic snapshot
+/// (unless the type is already a parameter).
 pub struct MergeSplitEnc;
 
 #[derive(Debug, Clone, Copy)]
@@ -89,8 +78,6 @@ impl TaskEncoder for MergeSplitEnc {
             (Some(&first), Some(&last)) => (first, LifetimePosition::new(last.index() + 1)),
             _ => (LifetimePosition::new(0), LifetimePosition::new(0)),
         };
-        // The selector of the merged predicate: all positions of the type
-        // argument at the path.
         let merged_sel = if to_param {
             (deps
                 .require_ref::<SelectorEnc>(RustTyDecomposition::param())?
@@ -128,7 +115,7 @@ impl TaskEncoder for MergeSplitEnc {
             deps.emit_output_ref(*task_key, MergeSplit { merge, split })?;
 
             let k_decl = vcx.mk_local_decl("k", snapshot);
-            // The contracts name each written-out type argument once, in a `let`.
+            // Bind non-local type arguments once with `let` to avoid repeating them in contracts.
             let mut bindings = Vec::new();
             let ty_args: &[vir::ExprTyVal<'vir>] = args.get_ty();
             let tys = ty_args
@@ -232,8 +219,7 @@ impl TaskEncoder for MergeSplitEnc {
     }
 }
 
-/// `parts` joined by `&&` from the left, which Viper prints as one flat
-/// conjunction, in the order the parts frame each other.
+/// Left-associative `&&` so Viper prints a flat conjunction in framing order.
 // TODO: `vcx.mk_conj` builds a balanced tree, which keeps long conjunctions shallow but
 // prints with parentheses; once it joins short conjunctions from the left, use it here.
 fn conjunction<'vir>(parts: &[vir::ExprBool<'vir>]) -> vir::ExprBool<'vir> {

@@ -24,11 +24,9 @@ pub struct IndirectPredEnc;
 #[derive(Debug, Clone, Copy)]
 pub struct IndirectPredRef<'vir> {
     pub predicate: PredicateIdn<'vir, (vir::Snap, vir::ManyTyVal, vir::ManyCSnap, vir::Sel)>,
-    /// `extend_X(k, T.., sel)`: `k` extended by the positions `sel`: the references
-    /// there hold their current referents, read through `p_X_ind(k, T.., sel)`.
+    /// `k` extended by `sel`, reading current referents through `p_X_ind(k, T.., sel)`.
     pub extend: FunctionIdn<'vir, (vir::Snap, vir::ManyTyVal, vir::ManyCSnap, vir::Sel), vir::Snap>,
-    /// `graft_X(s, T.., t, sel)`: `s` with the references at `sel` holding `t`'s
-    /// referents, in which the references at other positions are collapsed.
+    /// `s` with positions in `sel` taken from `t` (other positions collapsed).
     pub graft: FunctionIdn<
         'vir,
         (
@@ -40,20 +38,15 @@ pub struct IndirectPredRef<'vir> {
         ),
         vir::Snap,
     >,
-    /// `shallow_X(s, T..)`: `s` with every reference collapsed, the shallow snapshot.
+    /// `s` with every reference collapsed.
     pub shallow: FunctionIdn<'vir, (vir::Snap, vir::ManyTyVal, vir::ManyCSnap), vir::Snap>,
-    /// For an array, `p_X_elem_ind(i, v, T.., sel)`: the predicates of the
-    /// element `v` at index `i`. The array's predicate holds one per element;
-    /// the index makes them distinct even where elements are equal.
+    /// For arrays, per-element predicate `p_X_elem_ind(i, v, T.., sel)`; `i`
+    /// keeps equal elements distinct.
     pub element: Option<ElementPredIdn<'vir>>,
-    /// Whether the predicate has a body; that of a type parameter, or of a
-    /// type whose predicate is not defined yet (e.g. a slice), is abstract
-    /// and can be neither folded nor unfolded.
+    /// False for abstract predicates (type params, slices, or unimplemented types).
     pub has_body: bool,
-    /// For a type parameter, `copy_ind_X(k, T, lo, hi)`: the predicate of a
-    /// copy of the value `k`, given that the type is `Copy`. A `Copy` type
-    /// contains no mutable references, so its predicate holds no
-    /// permissions, and a copy may hold it as well as the original.
+    /// For type params, `copy_ind_X`: duplicates the predicate when `Copy`
+    /// (no mutable references, hence no permissions).
     pub copy: Option<IndirectCastIdn<'vir>>,
 }
 
@@ -107,7 +100,7 @@ impl<'vir> LifetimePositionBlock<'vir, '_> {
         self.first <= p && p < self.end
     }
 
-    /// The positions of the block, each after the positions enclosing it.
+    /// Positions outermost first.
     pub(crate) fn positions(&self) -> Vec<LifetimePosition> {
         self.graph
             .positions_outermost_first()
@@ -115,8 +108,7 @@ impl<'vir> LifetimePositionBlock<'vir, '_> {
             .collect()
     }
 
-    /// The key of `p`'s predicate: `k` with what the positions of the block
-    /// enclosing `p` read grafted in, as in the body of the merged predicate.
+    /// `k` with the block's enclosing positions of `p` grafted in.
     pub(crate) fn key(&self, p: LifetimePosition) -> vir::ExprSnap<'vir> {
         let ancestors = self
             .graph
@@ -128,8 +120,7 @@ impl<'vir> LifetimePositionBlock<'vir, '_> {
         self.fold(&ancestors)
     }
 
-    /// `k` with the data at the positions of the block enclosing `p` taken
-    /// from `from`, another key of `p`.
+    /// `k` with the block's enclosing positions of `p` taken from `from`.
     pub(crate) fn graft_enclosing(
         &self,
         p: LifetimePosition,
@@ -148,8 +139,7 @@ impl<'vir> LifetimePositionBlock<'vir, '_> {
         snap
     }
 
-    /// `k` with what each of `positions` reads through its key grafted in, in
-    /// turn.
+    /// Extends `k` through `positions` in order.
     pub(crate) fn fold(&self, positions: &[LifetimePosition]) -> vir::ExprSnap<'vir> {
         let mut snap = self.k;
         for &q in positions {
@@ -185,9 +175,8 @@ struct Subquery<'vir> {
 }
 
 impl<'vir> Subquery<'vir> {
-    /// The selector of this subquery at position `p` of the field type `field_ty`, one of
-    /// this subquery's lifetime, where `guard` holds: the whole position for an own
-    /// lifetime, and the selected positions of an own type parameter.
+    /// Selector for `p` in `field_ty` under this subquery (whole position for
+    /// a lifetime, `tail` for a type param).
     fn in_field<E: TaskEncoder>(
         self,
         field_ty: RustTyDecomposition<'vir>,
@@ -198,7 +187,6 @@ impl<'vir> Subquery<'vir> {
         path_selector(field_ty, graph.path(p), self.tail, deps)
     }
 
-    /// `then` where `guard` holds, `otherwise` elsewhere.
     fn if_selected(
         self,
         then: vir::ExprSnap<'vir>,
@@ -215,7 +203,6 @@ type Field<'vir> = (
 );
 
 impl IndirectPredEnc {
-    /// The subqueries of the query `sel` for lifetime and type parameters of `ty`.
     fn subqueries<'vir>(
         ty: RustTy<'vir>,
         sel: vir::ExprSel<'vir>,
@@ -240,9 +227,8 @@ impl IndirectPredEnc {
                         .map(|&q| graph.lifetime(q))
                         .collect::<Vec<_>>();
                     let enclosing = vcx.alloc_slice(&enclosing);
-                    // Each own position is a generic argument of the identity
-                    // decomposition; the query selects it structurally,
-                    // independent of what a type parameter is instantiated with.
+                    // Each own position is a top-level generic arg, selected
+                    // structurally independent of instantiation.
                     let arg = selector.args[graph.path(p)[0]];
                     let guard = arg.selects(sel);
                     let guard = vir::expr! { vcx; (all) || (guard) };
@@ -263,8 +249,7 @@ impl IndirectPredEnc {
         })
     }
 
-    /// The snapshot of the field predicate of `p` for `subquery`: `field_snap`, restricted,
-    /// then extended by `p`'s ancestors in the query; the caller extended it by the others.
+    /// Field snapshot for `p`, restricted and extended by `p`'s ancestors in the query.
     fn position_snap<'vir>(
         subqueries: &[Subquery<'vir>],
         subquery: Subquery<'vir>,
@@ -303,11 +288,9 @@ impl IndirectPredEnc {
         Ok(field_ind.extend_from(snap, key, args.get_ty(), args.get_const(), sel))
     }
 
-    /// `field_snap` restricted to `p`'s ancestors in `field_ty` and, for a type parameter,
-    /// all of `p`'s block, if the container may have extended other positions of
-    /// `field_ty`: the field made shallow, with those positions grafted back in from
-    /// `field_snap`. Which positions of a type parameter enclose the subquery is up to its
-    /// instantiation, so its block keeps what the container's key has there.
+    /// If the container may have extended other positions of `field_ty`, resets
+    /// `field_snap` to shallow and keeps only `p`'s ancestors (plus `p`'s whole
+    /// block for a type param, whose internal enclosure depends on instantiation).
     fn restricted_snap<'vir>(
         subquery: Subquery<'vir>,
         field_ty: RustTyDecomposition<'vir>,
@@ -339,8 +322,7 @@ impl IndirectPredEnc {
         Ok(snap)
     }
 
-    /// `s_field` with the positions of `subquery` in `field_ty` grafted in from `t_field`;
-    /// unchanged where the query does not select them.
+    /// `s_field` with `subquery`'s positions in `field_ty` grafted from `t_field`.
     fn field_graft<'vir>(
         subquery: Subquery<'vir>,
         field_ty: RustTyDecomposition<'vir>,
@@ -369,8 +351,6 @@ impl IndirectPredEnc {
         Ok(snap)
     }
 
-    /// The fields `fields`, given by their types and readers, of `s`, with all
-    /// `subqueries` grafted in from the fields of `t`.
     fn fields_graft<'vir>(
         subqueries: &[Subquery<'vir>],
         fields: &[Field<'vir>],
@@ -390,7 +370,6 @@ impl IndirectPredEnc {
         Ok(field_snaps)
     }
 
-    /// The fields `fields`, given by their types and readers, of `s`, each made shallow.
     fn fields_shallow<'vir>(
         fields: &[Field<'vir>],
         s: vir::ExprSnap<'vir>,
@@ -404,7 +383,6 @@ impl IndirectPredEnc {
         Ok(field_snaps)
     }
 
-    /// `field_snap` of type `field_ty` made shallow.
     fn field_shallow<'vir>(
         field_ty: RustTyDecomposition<'vir>,
         field_snap: vir::ExprSnap<'vir>,
@@ -421,7 +399,6 @@ impl IndirectPredEnc {
         Ok(shallow.call()(field_snap, args.get_ty(), args.get_const()))
     }
 
-    /// The field predicates for `subquery`: one per position of its lifetime in `field_ty`.
     fn field_preds<'vir>(
         subqueries: &[Subquery<'vir>],
         subquery: Subquery<'vir>,
@@ -447,8 +424,7 @@ impl IndirectPredEnc {
         Ok(preds)
     }
 
-    /// `field_snap` extended by `subquery` at each position of its lifetime in `field_ty`;
-    /// the field predicates are on `field_pred`.
+    /// Extends `field_snap` for `subquery` using the predicates held on `field_pred`.
     fn field_extend<'vir>(
         subqueries: &[Subquery<'vir>],
         subquery: Subquery<'vir>,
@@ -478,8 +454,6 @@ impl IndirectPredEnc {
         Ok(snap)
     }
 
-    /// The field predicates of the fields `fields`, given by their types and
-    /// readers, of the snapshot `k` for `subquery`.
     fn fields_preds<'vir>(
         subqueries: &[Subquery<'vir>],
         subquery: Subquery<'vir>,
@@ -497,9 +471,6 @@ impl IndirectPredEnc {
         Ok(preds)
     }
 
-    /// The fields `fields`, given by their types and readers, of `k`, each
-    /// extended by all `subqueries`, whose field predicates are on the fields
-    /// of `k`.
     fn fields_extend<'vir>(
         subqueries: &[Subquery<'vir>],
         fields: &[Field<'vir>],
@@ -521,27 +492,22 @@ impl IndirectPredEnc {
     }
 }
 
-/// The declarations of `graft` and `shallow` of a type.
+/// Declarations of `graft` and `shallow` for a type.
 #[derive(Clone, Copy)]
 pub enum GraftShallowDecls<'vir> {
-    /// Functions with bodies, or, for an array, abstract ones with their
-    /// results given element by element, and a domain with facts about them.
+    /// Functions with bodies (or abstract with element-wise postconditions for arrays).
     Functions(
         vir::Function<'vir>,
         vir::Function<'vir>,
         Option<vir::Domain<'vir>>,
     ),
-    /// At a type parameter, where they are abstract and do not depend on the
-    /// heap: domain functions, with their facts as axioms.
+    /// Heap-independent domain functions and axioms (for type parameters).
     Domain(vir::Domain<'vir>),
 }
 
 impl IndirectPredEnc {
-    /// The domain of `graft` and `shallow` of the type parameter `task_key`.
-    /// Their results are values of the parameter's type, as the snapshots of
-    /// its predicate are, so that they can be cast to the instantiated type.
-    /// Grafting changes only what references hold, not the shallow snapshot,
-    /// as for every type whose `graft` and `shallow` have bodies.
+    /// Domain for a type param's abstract, heap-independent `graft` and `shallow`
+    /// (typed to the param so results can cast back; grafting preserves `shallow`).
     fn param_graft_shallow<'vir>(
         task_key: &RustTy<'vir>,
         graft: FunctionIdn<
@@ -675,7 +641,6 @@ impl TaskEncoder for IndirectPredEnc {
                 (snapshot, params.ty_args(), params.const_args()),
                 snapshot,
             );
-            // Array elements are indexed by `usize` snapshots.
             let usize_ty = RustTyDecomposition::from_prim_ty(vcx.tcx().types.usize).ty;
             let usize_enc = deps.require_dep::<TyPureEnc>(usize_ty)?;
             let usize_snap = usize_enc.snapshot.downcast_ty();
@@ -729,13 +694,11 @@ impl TaskEncoder for IndirectPredEnc {
             let sel_decl = vcx.mk_local_decl("sel", selector.ty);
             let k: vir::ExprSnap<'vir> = vcx.mk_local_ex(k_decl);
             let sel = vcx.mk_local_ex(sel_decl);
-            // The snapshot arguments of `graft` and `shallow`.
             let s_decl = vcx.mk_local_decl("s", snapshot);
             let t_decl = vcx.mk_local_decl("t", snapshot);
             let s: vir::ExprSnap<'vir> = vcx.mk_local_ex(s_decl);
             let t: vir::ExprSnap<'vir> = vcx.mk_local_ex(t_decl);
-            // The postconditions of `extend`, `graft` and `shallow` of an
-            // array, which state their results element by element.
+            // Element-wise postconditions for array extend/graft/shallow.
             let mut array_posts = (Vec::new(), Vec::new(), Vec::new());
             let mut array_axioms = Vec::new();
             let mut element_decl = None;
@@ -776,7 +739,6 @@ impl TaskEncoder for IndirectPredEnc {
                 TySpecifics::EnumLike(data) => {
                     let subqueries = Self::subqueries(task_key, sel, deps)?;
                     let discr = data.data.1.snap_to_discr_snap;
-                    // The variants with lifetime positions.
                     let mut variants = Vec::new();
                     for variant in &data.variants {
                         let fields = variant
@@ -798,8 +760,6 @@ impl TaskEncoder for IndirectPredEnc {
                             variants.push((variant.data.1.discr, fields, cons));
                         }
                     }
-                    // The field predicates of each variant are guarded by its
-                    // discriminant.
                     let mut conjuncts = Vec::new();
                     for &subquery in &subqueries {
                         let mut preds = Vec::new();
@@ -829,8 +789,7 @@ impl TaskEncoder for IndirectPredEnc {
                             (in_variant) ? (extended) : (extend_body)
                         };
                     }
-                    // Plug only if both snapshots have the variant; `s` must not change
-                    // otherwise.
+                    // Only graft matching variants; leave `s` unchanged otherwise.
                     let mut graft_body = s;
                     for (variant_discr, fields, cons) in variants.iter().rev() {
                         let field_snaps = Self::fields_graft(&subqueries, fields, s, t, deps)?;
@@ -884,11 +843,9 @@ impl TaskEncoder for IndirectPredEnc {
                     let mut conjuncts = Vec::new();
                     for &subquery in &subqueries {
                         let mut preds = Vec::new();
-                        // The own lifetime of the reference gives access to the referent.
                         if matches!(subquery.lifetime, GeneralizedLifetime::Region(_)) {
                             preds.push(referent_pred);
                         }
-                        // The referent's positions are passed on like a field's.
                         preds.extend(Self::field_preds(
                             &subqueries,
                             subquery,
@@ -902,8 +859,6 @@ impl TaskEncoder for IndirectPredEnc {
                             conjuncts.push(vir::expr! { vcx; (guard) ==> (preds) });
                         }
                     }
-                    // The value is read from the heap if the query contains 'a and stored
-                    // otherwise, then extended at the referent's positions.
                     let mut value = referent_snap;
                     for &subquery in &subqueries {
                         value = Self::field_extend(
@@ -918,10 +873,8 @@ impl TaskEncoder for IndirectPredEnc {
                     let metadata = pure_data.metadata_access.call()(k.downcast_ty());
                     let extend_body =
                         pure_data.prim_to_snap.call()(addr, metadata, value.downcast_ty());
-                    // The referent's positions in the query are grafted in like a
-                    // field's: into `t`'s referent made shallow if 'a is in the
-                    // query, into `s`'s otherwise. A position behind 'a that is not
-                    // in the query is thus collapsed, even if `t` extended it.
+                    // Start from shallow `t` when `'a` is selected so non-selected positions
+                    // behind `'a` collapse even if `t` had extended them.
                     let s_addr = pure_data.deref_access.call()(s.downcast_ty());
                     let s_metadata = pure_data.metadata_access.call()(s.downcast_ty());
                     let s_value: vir::ExprSnap<'vir> =
@@ -953,11 +906,8 @@ impl TaskEncoder for IndirectPredEnc {
                         Some(shallow_body.upcast_ty()),
                     )
                 }
-                // An array is like a struct with one field per element, all of
-                // the element type, which has all of the array's positions.
-                // Its length is a parameter, so its predicate holds those of the
-                // elements by a quantifier, and `extend`, `graft` and `shallow`
-                // are abstract, with their results given element by element.
+                // Arrays quantify over elements by index; extend/graft/shallow are abstract
+                // with element-wise postconditions.
                 TySpecifics::ArrayLike(data) if !data.slice => {
                     let element = element.unwrap();
                     let index_access = data.data.1.index_access;
@@ -992,7 +942,6 @@ impl TaskEncoder for IndirectPredEnc {
                         )
                     };
 
-                    // The element predicate.
                     let v_decl = vcx.mk_local_decl("v", vir::TYPE_PSNAP);
                     let v: vir::ExprSnap<'vir> = vcx.mk_local_ex(v_decl).upcast_ty();
                     let mut conjuncts = Vec::new();
@@ -1031,7 +980,6 @@ impl TaskEncoder for IndirectPredEnc {
                             deps,
                         )?;
                     }
-                    // What `extend` reads at element `i`, through its predicate.
                     let array_pred =
                         predicate(k, params.ty_exprs(), params.const_exprs(), sel)(None);
                     let element_pred = element(
@@ -1062,10 +1010,8 @@ impl TaskEncoder for IndirectPredEnc {
                     array_posts
                         .2
                         .push(forall(result_i, vcx.mk_eq_expr(result_i, collapsed)));
-                    // Making an array shallow makes each element shallow, so
-                    // it commutes with replacing an element. The arrays are
-                    // equal because they have equal elements, which the
-                    // postcondition gives only element by element.
+                    // Commutes `shallow` with element updates so array equality follows
+                    // directly rather than only element by element.
                     let update = data.data.1.update;
                     let a_decl = vcx.mk_local_decl("a", snapshot);
                     let a: vir::ExprSnap<'vir> = vcx.mk_local_ex(a_decl);
@@ -1087,13 +1033,11 @@ impl TaskEncoder for IndirectPredEnc {
                     ));
                     (Some(body), None, None, None)
                 }
-                // A shared reference or raw pointer has no lifetime positions.
+                // Types without lifetime positions get trivial `true` bodies so they can
+                // be folded anywhere.
                 TySpecifics::ImmRef(_) | TySpecifics::Raw(_) => {
                     (Some(vcx.mk_bool::<true>()), Some(k), Some(s), Some(s))
                 }
-                // Neither does any other type without lifetime or type
-                // parameters, e.g. a primitive type. Its predicate holds
-                // nothing, so that it can be folded wherever it is required.
                 _ if positionless => (Some(vcx.mk_bool::<true>()), Some(k), Some(s), Some(s)),
                 // TODO: the remaining types.
                 _ => (None, None, None, None),
@@ -1148,13 +1092,9 @@ impl TaskEncoder for IndirectPredEnc {
                     )) in (extend_body)
                 }
             });
-            // At a type parameter, `extend`, `graft` and `shallow` are abstract. What
-            // `extend` reads differs from its key only at the extended positions, so
-            // grafting it back in gives it again, and making it shallow gives the
-            // shallow key; field
-            // snapshots of types containing the parameter have these forms. Their
-            // results are values of the parameter's type, as the snapshots of its
-            // predicate are, so that they can be cast to the instantiated type.
+            // Type params keep extend/graft/shallow abstract; these postconditions
+            // type the result as the param and record the round-trip facts needed when
+            // casting or inspecting enclosing field snapshots.
             let param_typ = if ty.specifics.is_param() {
                 let typ = deps.require_dep::<ParamTypEnc>(())?.typ;
                 let result = vcx.mk_result(vir::TYPE_PSNAP);
