@@ -2,21 +2,16 @@ use prusti_rustc_interface::index::Idx;
 use task_encoder::{EncodeFullError, EncodeFullResult, TaskEncoder, TaskEncoderDependencies};
 use vir::{CastType, MethodIdn};
 
-use crate::encoders::{
-    Pure,
-    ty::{
-        RustTyDecomposition,
-        indirect_pred::{IndirectPredEnc, LifetimePositionBlock},
-        lifted::ty_constructor::TyConstructorEnc,
-        pure::TyPureEnc,
-    },
+use crate::encoders::ty::{
+    RustTyDecomposition,
+    indirect_pred::{IndirectPredEnc, LifetimePositionBlock},
+    pure::TyPureEnc,
 };
 
 use super::{
     GArgsTyEnc, GenericParamsEnc,
-    casters::CastersEnc,
     lifetime_position::{LifetimePosition, LifetimePositionEnc},
-    selector::{SelectorEnc, path_selector},
+    selector::path_selector,
 };
 
 /// Trusted methods that merge the indirect predicates of the lifetime
@@ -30,13 +25,10 @@ use super::{
 /// predicate is merged from nothing. Both methods state that extending
 /// through the merged predicate reads what extending through each position's
 /// predicate on its key reads, grafted together.
-///
-/// A block at a non-empty path is merged into the instantiated type's own
-/// predicate, selecting the type argument at the path: the callee sees the
-/// outer type. A block at the empty path, all positions of the type, is
-/// merged into the predicate of a type parameter instantiated with the type,
-/// on the generic snapshot: the callee sees only the parameter. If the type
-/// is itself a type parameter, the two are the same predicate.
+/// The merged predicate is always the instantiated type's own, selecting the
+/// type argument at the path, or all positions at the empty path. A callee
+/// that sees only a type parameter takes that predicate cast to the
+/// parameter's (see `IndirectCastersEnc`).
 pub struct MergeSplitEnc;
 
 #[derive(Debug, Clone, Copy)]
@@ -78,8 +70,6 @@ impl TaskEncoder for MergeSplitEnc {
             return Err(EncodeFullError::EncodingError(ConstParamInBlock, None));
         }
         let graph = deps.require_dep::<LifetimePositionEnc>(ty)?;
-        // A type parameter's own predicate is already the parameter's.
-        let to_param = path.is_empty() && !ty.ty.specifics.is_param();
         // The positions at a path are consecutive.
         let in_block = graph
             .positions()
@@ -91,38 +81,21 @@ impl TaskEncoder for MergeSplitEnc {
         };
         // The selector of the merged predicate: all positions of the type
         // argument at the path.
-        let merged_sel = if to_param {
-            (deps
-                .require_ref::<SelectorEnc>(RustTyDecomposition::param())?
-                .all)()
-        } else {
-            path_selector(ty, path, None, deps)?
-        };
+        let merged_sel = path_selector(ty, path, None, deps)?;
         let snapshot = deps.require_ref::<TyPureEnc>(ty.ty)?.snapshot;
         let ind = deps.require_ref::<IndirectPredEnc>(ty.ty)?;
         let params = deps.require_dep::<GenericParamsEnc>(ty.args.context())?;
         let args = deps.require_dep::<GArgsTyEnc>(ty.args)?;
-        let param_target = if to_param {
-            let param = RustTyDecomposition::param();
-            Some((
-                deps.require_ref::<IndirectPredEnc>(param)?,
-                deps.require_ref::<CastersEnc<Pure>>((param, ty.ty))?,
-                deps.require_ref::<TyConstructorEnc>(ty.ty)?,
-            ))
-        } else {
-            None
-        };
         vir::with_vcx(|vcx| {
             let name = ty.instantiated_name();
             let path_name = path.iter().map(|arg| format!("_{arg}")).collect::<String>();
-            let kind = if to_param { "param_ind" } else { "ind" };
             let arg_tys = (snapshot, params.ty_args(), params.const_args());
             let merge = MethodIdn::new(
-                vir::vir_format_identifier!(vcx, "merge_{kind}_{name}{path_name}"),
+                vir::vir_format_identifier!(vcx, "merge_ind_{name}{path_name}"),
                 arg_tys,
             );
             let split = MethodIdn::new(
-                vir::vir_format_identifier!(vcx, "split_{kind}_{name}{path_name}"),
+                vir::vir_format_identifier!(vcx, "split_ind_{name}{path_name}"),
                 arg_tys,
             );
             deps.emit_output_ref(*task_key, MergeSplit { merge, split })?;
@@ -171,33 +144,8 @@ impl TaskEncoder for MergeSplitEnc {
                 .map(|&p| block.predicate(block.key(p), graph.selector(p)))
                 .collect::<Vec<_>>();
             let grafted = block.fold(&positions);
-            let (merged, extended, grafted) = match param_target {
-                None => (
-                    block.predicate(block.k, merged_sel),
-                    ind.extend.call()(block.k, block.tys, block.consts, merged_sel),
-                    grafted,
-                ),
-                Some((param_ind, casters, ty_constructor)) => {
-                    let generic = |e: vir::ExprSnap<'vir>| -> vir::ExprSnap<'vir> {
-                        casters.make_generic.call()(e.downcast_ty(), block.tys, block.consts)
-                            .upcast_ty()
-                    };
-                    let param_ty = (ty_constructor.ty_constructor)(block.tys, block.consts);
-                    let no_consts: &[vir::ExprCSnap<'vir>] = &[];
-                    let generic_k = generic(block.k);
-                    let merged = vir::expr! { vcx;
-                        acc([param_ind.predicate](
-                            generic_k,
-                            [..[&[param_ty]]],
-                            [..[no_consts]],
-                            merged_sel
-                        ))
-                    };
-                    let extended =
-                        param_ind.extend.call()(generic_k, &[param_ty], no_consts, merged_sel);
-                    (merged, extended, generic(grafted))
-                }
-            };
+            let merged = block.predicate(block.k, merged_sel);
+            let extended = ind.extend.call()(block.k, block.tys, block.consts, merged_sel);
             let decls = (k_decl, params.ty_decls(), params.const_decls());
             let merge_post =
                 conjunction(&[merged, vcx.mk_eq_expr(extended, vcx.mk_old_expr(grafted))]);
