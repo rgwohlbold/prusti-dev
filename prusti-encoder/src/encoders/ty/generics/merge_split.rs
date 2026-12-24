@@ -1,16 +1,15 @@
-use prusti_rustc_interface::index::Idx;
 use task_encoder::{EncodeFullResult, TaskEncoder, TaskEncoderDependencies};
 use vir::{CastType, MethodIdn};
 
 use crate::encoders::ty::{
     RustTyDecomposition,
-    indirect_pred::{IndirectPredEnc, LifetimePositionBlock},
+    indirect_pred::{IndirectPredEnc, IndirectPredRef},
     pure::TyPureEnc,
 };
 
 use super::{
     GArgsTyEnc, GenericParamsEnc,
-    lifetime_position::{LifetimePosition, LifetimePositionEnc},
+    lifetime_position::{EnclosureGraph, LifetimePosition, LifetimePositionEnc},
     selector::path_selector,
 };
 
@@ -49,15 +48,6 @@ impl TaskEncoder for MergeSplitEnc {
     ) -> EncodeFullResult<'vir, Self> {
         let (ty, path) = *task_key;
         let graph = deps.require_dep::<LifetimePositionEnc>(ty)?;
-        // The positions at a path are consecutive.
-        let in_block = graph
-            .positions()
-            .filter(|&p| graph.path(p).starts_with(path))
-            .collect::<Vec<_>>();
-        let (first, end) = match (in_block.first(), in_block.last()) {
-            (Some(&first), Some(&last)) => (first, LifetimePosition::new(last.index() + 1)),
-            _ => (LifetimePosition::new(0), LifetimePosition::new(0)),
-        };
         let merged_sel = path_selector(ty, path, None, deps)?;
         let snapshot = deps.require_ref::<TyPureEnc>(ty.ty)?.snapshot;
         let ind = deps.require_ref::<IndirectPredEnc>(ty.ty)?;
@@ -104,25 +94,35 @@ impl TaskEncoder for MergeSplitEnc {
                     .rev()
                     .fold(e, |e, &(decl, ty_arg)| vcx.mk_let_expr(decl, ty_arg, e))
             };
-            let block = LifetimePositionBlock {
-                graph: &graph,
-                first,
-                end,
-                ind,
-                tys: vcx.alloc_slice(&tys),
-                consts: args.get_const(),
-                k: vcx.mk_local_ex(k_decl),
+            let tys = vcx.alloc_slice(&tys);
+            let consts = args.get_const();
+            let k = vcx.mk_local_ex(k_decl);
+            let pred = ind.predicate;
+            let acc = |key: vir::ExprSnap<'vir>, sel: vir::ExprSel<'vir>| {
+                vir::expr! { vcx; acc([pred](key, [..[tys]], [..[consts]], sel)) }
             };
-            let positions = block.positions();
             // Outermost first, so that each key's extensions are framed by the
             // predicates before it.
+            let positions = graph
+                .positions_outermost_first()
+                .filter(|&p| graph.path(p).starts_with(path))
+                .collect::<Vec<_>>();
             let preds = positions
                 .iter()
-                .map(|&p| block.predicate(block.key(p), graph.selector(p)))
+                .map(|&p| {
+                    let ancestors = graph
+                        .ancestors(p)
+                        .iter()
+                        .copied()
+                        .filter(|&a| graph.path(a).starts_with(path))
+                        .collect::<Vec<_>>();
+                    let key = extend_in_path(&graph, path, ind, tys, consts, k, &ancestors);
+                    acc(key, graph.selector(p))
+                })
                 .collect::<Vec<_>>();
-            let grafted = block.fold(&positions);
-            let merged = block.predicate(block.k, merged_sel);
-            let extended = ind.extend.call()(block.k, block.tys, block.consts, merged_sel);
+            let grafted = extend_in_path(&graph, path, ind, tys, consts, k, &positions);
+            let merged = acc(k, merged_sel);
+            let extended = ind.extend.call()(k, tys, consts, merged_sel);
             let decls = (k_decl, params.ty_decls(), params.const_decls());
             let merge_post =
                 conjunction(&[merged, vcx.mk_eq_expr(extended, vcx.mk_old_expr(grafted))]);
@@ -155,6 +155,31 @@ impl TaskEncoder for MergeSplitEnc {
             }
         }
     }
+}
+
+/// Extends `k` through `positions` in order, computing each key from its
+/// enclosing positions under `path` (enclosers outside `path` are already in `k`).
+fn extend_in_path<'vir>(
+    graph: &EnclosureGraph<'vir>,
+    path: &[usize],
+    ind: IndirectPredRef<'vir>,
+    tys: &'vir [vir::ExprTyVal<'vir>],
+    consts: &'vir [vir::ExprCSnap<'vir>],
+    k: vir::ExprSnap<'vir>,
+    positions: &[LifetimePosition],
+) -> vir::ExprSnap<'vir> {
+    let mut snap = k;
+    for &q in positions {
+        let ancestors = graph
+            .ancestors(q)
+            .iter()
+            .copied()
+            .filter(|&a| graph.path(a).starts_with(path))
+            .collect::<Vec<_>>();
+        let key = extend_in_path(graph, path, ind, tys, consts, k, &ancestors);
+        snap = ind.extend_from(snap, key, tys, consts, graph.selector(q));
+    }
+    snap
 }
 
 /// Left-associative `&&` so Viper prints a flat conjunction in framing order.
