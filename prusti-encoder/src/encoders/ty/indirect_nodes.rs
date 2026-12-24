@@ -1,5 +1,4 @@
 use pcg::borrow_pcg::{GeneralizedLifetime as PcgLifetime, region_projection::PcgRegion};
-use prusti_rustc_interface::index::Idx;
 use task_encoder::{EncodeFullError, TaskEncoder, TaskEncoderDependencies};
 use vir::CastType;
 
@@ -14,7 +13,7 @@ use super::{
         },
         selector::SelectorEnc,
     },
-    indirect_pred::{IndirectPredEnc, IndirectPredRef, LifetimePositionBlock},
+    indirect_pred::{IndirectPredEnc, IndirectPredRef},
 };
 
 /// The predicates of the nodes on places of a type: one `p_T_ind` per
@@ -44,16 +43,26 @@ impl<'vir> NodePredicates<'vir> {
         })
     }
 
-    fn block(&self, snap: vir::ExprSnap<'vir>) -> LifetimePositionBlock<'vir, '_> {
-        LifetimePositionBlock {
-            graph: &self.graph,
-            first: LifetimePosition::new(0),
-            end: LifetimePosition::new(self.graph.positions().count()),
-            ind: self.ind,
-            tys: self.tys,
-            consts: self.consts,
-            k: snap,
+    fn acc(&self, key: vir::ExprSnap<'vir>, sel: vir::ExprSel<'vir>) -> vir::ExprBool<'vir> {
+        let pred = self.ind.predicate;
+        let (tys, consts) = (self.tys, self.consts);
+        vir::expr! { acc([pred](key, [..[tys]], [..[consts]], sel)) }
+    }
+
+    /// Extends `base` through `positions` in order.
+    fn fold(
+        &self,
+        base: vir::ExprSnap<'vir>,
+        positions: &[LifetimePosition],
+    ) -> vir::ExprSnap<'vir> {
+        let mut snap = base;
+        for &q in positions {
+            let sel = self.graph.selector(q);
+            snap = self
+                .ind
+                .extend_from(snap, self.key(q, base), self.tys, self.consts, sel);
         }
+        snap
     }
 
     /// Predicates for `lifetime`'s positions on `snap`, outermost first;
@@ -64,25 +73,23 @@ impl<'vir> NodePredicates<'vir> {
         snap: vir::ExprSnap<'vir>,
         mut in_state: impl FnMut(bool, vir::ExprSnap<'vir>) -> vir::ExprSnap<'vir>,
     ) -> Vec<vir::ExprBool<'vir>> {
-        let block = self.block(snap);
-        block
-            .positions()
+        self.positions_of(lifetime)
             .into_iter()
-            .filter(|&p| is_position_of(self.graph.lifetime(p), lifetime))
             .map(|p| {
                 let enclosed = !self.enclosing(p).is_empty();
-                block.predicate(in_state(enclosed, block.key(p)), self.graph.selector(p))
+                self.acc(
+                    in_state(enclosed, self.key(p, snap)),
+                    self.graph.selector(p),
+                )
             })
             .collect()
     }
 
     /// Predicates for all positions on `snap`, outermost first.
     pub fn all(&self, snap: vir::ExprSnap<'vir>) -> Vec<vir::ExprBool<'vir>> {
-        let block = self.block(snap);
-        block
-            .positions()
+        self.positions()
             .into_iter()
-            .map(|p| block.predicate(block.key(p), self.graph.selector(p)))
+            .map(|p| self.acc(self.key(p, snap), self.graph.selector(p)))
             .collect()
     }
 
@@ -96,12 +103,19 @@ impl<'vir> NodePredicates<'vir> {
         if self.graph.is_empty() {
             return Ok(Vec::new());
         }
-        let block = self.block(snap);
         if let Some(copy) = self.ind.copy {
-            return Ok(block
+            return Ok(self
                 .positions()
                 .into_iter()
-                .map(|p| copy(block.key(p), self.tys, self.consts, self.graph.selector(p)).alloc())
+                .map(|p| {
+                    copy(
+                        self.key(p, snap),
+                        self.tys,
+                        self.consts,
+                        self.graph.selector(p),
+                    )
+                    .alloc()
+                })
                 .collect());
         }
         let param = RustTyDecomposition::param();
@@ -121,11 +135,10 @@ impl<'vir> NodePredicates<'vir> {
         let ty = deps.require_dep::<TyExprEnc>(self.ty)?;
         Ok(vir::with_vcx(|vcx| {
             let ty = vcx.alloc_slice(&[ty]);
-            block
-                .positions()
+            self.positions()
                 .into_iter()
                 .flat_map(|p| {
-                    let key = block.key(p);
+                    let key = self.key(p, snap);
                     let sel = self.graph.selector(p);
                     let generic_sel = vir::expr! { vcx; [sel_casts.make_generic](sel) };
                     [
@@ -161,7 +174,7 @@ impl<'vir> NodePredicates<'vir> {
     }
 
     pub fn key(&self, p: LifetimePosition, snap: vir::ExprSnap<'vir>) -> vir::ExprSnap<'vir> {
-        self.block(snap).key(p)
+        self.fold(snap, self.graph.ancestors(p))
     }
 
     /// Key for positions enclosed by exactly `enclosing` (e.g. a `&mut`
@@ -171,17 +184,21 @@ impl<'vir> NodePredicates<'vir> {
         enclosing: &[LifetimePosition],
         snap: vir::ExprSnap<'vir>,
     ) -> vir::ExprSnap<'vir> {
-        self.block(snap).fold(enclosing)
+        self.fold(snap, enclosing)
     }
 
     /// Key of `p` on `snap` with enclosing positions grafted from `from`.
     pub fn graft_enclosing(
         &self,
         p: LifetimePosition,
-        snap: vir::ExprSnap<'vir>,
+        mut snap: vir::ExprSnap<'vir>,
         from: vir::ExprSnap<'vir>,
     ) -> vir::ExprSnap<'vir> {
-        self.block(snap).graft_enclosing(p, from)
+        for &q in self.graph.ancestors(p) {
+            let sel = self.graph.selector(q);
+            snap = self.ind.graft.call()(snap, self.tys, self.consts, from, sel);
+        }
+        snap
     }
 
     /// Whether the predicates have a body (see `IndirectPredRef::has_body`).
@@ -254,8 +271,7 @@ impl<'vir> NodePredicates<'vir> {
     }
 
     pub fn deep_snap(&self, snap: vir::ExprSnap<'vir>) -> vir::ExprSnap<'vir> {
-        let block = self.block(snap);
-        block.fold(&block.positions())
+        self.fold(snap, &self.positions())
     }
 
     /// Extends `snap` through `positions` and their enclosing positions.
@@ -264,8 +280,7 @@ impl<'vir> NodePredicates<'vir> {
         snap: vir::ExprSnap<'vir>,
         positions: &[LifetimePosition],
     ) -> vir::ExprSnap<'vir> {
-        let block = self.block(snap);
-        let included = block
+        let included = self
             .positions()
             .into_iter()
             .filter(|p| {
@@ -274,7 +289,7 @@ impl<'vir> NodePredicates<'vir> {
                     .any(|q| q == p || self.graph.ancestors(*q).contains(p))
             })
             .collect::<Vec<_>>();
-        block.fold(&included)
+        self.fold(snap, &included)
     }
 
     pub fn deep_snap_except(
@@ -282,13 +297,12 @@ impl<'vir> NodePredicates<'vir> {
         snap: vir::ExprSnap<'vir>,
         excluded: &[LifetimePosition],
     ) -> vir::ExprSnap<'vir> {
-        let block = self.block(snap);
-        let positions = block
+        let positions = self
             .positions()
             .into_iter()
             .filter(|p| !excluded.contains(p))
             .collect::<Vec<_>>();
-        block.fold(&positions)
+        self.fold(snap, &positions)
     }
 }
 
