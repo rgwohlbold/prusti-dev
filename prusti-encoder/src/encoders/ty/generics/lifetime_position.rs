@@ -5,7 +5,7 @@ use prusti_rustc_interface::{
 use task_encoder::{EncodeFullError, EncodeFullResult, TaskEncoder, TaskEncoderDependencies};
 
 use crate::encoders::ty::{
-    RustParamData, RustTyDecomposition, TySpecifics, generics::selector::path_selector,
+    RustParamData, RustTyDecomposition, TySpecifics, generics::lifetime_selector::path_selector,
 };
 
 /// Encodes the lifetime positions of a type and which of them enclose which.

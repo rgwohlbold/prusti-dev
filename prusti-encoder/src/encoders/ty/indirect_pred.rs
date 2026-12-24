@@ -12,7 +12,7 @@ use super::{
         lifetime_position::{
             EnclosureGraph, GeneralizedLifetime, LifetimePosition, LifetimePositionEnc,
         },
-        selector::{SelectorArg, SelectorEnc, path_selector},
+        lifetime_selector::{LifetimeSelectorEnc, ParamSelector, path_selector},
         r#trait::TraitEnc,
     },
     impure::TyImpureEnc,
@@ -130,9 +130,9 @@ impl IndirectPredEnc {
         deps: &mut TaskEncoderDependencies<'vir, Self>,
     ) -> Result<Vec<Subquery<'vir>>, EncodeFullError<'vir, Self>> {
         let graph = deps.require_dep::<LifetimePositionEnc>(RustTyDecomposition::identity(ty))?;
-        let selector = deps.require_ref::<SelectorEnc>(ty)?;
+        let selector = deps.require_ref::<LifetimeSelectorEnc>(ty)?;
         let param_all = deps
-            .require_ref::<SelectorEnc>(RustTyDecomposition::param())?
+            .require_ref::<LifetimeSelectorEnc>(RustTyDecomposition::param())?
             .all;
         vir::with_vcx(|vcx| {
             let all = vcx.mk_eq_expr(sel, (selector.all)());
@@ -150,14 +150,15 @@ impl IndirectPredEnc {
                     let enclosing = vcx.alloc_slice(&enclosing);
                     // Each own position is a top-level generic arg, selected
                     // structurally independent of instantiation.
-                    let arg = selector.args[graph.path(p)[0]];
-                    let guard = arg.selects(sel);
+                    let param_sel = selector.param_selectors[graph.path(p)[0]]
+                        .expect("a position is a lifetime or type parameter");
+                    let guard = param_sel.selects(sel);
                     let guard = vir::expr! { vcx; (all) || (guard) };
-                    let tail = match arg {
-                        SelectorArg::Type { index, .. } => {
-                            Some(vcx.mk_ternary_expr(all, param_all(), index.call()(sel)))
+                    let tail = match param_sel {
+                        ParamSelector::Type { accessor, .. } => {
+                            Some(vcx.mk_ternary_expr(all, param_all(), accessor.call()(sel)))
                         }
-                        _ => None,
+                        ParamSelector::Lifetime(_) => None,
                     };
                     Subquery {
                         lifetime,
@@ -447,7 +448,7 @@ impl IndirectPredEnc {
     ) -> Result<GraftShallowDecls<'vir>, EncodeFullError<'vir, Self>> {
         let params = deps.require_dep::<GenericParamsEnc>(task_key.params)?;
         let snapshot = deps.require_dep::<TyPureEnc>(*task_key)?.data.snapshot;
-        let selector = deps.require_ref::<SelectorEnc>(*task_key)?;
+        let selector = deps.require_ref::<LifetimeSelectorEnc>(*task_key)?;
         let typ = deps.require_dep::<ParamTypEnc>(())?.typ;
         vir::with_vcx(|vcx| {
             let s_decl = vcx.mk_local_decl("s", snapshot);
@@ -533,7 +534,7 @@ impl TaskEncoder for IndirectPredEnc {
     ) -> EncodeFullResult<'vir, Self> {
         let pure = deps.require_dep::<TyPureEnc>(*task_key)?;
         let params = deps.require_dep::<GenericParamsEnc>(task_key.params)?;
-        let selector = deps.require_ref::<SelectorEnc>(*task_key)?;
+        let selector = deps.require_ref::<LifetimeSelectorEnc>(*task_key)?;
         let ty = task_key.zip(pure);
         vir::with_vcx(|vcx| {
             let snapshot = pure.data.snapshot;

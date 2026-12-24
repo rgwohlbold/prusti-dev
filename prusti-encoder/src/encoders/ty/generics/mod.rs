@@ -8,7 +8,7 @@ pub mod r#trait;
 pub mod builtin_impls;
 // Not used until the body encoding switches to the indirect predicates.
 #[allow(dead_code)]
-pub mod selector;
+pub mod lifetime_selector;
 // Not used until the body encoding switches to the indirect predicates.
 #[allow(dead_code)]
 pub mod lifetime_position;

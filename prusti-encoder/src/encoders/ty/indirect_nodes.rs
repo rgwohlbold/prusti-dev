@@ -11,7 +11,7 @@ use super::{
         lifetime_position::{
             EnclosureGraph, GeneralizedLifetime, LifetimePosition, LifetimePositionEnc,
         },
-        selector::SelectorEnc,
+        lifetime_selector::LifetimeSelectorEnc,
     },
     indirect_pred::{IndirectPredEnc, IndirectPredRef},
 };
@@ -129,7 +129,7 @@ impl<'vir> NodePredicates<'vir> {
         }))?;
         let casters = deps.require_ref::<IndirectCastersEnc>((param, self.ty.ty))?;
         let sel_casts = deps
-            .require_ref::<SelectorEnc>(self.ty.ty)?
+            .require_ref::<LifetimeSelectorEnc>(self.ty.ty)?
             .casts
             .expect("a concrete type's selector has casts");
         let ty = deps.require_dep::<TyExprEnc>(self.ty)?;

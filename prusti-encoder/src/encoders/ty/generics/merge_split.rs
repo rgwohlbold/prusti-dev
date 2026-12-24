@@ -10,7 +10,7 @@ use crate::encoders::ty::{
 use super::{
     GArgsTyEnc, GenericParamsEnc,
     lifetime_position::{EnclosureGraph, LifetimePosition, LifetimePositionEnc},
-    selector::path_selector,
+    lifetime_selector::path_selector,
 };
 
 /// Trusted methods converting between the per-position indirect predicates
