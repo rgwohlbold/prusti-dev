@@ -9,37 +9,40 @@ use crate::encoders::ty::{RustTy, RustTyDecomposition};
 /// Type-parameter payloads use the shared open ADT `p_Param_lft_index` so `X`
 /// doesn't depend on instantiation types. For type params, the ADT is
 /// `p_Param_lft_index` itself.
-pub struct SelectorEnc;
+pub struct LifetimeSelectorEnc;
 
 #[derive(Debug, Clone, Copy)]
-pub struct Selector<'vir> {
+pub struct LifetimeSelector<'vir> {
     pub ty: vir::TypeSel<'vir>,
     pub all: FunctionIdn<'vir, (), vir::Sel>,
-    /// Selectors for the identity decomposition's generic args, by index.
-    pub args: &'vir [SelectorArg<'vir>],
-    /// Casts to/from `p_Param_lft_index` (`None` at a type parameter).
-    pub casts: Option<SelectorCasts<'vir>>,
+    /// Selector constructor for each generic parameter of `X` (at its generic
+    /// parameter index); `None` for const parameters.
+    pub param_selectors: &'vir [Option<ParamSelector<'vir>>],
+    /// Converts between this concrete type's `p_X_lft_index` and the shared
+    /// `p_Param_lft_index` used by type parameters; `None` for type parameters.
+    pub casts: Option<LifetimeSelectorCasts<'vir>>,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum SelectorArg<'vir> {
+pub enum ParamSelector<'vir> {
+    /// `p_X_lft_i()` -- selects a lifetime parameter directly.
     Lifetime(FunctionIdn<'vir, (), vir::Sel>),
-    /// `p_X_ty_j(s)`, with field destructor `index` and constructor `name` (for discriminators).
+    /// `p_X_ty_j(s)` -- selects lifetime(s) inside a type parameter, with
+    /// `accessor` projecting out the inner `p_Param_lft_index`.
     Type {
         constructor: FunctionIdn<'vir, vir::Sel, vir::Sel>,
-        index: vir::AdtDestructor<'vir, vir::Sel, vir::Sel>,
-        name: &'vir str,
+        accessor: vir::AdtDestructor<'vir, vir::Sel, vir::Sel>,
     },
-    Const,
 }
 
-impl<'vir> SelectorArg<'vir> {
+impl<'vir> ParamSelector<'vir> {
     /// Predicate testing whether `sel` picks this argument's positions.
     pub fn selects(self, sel: vir::ExprSel<'vir>) -> vir::ExprBool<'vir> {
         vir::with_vcx(|vcx| match self {
-            SelectorArg::Lifetime(lifetime) => vcx.mk_eq_expr(sel, lifetime()),
-            SelectorArg::Type { name, .. } => vcx.mk_adt_discriminator_expr(sel, name),
-            SelectorArg::Const => unreachable!("a const argument has no positions"),
+            ParamSelector::Lifetime(lifetime) => vcx.mk_eq_expr(sel, lifetime()),
+            ParamSelector::Type { constructor, .. } => {
+                vcx.mk_adt_discriminator_expr(sel, constructor.name().to_str())
+            }
         })
     }
 }
@@ -47,23 +50,23 @@ impl<'vir> SelectorArg<'vir> {
 /// Casts between selectors of `X` and `p_Param_lft_index` (inverses on valid
 /// selectors of `X` and `p_Param_all()`).
 #[derive(Debug, Clone, Copy)]
-pub struct SelectorCasts<'vir> {
+pub struct LifetimeSelectorCasts<'vir> {
     pub make_generic: FunctionIdn<'vir, vir::Sel, vir::Sel>,
     pub make_concrete: FunctionIdn<'vir, vir::Sel, vir::Sel>,
     /// `p_Param_X(s)`, wrapping a selector of `X` into `p_Param_lft_index`.
     wrap: FunctionIdn<'vir, vir::Sel, vir::Sel>,
 }
 
-impl<'vir> task_encoder::OutputRefAny for Selector<'vir> {}
+impl<'vir> task_encoder::OutputRefAny for LifetimeSelector<'vir> {}
 
 #[derive(Debug, Clone)]
-pub struct SelectorDecls<'vir> {
+pub struct LifetimeSelectorDecls<'vir> {
     adt: vir::Adt<'vir>,
     wrap: vir::AdtConstructor<'vir>,
     casts: [vir::Function<'vir>; 2],
 }
 
-impl SelectorEnc {
+impl LifetimeSelectorEnc {
     const PARAM_NAME: &str = "Param";
     const UNKNOWN_NAME: &str = "p_Param_Unknown";
     const UNKNOWN_ID: &str = "p_Param_Unknown_id";
@@ -82,13 +85,13 @@ impl SelectorEnc {
     }
 }
 
-impl TaskEncoder for SelectorEnc {
-    task_encoder::encoder_cache!(SelectorEnc);
-    const ENCODER_NAME: &'static str = "selector encoder";
+impl TaskEncoder for LifetimeSelectorEnc {
+    task_encoder::encoder_cache!(LifetimeSelectorEnc);
+    const ENCODER_NAME: &'static str = "lifetime selector encoder";
 
     type TaskDescription<'vir> = RustTy<'vir>;
-    type OutputRef<'vir> = Selector<'vir>;
-    type OutputFullLocal<'vir> = Option<SelectorDecls<'vir>>;
+    type OutputRef<'vir> = LifetimeSelector<'vir>;
+    type OutputFullLocal<'vir> = Option<LifetimeSelectorDecls<'vir>>;
 
     fn task_to_key<'vir>(task: &Self::TaskDescription<'vir>) -> Self::TaskKey<'vir> {
         *task
@@ -109,10 +112,10 @@ impl TaskEncoder for SelectorEnc {
             if task_key.specifics.is_param() {
                 deps.emit_output_ref(
                     *task_key,
-                    Selector {
+                    LifetimeSelector {
                         ty: param_ty,
                         all: param_all,
-                        args: &[],
+                        param_selectors: &[],
                         casts: None,
                     },
                 )?;
@@ -123,10 +126,10 @@ impl TaskEncoder for SelectorEnc {
             let all = FunctionIdn::new(vir::vir_format_identifier!(vcx, "p_{name}_all"), (), ty);
             let no_fields: &[vir::LocalDeclDyn<'vir>] = &[];
             let mut constructors = vec![vcx.mk_adt_constructor(all.name().to_str(), no_fields)];
-            let mut args = Vec::new();
+            let mut param_selectors = Vec::new();
             let (mut lifetimes, mut types) = (0, 0);
             for arg in RustTyDecomposition::identity(task_key).args.args() {
-                args.push(match arg.kind() {
+                param_selectors.push(match arg.kind() {
                     ty::GenericArgKind::Lifetime(_) => {
                         let lifetime = FunctionIdn::new(
                             vir::vir_format_identifier!(vcx, "p_{name}_lft_{lifetimes}"),
@@ -136,7 +139,7 @@ impl TaskEncoder for SelectorEnc {
                         lifetimes += 1;
                         constructors
                             .push(vcx.mk_adt_constructor(lifetime.name().to_str(), no_fields));
-                        SelectorArg::Lifetime(lifetime)
+                        Some(ParamSelector::Lifetime(lifetime))
                     }
                     ty::GenericArgKind::Type(_) => {
                         let constructor = FunctionIdn::new(
@@ -144,24 +147,23 @@ impl TaskEncoder for SelectorEnc {
                             param_ty,
                             ty,
                         );
-                        let index = vcx.mk_adt_destructor(
+                        let accessor = vcx.mk_adt_destructor(
                             vir::vir_format!(vcx, "p_{name}_ty_{types}_index"),
                             ty,
                             param_ty,
                         );
                         types += 1;
-                        let field = vcx.mk_local_decl(index.name, param_ty);
+                        let field = vcx.mk_local_decl(accessor.name, param_ty);
                         constructors.push(vcx.mk_adt_constructor(
                             constructor.name().to_str(),
                             vcx.alloc_slice(&[field]),
                         ));
-                        SelectorArg::Type {
+                        Some(ParamSelector::Type {
                             constructor,
-                            index,
-                            name: constructor.name().to_str(),
-                        }
+                            accessor,
+                        })
                     }
-                    ty::GenericArgKind::Const(_) => SelectorArg::Const,
+                    ty::GenericArgKind::Const(_) => None,
                 });
             }
 
@@ -191,11 +193,11 @@ impl TaskEncoder for SelectorEnc {
             );
             deps.emit_output_ref(
                 *task_key,
-                Selector {
+                LifetimeSelector {
                     ty,
                     all,
-                    args: vcx.alloc_slice(&args),
-                    casts: Some(SelectorCasts {
+                    param_selectors: vcx.alloc_slice(&param_selectors),
+                    casts: Some(LifetimeSelectorCasts {
                         make_generic,
                         make_concrete,
                         wrap,
@@ -237,7 +239,7 @@ impl TaskEncoder for SelectorEnc {
                 vcx.alloc_slice(&constructors),
             );
             Ok((
-                Some(SelectorDecls {
+                Some(LifetimeSelectorDecls {
                     adt,
                     wrap: wrap_constructor,
                     casts,
@@ -278,17 +280,16 @@ impl TaskEncoder for SelectorEnc {
     }
 }
 
-/// Selector for `path` in `ty` (see [`EnclosureGraph::path`]); uses `tail`
-/// (or all positions if `None`) when `path` ends at a type parameter.
-///
-/// [`EnclosureGraph::path`]: super::lifetime_position::EnclosureGraph::path
+/// Builds the selector for a path of generic argument indices in `ty`.
+/// When `path` ends at a type rather than a lifetime, `tail` gives the inner
+/// selector (`all` if `None`).
 pub fn path_selector<'vir, E: TaskEncoder>(
     ty: RustTyDecomposition<'vir>,
     path: &[usize],
     tail: Option<vir::ExprSel<'vir>>,
     deps: &mut TaskEncoderDependencies<'vir, E>,
 ) -> Result<vir::ExprSel<'vir>, EncodeFullError<'vir, E>> {
-    let selector = deps.require_ref::<SelectorEnc>(ty.ty)?;
+    let selector = deps.require_ref::<LifetimeSelectorEnc>(ty.ty)?;
     let Some((&arg, rest)) = path.split_first() else {
         return Ok(match tail {
             Some(tail) if ty.ty.specifics.is_param() => tail,
@@ -296,31 +297,33 @@ pub fn path_selector<'vir, E: TaskEncoder>(
             None => (selector.all)(),
         });
     };
-    Ok(match (selector.args[arg], ty.args.args()[arg].kind()) {
-        (SelectorArg::Lifetime(lifetime), _) => {
-            assert!(rest.is_empty(), "a path ends at a lifetime");
-            lifetime()
-        }
-        (SelectorArg::Type { constructor, .. }, ty::GenericArgKind::Type(arg_ty)) => {
-            let arg_ty = RustTyDecomposition::from_ty(arg_ty, ty.args.context());
-            // Whole-argument and type-param selectors are already `p_Param_lft_index`;
-            // wrap a concrete argument's own selector.
-            let inner = if rest.is_empty() && !arg_ty.ty.specifics.is_param() {
-                match tail {
-                    Some(tail) => tail,
-                    None => (deps
-                        .require_ref::<SelectorEnc>(RustTyDecomposition::param())?
-                        .all)(),
-                }
-            } else {
-                let inner = path_selector(arg_ty, rest, tail, deps)?;
-                match deps.require_ref::<SelectorEnc>(arg_ty.ty)?.casts {
-                    Some(casts) => (casts.wrap)(inner),
-                    None => inner,
-                }
-            };
-            constructor(inner)
-        }
-        _ => unreachable!("a path leads through a constant"),
-    })
+    Ok(
+        match (selector.param_selectors[arg], ty.args.args()[arg].kind()) {
+            (Some(ParamSelector::Lifetime(lifetime)), _) => {
+                assert!(rest.is_empty(), "a path ends at a lifetime");
+                lifetime()
+            }
+            (Some(ParamSelector::Type { constructor, .. }), ty::GenericArgKind::Type(arg_ty)) => {
+                let arg_ty = RustTyDecomposition::from_ty(arg_ty, ty.args.context());
+                // Whole-argument and type-param selectors are already `p_Param_lft_index`;
+                // wrap a concrete argument's own selector.
+                let inner = if rest.is_empty() && !arg_ty.ty.specifics.is_param() {
+                    match tail {
+                        Some(tail) => tail,
+                        None => (deps
+                            .require_ref::<LifetimeSelectorEnc>(RustTyDecomposition::param())?
+                            .all)(),
+                    }
+                } else {
+                    let inner = path_selector(arg_ty, rest, tail, deps)?;
+                    match deps.require_ref::<LifetimeSelectorEnc>(arg_ty.ty)?.casts {
+                        Some(casts) => (casts.wrap)(inner),
+                        None => inner,
+                    }
+                };
+                constructor(inner)
+            }
+            _ => unreachable!("a path leads through a constant"),
+        },
+    )
 }

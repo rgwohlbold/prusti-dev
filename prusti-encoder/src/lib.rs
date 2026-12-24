@@ -23,8 +23,8 @@ use crate::encoders::{
         generics::{
             GArgsCastEnc, IndirectCastersEnc,
             builtin_impls::BuiltinImplEnc,
+            lifetime_selector::LifetimeSelectorEnc,
             merge_split::MergeSplitEnc,
-            selector::SelectorEnc,
             r#trait::{AssocTypeBoundEnc, TraitEnc},
             trait_fn::TraitFnEnc,
             trait_impls::{
@@ -140,7 +140,7 @@ pub fn test_entrypoint<'tcx>(
     TraitEnc::emit_outputs(&mut program);
     AssocTypeBoundEnc::emit_outputs(&mut program);
     BuiltinImplEnc::emit_outputs(&mut program);
-    SelectorEnc::emit_outputs(&mut program);
+    LifetimeSelectorEnc::emit_outputs(&mut program);
     IndirectPredEnc::emit_outputs(&mut program);
     IndirectCastersEnc::emit_outputs(&mut program);
     MergeSplitEnc::emit_outputs(&mut program);
