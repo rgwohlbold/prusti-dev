@@ -1,5 +1,4 @@
 use pcg::borrow_pcg::{GeneralizedLifetime as PcgLifetime, region_projection::PcgRegion};
-use prusti_rustc_interface::index::Idx;
 use task_encoder::{EncodeFullError, TaskEncoder, TaskEncoderDependencies};
 use vir::CastType;
 
@@ -47,8 +46,7 @@ impl<'vir> NodePredicates<'vir> {
     fn block(&self, snap: vir::ExprSnap<'vir>) -> LifetimePositionBlock<'vir, '_> {
         LifetimePositionBlock {
             graph: &self.graph,
-            first: LifetimePosition::new(0),
-            end: LifetimePosition::new(self.graph.positions().count()),
+            path: &[],
             ind: self.ind,
             tys: self.tys,
             consts: self.consts,

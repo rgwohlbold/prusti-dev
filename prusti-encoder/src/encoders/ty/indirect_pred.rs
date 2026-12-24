@@ -83,12 +83,11 @@ impl<'vir> IndirectPredRef<'vir> {
     }
 }
 
-/// The positions `[first, end)` of an instantiated type, merged on the
+/// The positions under `path` of an instantiated type, merged on the
 /// snapshot `k`.
 pub(crate) struct LifetimePositionBlock<'vir, 'a> {
     pub(crate) graph: &'a EnclosureGraph<'vir>,
-    pub(crate) first: LifetimePosition,
-    pub(crate) end: LifetimePosition,
+    pub(crate) path: &'a [usize],
     pub(crate) ind: IndirectPredRef<'vir>,
     pub(crate) tys: &'vir [vir::ExprTyVal<'vir>],
     pub(crate) consts: &'vir [vir::ExprCSnap<'vir>],
@@ -97,7 +96,7 @@ pub(crate) struct LifetimePositionBlock<'vir, 'a> {
 
 impl<'vir> LifetimePositionBlock<'vir, '_> {
     fn contains(&self, p: LifetimePosition) -> bool {
-        self.first <= p && p < self.end
+        self.graph.path(p).starts_with(self.path)
     }
 
     /// Positions outermost first.

@@ -1,4 +1,3 @@
-use prusti_rustc_interface::index::Idx;
 use task_encoder::{EncodeFullResult, TaskEncoder, TaskEncoderDependencies};
 use vir::{CastType, MethodIdn};
 
@@ -9,9 +8,7 @@ use crate::encoders::ty::{
 };
 
 use super::{
-    GArgsTyEnc, GenericParamsEnc,
-    lifetime_position::{LifetimePosition, LifetimePositionEnc},
-    selector::path_selector,
+    GArgsTyEnc, GenericParamsEnc, lifetime_position::LifetimePositionEnc, selector::path_selector,
 };
 
 /// Trusted methods converting between the per-position indirect predicates
@@ -49,15 +46,6 @@ impl TaskEncoder for MergeSplitEnc {
     ) -> EncodeFullResult<'vir, Self> {
         let (ty, path) = *task_key;
         let graph = deps.require_dep::<LifetimePositionEnc>(ty)?;
-        // The positions at a path are consecutive.
-        let in_block = graph
-            .positions()
-            .filter(|&p| graph.path(p).starts_with(path))
-            .collect::<Vec<_>>();
-        let (first, end) = match (in_block.first(), in_block.last()) {
-            (Some(&first), Some(&last)) => (first, LifetimePosition::new(last.index() + 1)),
-            _ => (LifetimePosition::new(0), LifetimePosition::new(0)),
-        };
         let merged_sel = path_selector(ty, path, None, deps)?;
         let snapshot = deps.require_ref::<TyPureEnc>(ty.ty)?.snapshot;
         let ind = deps.require_ref::<IndirectPredEnc>(ty.ty)?;
@@ -106,8 +94,7 @@ impl TaskEncoder for MergeSplitEnc {
             };
             let block = LifetimePositionBlock {
                 graph: &graph,
-                first,
-                end,
+                path,
                 ind,
                 tys: vcx.alloc_slice(&tys),
                 consts: args.get_const(),
