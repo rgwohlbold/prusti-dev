@@ -100,20 +100,20 @@ impl<'vir> IndirectPredRef<'vir> {
     }
 }
 
-/// The part of a query `sel` at one own position.
+/// One case of matching `sel` against an own lifetime position of a type.
 #[derive(Clone, Copy)]
-struct Subquery<'vir> {
+struct SelectorCase<'vir> {
     lifetime: GeneralizedLifetime<'vir>,
     /// The lifetimes of the own positions enclosing this one.
     enclosing: &'vir [GeneralizedLifetime<'vir>],
-    /// Whether the query selects this position, or positions of it for a type parameter.
+    /// Whether `sel` selects this position, or positions of it for a type parameter.
     guard: vir::ExprBool<'vir>,
-    /// For a type parameter, the positions of it that the query selects, where `guard` holds.
+    /// For a type parameter, the positions of it that `sel` selects, where `guard` holds.
     tail: Option<vir::ExprLifetimeSelector<'vir>>,
 }
 
-impl<'vir> Subquery<'vir> {
-    /// Selector for `p` in `field_ty` under this subquery (whole position for
+impl<'vir> SelectorCase<'vir> {
+    /// Selector for `p` in `field_ty` under this case (whole position for
     /// a lifetime, `tail` for a type param).
     fn in_field<E: TaskEncoder>(
         self,
@@ -141,11 +141,11 @@ type Field<'vir> = (
 );
 
 impl IndirectPredEnc {
-    fn subqueries<'vir>(
+    fn selector_cases<'vir>(
         ty: RustTy<'vir>,
         sel: vir::ExprLifetimeSelector<'vir>,
         deps: &mut TaskEncoderDependencies<'vir, Self>,
-    ) -> Result<Vec<Subquery<'vir>>, EncodeFullError<'vir, Self>> {
+    ) -> Result<Vec<SelectorCase<'vir>>, EncodeFullError<'vir, Self>> {
         let graph = deps.require_dep::<LifetimePositionEnc>(RustTyDecomposition::identity(ty))?;
         let selector = deps.require_ref::<LifetimeSelectorEnc>(ty)?;
         let param_all = deps
@@ -177,7 +177,7 @@ impl IndirectPredEnc {
                         }
                         ParamSelector::Lifetime(_) => None,
                     };
-                    Subquery {
+                    SelectorCase {
                         lifetime,
                         enclosing,
                         guard,
@@ -190,23 +190,22 @@ impl IndirectPredEnc {
 
     /// Field snapshot for `p`, restricted and extended by `p`'s ancestors in the query.
     fn position_snap<'vir>(
-        subqueries: &[Subquery<'vir>],
-        subquery: Subquery<'vir>,
+        cases: &[SelectorCase<'vir>],
+        case: SelectorCase<'vir>,
         field_ty: RustTyDecomposition<'vir>,
         graph: &EnclosureGraph<'vir>,
         p: LifetimePosition,
         field_snap: vir::ExprSnap<'vir>,
         deps: &mut TaskEncoderDependencies<'vir, Self>,
     ) -> Result<vir::ExprSnap<'vir>, EncodeFullError<'vir, Self>> {
-        let mut snap = Self::restricted_snap(subquery, field_ty, graph, p, field_snap, deps)?;
+        let mut snap = Self::restricted_snap(case, field_ty, graph, p, field_snap, deps)?;
         for &enclosing in graph.ancestors(p) {
             let lifetime = graph.lifetime(enclosing);
-            let Some(&outer) = subqueries.iter().find(|s| s.lifetime == lifetime) else {
+            let Some(&outer) = cases.iter().find(|s| s.lifetime == lifetime) else {
                 continue;
             };
-            let key = Self::position_snap(
-                subqueries, outer, field_ty, graph, enclosing, field_snap, deps,
-            )?;
+            let key =
+                Self::position_snap(cases, outer, field_ty, graph, enclosing, field_snap, deps)?;
             let sel = outer.in_field(field_ty, graph, enclosing, deps)?;
             let extended = Self::extend_from(field_ty, snap, key, sel, deps)?;
             snap = outer.if_selected(extended, snap);
@@ -231,7 +230,7 @@ impl IndirectPredEnc {
     /// `field_snap` to shallow and keeps only `p`'s ancestors (plus `p`'s whole
     /// block for a type param, whose internal enclosure depends on instantiation).
     fn restricted_snap<'vir>(
-        subquery: Subquery<'vir>,
+        case: SelectorCase<'vir>,
         field_ty: RustTyDecomposition<'vir>,
         graph: &EnclosureGraph<'vir>,
         p: LifetimePosition,
@@ -239,7 +238,7 @@ impl IndirectPredEnc {
         deps: &mut TaskEncoderDependencies<'vir, Self>,
     ) -> Result<vir::ExprSnap<'vir>, EncodeFullError<'vir, Self>> {
         let spurious = graph.positions().any(|q| {
-            subquery.enclosing.contains(&graph.lifetime(q)) && !graph.ancestors(p).contains(&q)
+            case.enclosing.contains(&graph.lifetime(q)) && !graph.ancestors(p).contains(&q)
         });
         if !spurious {
             return Ok(field_snap);
@@ -261,9 +260,9 @@ impl IndirectPredEnc {
         Ok(snap)
     }
 
-    /// `s_field` with `subquery`'s positions in `field_ty` grafted from `t_field`.
+    /// `s_field` with `case`'s positions in `field_ty` grafted from `t_field`.
     fn field_graft<'vir>(
-        subquery: Subquery<'vir>,
+        case: SelectorCase<'vir>,
         field_ty: RustTyDecomposition<'vir>,
         s_field: vir::ExprSnap<'vir>,
         t_field: vir::ExprSnap<'vir>,
@@ -272,7 +271,7 @@ impl IndirectPredEnc {
         let graph = deps.require_dep::<LifetimePositionEnc>(field_ty)?;
         if graph
             .positions()
-            .all(|p| graph.lifetime(p) != subquery.lifetime)
+            .all(|p| graph.lifetime(p) != case.lifetime)
         {
             return Ok(s_field);
         }
@@ -280,18 +279,18 @@ impl IndirectPredEnc {
         let args = deps.require_dep::<GArgsTyEnc>(field_ty.args)?;
         let mut snap = s_field;
         for p in graph.positions() {
-            if graph.lifetime(p) != subquery.lifetime {
+            if graph.lifetime(p) != case.lifetime {
                 continue;
             }
-            let sel = subquery.in_field(field_ty, &graph, p, deps)?;
+            let sel = case.in_field(field_ty, &graph, p, deps)?;
             let grafted = graft.call()(snap, args.get_ty(), args.get_const(), t_field, sel);
-            snap = subquery.if_selected(grafted, snap);
+            snap = case.if_selected(grafted, snap);
         }
         Ok(snap)
     }
 
     fn fields_graft<'vir>(
-        subqueries: &[Subquery<'vir>],
+        cases: &[SelectorCase<'vir>],
         fields: &[Field<'vir>],
         s: vir::ExprSnap<'vir>,
         t: vir::ExprSnap<'vir>,
@@ -301,8 +300,8 @@ impl IndirectPredEnc {
         for &(field_ty, read) in fields {
             let mut field_snap = read.call()(s.downcast_ty());
             let t_field = read.call()(t.downcast_ty());
-            for &subquery in subqueries {
-                field_snap = Self::field_graft(subquery, field_ty, field_snap, t_field, deps)?;
+            for &case in cases {
+                field_snap = Self::field_graft(case, field_ty, field_snap, t_field, deps)?;
             }
             field_snaps.push(field_snap);
         }
@@ -339,8 +338,8 @@ impl IndirectPredEnc {
     }
 
     fn field_preds<'vir>(
-        subqueries: &[Subquery<'vir>],
-        subquery: Subquery<'vir>,
+        cases: &[SelectorCase<'vir>],
+        case: SelectorCase<'vir>,
         field_ty: RustTyDecomposition<'vir>,
         field_snap: vir::ExprSnap<'vir>,
         deps: &mut TaskEncoderDependencies<'vir, Self>,
@@ -348,14 +347,13 @@ impl IndirectPredEnc {
         let graph = deps.require_dep::<LifetimePositionEnc>(field_ty)?;
         let mut preds = Vec::new();
         for p in graph.positions_outermost_first() {
-            if graph.lifetime(p) != subquery.lifetime {
+            if graph.lifetime(p) != case.lifetime {
                 continue;
             }
             let pred = deps.require_ref::<IndirectPredEnc>(field_ty.ty)?.predicate;
             let args = deps.require_dep::<GArgsTyEnc>(field_ty.args)?;
-            let snap =
-                Self::position_snap(subqueries, subquery, field_ty, &graph, p, field_snap, deps)?;
-            let sel = subquery.in_field(field_ty, &graph, p, deps)?;
+            let snap = Self::position_snap(cases, case, field_ty, &graph, p, field_snap, deps)?;
+            let sel = case.in_field(field_ty, &graph, p, deps)?;
             preds.push(vir::expr! {
                 acc([pred](snap, [..[args.get_ty()]], [..[args.get_const()]], sel))
             });
@@ -363,10 +361,10 @@ impl IndirectPredEnc {
         Ok(preds)
     }
 
-    /// Extends `field_snap` for `subquery` using the predicates held on `field_pred`.
+    /// Extends `field_snap` for `case` using the predicates held on `field_pred`.
     fn field_extend<'vir>(
-        subqueries: &[Subquery<'vir>],
-        subquery: Subquery<'vir>,
+        cases: &[SelectorCase<'vir>],
+        case: SelectorCase<'vir>,
         field_ty: RustTyDecomposition<'vir>,
         field_snap: vir::ExprSnap<'vir>,
         field_pred: vir::ExprSnap<'vir>,
@@ -375,27 +373,26 @@ impl IndirectPredEnc {
         let graph = deps.require_dep::<LifetimePositionEnc>(field_ty)?;
         if graph
             .positions()
-            .all(|p| graph.lifetime(p) != subquery.lifetime)
+            .all(|p| graph.lifetime(p) != case.lifetime)
         {
             return Ok(field_snap);
         }
         let mut snap = field_snap;
         for p in graph.positions_outermost_first() {
-            if graph.lifetime(p) != subquery.lifetime {
+            if graph.lifetime(p) != case.lifetime {
                 continue;
             }
-            let key =
-                Self::position_snap(subqueries, subquery, field_ty, &graph, p, field_pred, deps)?;
-            let sel = subquery.in_field(field_ty, &graph, p, deps)?;
+            let key = Self::position_snap(cases, case, field_ty, &graph, p, field_pred, deps)?;
+            let sel = case.in_field(field_ty, &graph, p, deps)?;
             let extended = Self::extend_from(field_ty, snap, key, sel, deps)?;
-            snap = subquery.if_selected(extended, snap);
+            snap = case.if_selected(extended, snap);
         }
         Ok(snap)
     }
 
     fn fields_preds<'vir>(
-        subqueries: &[Subquery<'vir>],
-        subquery: Subquery<'vir>,
+        cases: &[SelectorCase<'vir>],
+        case: SelectorCase<'vir>,
         fields: &[Field<'vir>],
         k: vir::ExprSnap<'vir>,
         deps: &mut TaskEncoderDependencies<'vir, Self>,
@@ -403,15 +400,13 @@ impl IndirectPredEnc {
         let mut preds = Vec::new();
         for &(field_ty, read) in fields {
             let field_snap = read.call()(k.downcast_ty());
-            preds.extend(Self::field_preds(
-                subqueries, subquery, field_ty, field_snap, deps,
-            )?);
+            preds.extend(Self::field_preds(cases, case, field_ty, field_snap, deps)?);
         }
         Ok(preds)
     }
 
     fn fields_extend<'vir>(
-        subqueries: &[Subquery<'vir>],
+        cases: &[SelectorCase<'vir>],
         fields: &[Field<'vir>],
         k: vir::ExprSnap<'vir>,
         deps: &mut TaskEncoderDependencies<'vir, Self>,
@@ -420,10 +415,9 @@ impl IndirectPredEnc {
         for &(field_ty, read) in fields {
             let field_pred = read.call()(k.downcast_ty());
             let mut field_snap = field_pred;
-            for &subquery in subqueries {
-                field_snap = Self::field_extend(
-                    subqueries, subquery, field_ty, field_snap, field_pred, deps,
-                )?;
+            for &case in cases {
+                field_snap =
+                    Self::field_extend(cases, case, field_ty, field_snap, field_pred, deps)?;
             }
             field_snaps.push(field_snap);
         }
@@ -644,7 +638,7 @@ impl TaskEncoder for IndirectPredEnc {
 
             let (body, extend_body, graft_body, shallow_body) = match &ty.specifics {
                 TySpecifics::StructLike(data) => {
-                    let subqueries = Self::subqueries(task_key, sel, deps)?;
+                    let cases = Self::selector_cases(task_key, sel, deps)?;
                     let fields = data
                         .fields
                         .iter()
@@ -653,18 +647,18 @@ impl TaskEncoder for IndirectPredEnc {
                         })
                         .collect::<Vec<_>>();
                     let mut conjuncts = Vec::new();
-                    for &subquery in &subqueries {
-                        let preds = Self::fields_preds(&subqueries, subquery, &fields, k, deps)?;
+                    for &case in &cases {
+                        let preds = Self::fields_preds(&cases, case, &fields, k, deps)?;
                         if !preds.is_empty() {
-                            let guard = subquery.guard;
+                            let guard = case.guard;
                             let preds = vcx.mk_conj(&preds);
                             conjuncts.push(vir::expr! { vcx; (guard) ==> (preds) });
                         }
                     }
                     let cons = data.data.1.field_snaps_to_snap;
-                    let field_snaps = Self::fields_extend(&subqueries, &fields, k, deps)?;
+                    let field_snaps = Self::fields_extend(&cases, &fields, k, deps)?;
                     let extend_body = cons.call()(&field_snaps).upcast_ty();
-                    let field_snaps = Self::fields_graft(&subqueries, &fields, s, t, deps)?;
+                    let field_snaps = Self::fields_graft(&cases, &fields, s, t, deps)?;
                     let graft_body = cons.call()(&field_snaps).upcast_ty();
                     let field_snaps = Self::fields_shallow(&fields, s, deps)?;
                     let shallow_body = cons.call()(&field_snaps).upcast_ty();
@@ -676,7 +670,7 @@ impl TaskEncoder for IndirectPredEnc {
                     )
                 }
                 TySpecifics::EnumLike(data) => {
-                    let subqueries = Self::subqueries(task_key, sel, deps)?;
+                    let cases = Self::selector_cases(task_key, sel, deps)?;
                     let discr = data.data.1.snap_to_discr_snap;
                     let mut variants = Vec::new();
                     for variant in &data.variants {
@@ -700,11 +694,10 @@ impl TaskEncoder for IndirectPredEnc {
                         }
                     }
                     let mut conjuncts = Vec::new();
-                    for &subquery in &subqueries {
+                    for &case in &cases {
                         let mut preds = Vec::new();
                         for (variant_discr, fields, _) in &variants {
-                            let variant_preds =
-                                Self::fields_preds(&subqueries, subquery, fields, k, deps)?;
+                            let variant_preds = Self::fields_preds(&cases, case, fields, k, deps)?;
                             if !variant_preds.is_empty() {
                                 let in_variant =
                                     vcx.mk_eq_expr(discr.call()(k.downcast_ty()), *variant_discr);
@@ -713,14 +706,14 @@ impl TaskEncoder for IndirectPredEnc {
                             }
                         }
                         if !preds.is_empty() {
-                            let guard = subquery.guard;
+                            let guard = case.guard;
                             let preds = vcx.mk_conj(&preds);
                             conjuncts.push(vir::expr! { vcx; (guard) ==> (preds) });
                         }
                     }
                     let mut extend_body = k;
                     for (variant_discr, fields, cons) in variants.iter().rev() {
-                        let field_snaps = Self::fields_extend(&subqueries, fields, k, deps)?;
+                        let field_snaps = Self::fields_extend(&cases, fields, k, deps)?;
                         let extended: vir::ExprSnap<'vir> = cons.call()(&field_snaps).upcast_ty();
                         let in_variant =
                             vcx.mk_eq_expr(discr.call()(k.downcast_ty()), *variant_discr);
@@ -731,7 +724,7 @@ impl TaskEncoder for IndirectPredEnc {
                     // Only graft matching variants; leave `s` unchanged otherwise.
                     let mut graft_body = s;
                     for (variant_discr, fields, cons) in variants.iter().rev() {
-                        let field_snaps = Self::fields_graft(&subqueries, fields, s, t, deps)?;
+                        let field_snaps = Self::fields_graft(&cases, fields, s, t, deps)?;
                         let grafted: vir::ExprSnap<'vir> = cons.call()(&field_snaps).upcast_ty();
                         let s_in_variant =
                             vcx.mk_eq_expr(discr.call()(s.downcast_ty()), *variant_discr);
@@ -763,14 +756,12 @@ impl TaskEncoder for IndirectPredEnc {
                     let referent = deps.require_dep::<TyUseImpureEnc>(referent_ty)?;
                     let addr = pure_data.deref_access.call()(k.downcast_ty());
                     let referent_pred = referent.ref_to_pred(vcx, addr, None);
-                    let subqueries = Self::subqueries(task_key, sel, deps)?;
+                    let cases = Self::selector_cases(task_key, sel, deps)?;
                     // With 'a in the query, the referent's snapshot is read from the heap,
                     // otherwise it is the stored one.
-                    let in_query = subqueries
+                    let in_query = cases
                         .iter()
-                        .find(|subquery| {
-                            matches!(subquery.lifetime, GeneralizedLifetime::Region(_))
-                        })
+                        .find(|case| matches!(case.lifetime, GeneralizedLifetime::Region(_)))
                         .unwrap()
                         .guard;
                     let current_snap = referent.ref_to_snap(addr);
@@ -780,29 +771,29 @@ impl TaskEncoder for IndirectPredEnc {
                         (in_query) ? (current_snap) : (stored_snap)
                     };
                     let mut conjuncts = Vec::new();
-                    for &subquery in &subqueries {
+                    for &case in &cases {
                         let mut preds = Vec::new();
-                        if matches!(subquery.lifetime, GeneralizedLifetime::Region(_)) {
+                        if matches!(case.lifetime, GeneralizedLifetime::Region(_)) {
                             preds.push(referent_pred);
                         }
                         preds.extend(Self::field_preds(
-                            &subqueries,
-                            subquery,
+                            &cases,
+                            case,
                             referent_ty,
                             referent_snap,
                             deps,
                         )?);
                         if !preds.is_empty() {
-                            let guard = subquery.guard;
+                            let guard = case.guard;
                             let preds = vcx.mk_conj(&preds);
                             conjuncts.push(vir::expr! { vcx; (guard) ==> (preds) });
                         }
                     }
                     let mut value = referent_snap;
-                    for &subquery in &subqueries {
+                    for &case in &cases {
                         value = Self::field_extend(
-                            &subqueries,
-                            subquery,
+                            &cases,
+                            case,
                             referent_ty,
                             value,
                             referent_snap,
@@ -822,8 +813,8 @@ impl TaskEncoder for IndirectPredEnc {
                         pure_data.value_access.call()(t.downcast_ty()).upcast_ty();
                     let t_shallow = Self::field_shallow(referent_ty, t_value, deps)?;
                     let mut value = vir::expr! { vcx; (in_query) ? (t_shallow) : (s_value) };
-                    for &subquery in &subqueries {
-                        value = Self::field_graft(subquery, referent_ty, value, t_value, deps)?;
+                    for &case in &cases {
+                        value = Self::field_graft(case, referent_ty, value, t_value, deps)?;
                     }
                     let graft_body =
                         pure_data.prim_to_snap.call()(s_addr, s_metadata, value.downcast_ty());
@@ -859,7 +850,7 @@ impl TaskEncoder for IndirectPredEnc {
                     let len: vir::ExprInt<'vir> = usize_prim
                         .snap_to_prim(params.const_exprs()[0])
                         .downcast_ty();
-                    let subqueries = Self::subqueries(task_key, sel, deps)?;
+                    let cases = Self::selector_cases(task_key, sel, deps)?;
                     let i_decl = vcx.mk_local_decl("i", usize_snap);
                     let i: vir::ExprCSnap<'vir> = vcx.mk_local_ex(i_decl);
                     let i_value: vir::ExprInt<'vir> = usize_prim.snap_to_prim(i).downcast_ty();
@@ -884,10 +875,10 @@ impl TaskEncoder for IndirectPredEnc {
                     let v_decl = vcx.mk_local_decl("v", vir::TYPE_PSNAP);
                     let v: vir::ExprSnap<'vir> = vcx.mk_local_ex(v_decl).upcast_ty();
                     let mut conjuncts = Vec::new();
-                    for &subquery in &subqueries {
-                        let preds = Self::field_preds(&subqueries, subquery, element_ty, v, deps)?;
+                    for &case in &cases {
+                        let preds = Self::field_preds(&cases, case, element_ty, v, deps)?;
                         if !preds.is_empty() {
-                            let guard = subquery.guard;
+                            let guard = case.guard;
                             let preds = vcx.mk_conj(&preds);
                             conjuncts.push(vir::expr! { vcx; (guard) ==> (preds) });
                         }
@@ -909,15 +900,9 @@ impl TaskEncoder for IndirectPredEnc {
                     let result = vcx.mk_result(snapshot);
                     let result_i = index(result, i);
                     let mut extended = k_i;
-                    for &subquery in &subqueries {
-                        extended = Self::field_extend(
-                            &subqueries,
-                            subquery,
-                            element_ty,
-                            extended,
-                            k_i,
-                            deps,
-                        )?;
+                    for &case in &cases {
+                        extended =
+                            Self::field_extend(&cases, case, element_ty, extended, k_i, deps)?;
                     }
                     let array_pred =
                         predicate(k, params.ty_exprs(), params.const_exprs(), sel)(None);
@@ -938,8 +923,8 @@ impl TaskEncoder for IndirectPredEnc {
 
                     let (s_i, t_i) = (index(s, i), index(t, i));
                     let mut grafted = s_i;
-                    for &subquery in &subqueries {
-                        grafted = Self::field_graft(subquery, element_ty, grafted, t_i, deps)?;
+                    for &case in &cases {
+                        grafted = Self::field_graft(case, element_ty, grafted, t_i, deps)?;
                     }
                     array_posts
                         .1
