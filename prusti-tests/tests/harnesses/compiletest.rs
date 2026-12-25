@@ -8,22 +8,22 @@ use prusti_server::{
     save_verification_cache, spawn_server_thread, verification_cache_hits_and_misses,
 };
 use std::{
-    collections::BTreeSet,
-    env, fs,
+    collections::{BTreeMap, BTreeSet},
+    env,
+    fmt::Debug,
+    fs,
     io::Write,
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        LazyLock, Mutex,
-    },
+    sync::{Arc, LazyLock, Mutex},
 };
 use ui_test::{
     custom_flags::rustfix::RustfixMode,
     default_file_filter, default_per_file_config, run_tests_generic,
-    spanned::{Span, Spanned},
-    status_emitter::{Gha, StatusEmitter},
-    AbortCheck, Args, Config, Revisioned,
+    spanned::Spanned,
+    status_emitter::{Gha, RevisionStyle, StatusEmitter, Summary, TestStatus},
+    test_result::TestResult,
+    AbortCheck, Args, Config,
 };
 
 /// The test groups, each with `fail`, `pass` and `ui` tests in `prusti-tests/tests/<group>/`, and
@@ -51,8 +51,78 @@ static PCG_KNOWN_FAILURES: LazyLock<BTreeSet<PathBuf>> = LazyLock::new(|| {
 
 type TestsResult = ui_test::color_eyre::Result<()>;
 
-/// The number of tests marked `//@ known-failure` that were run.
-static KNOWN_FAILURES: AtomicUsize = AtomicUsize::new(0);
+/// The stderr of each failing known failure, by path, and `None` for one that passed.
+type KnownFailureResults = Arc<Mutex<BTreeMap<PathBuf, Option<Vec<u8>>>>>;
+
+/// Records the results of the known failures, which are run after the other tests.
+struct RecordKnownFailures {
+    results: KnownFailureResults,
+    path: PathBuf,
+    revision: String,
+}
+
+impl StatusEmitter for RecordKnownFailures {
+    fn register_test(&self, path: PathBuf) -> Box<dyn TestStatus> {
+        self.for_path(&path)
+    }
+
+    fn finalize(&self, _: usize, _: usize, _: usize, _: usize, _: bool) -> Box<dyn Summary> {
+        Box::new(())
+    }
+}
+
+impl TestStatus for RecordKnownFailures {
+    fn for_revision(&self, revision: &str, _style: RevisionStyle) -> Box<dyn TestStatus> {
+        Box::new(RecordKnownFailures {
+            results: self.results.clone(),
+            path: self.path.clone(),
+            revision: revision.to_string(),
+        })
+    }
+
+    fn for_path(&self, path: &Path) -> Box<dyn TestStatus> {
+        Box::new(RecordKnownFailures {
+            results: self.results.clone(),
+            path: path.to_path_buf(),
+            revision: self.revision.clone(),
+        })
+    }
+
+    fn failed_test<'a>(&'a self, _: &'a str, _: &'a [u8], _: &'a [u8]) -> Box<dyn Debug + 'a> {
+        Box::new(())
+    }
+
+    /// A test with revisions is a known failure if one of them fails.
+    fn done(&self, result: &TestResult, _aborted: bool) {
+        let mut results = self.results.lock().unwrap();
+        let entry = results.entry(self.path.clone()).or_default();
+        if let Err(errored) = result {
+            entry
+                .get_or_insert_default()
+                .extend_from_slice(&errored.stderr);
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn revision(&self) -> &str {
+        &self.revision
+    }
+}
+
+/// The first errors and notes in `stderr`, which say why a known failure fails.
+fn failure_reason(stderr: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("error") || line.starts_with("= note:"))
+        .filter(|line| !line.contains("bug report") && !line.starts_with("error: aborting"))
+        .take(3)
+        .map(String::from)
+        .collect()
+}
 
 fn prusti_config(path: String, env: &[(&str, &str)], abort_check: &AbortCheck) -> Config {
     let mut config = Config::rustc(path);
@@ -73,33 +143,16 @@ fn prusti_config(path: String, env: &[(&str, &str)], abort_check: &AbortCheck) -
         .chain(env)
         .map(|(k, v)| (k.into(), Some(v.into()))),
     );
-    // `//@ known-failure` marks a test that should pass but currently fails
-    // verification. Such a test succeeds as long as verification fails, and
-    // fails once it verifies, so that the annotation gets removed. For
-    // `fail` and `ui` tests, see `run`.
+    // `//@ known-failure` marks a test that shows a bug or a missing feature. Such tests are run
+    // after the others, see `run`.
     config
         .custom_comments
-        .insert("known-failure", |parser, _args, span| {
-            expect_known_failure(parser, span);
-        });
+        .insert("known-failure", |_parser, _args, _span| {});
     config
-}
-
-fn expect_known_failure(comments: &mut Revisioned, span: Span) {
-    KNOWN_FAILURES.fetch_add(1, Ordering::Relaxed);
-    comments.exit_status = Spanned::new(1, span).into();
-    comments.normalize_stderr.push((
-        ui_test::Match::Regex(regex::bytes::Regex::new("(?s).*").unwrap()),
-        b"".into(),
-    ));
-    comments.set_custom("no-rustfix", ());
 }
 
 fn per_file_config(config: &mut Config, file_contents: &Spanned<Vec<u8>>) {
     default_per_file_config(config, file_contents);
-    if PCG_KNOWN_FAILURES.contains(&file_contents.span.file) {
-        expect_known_failure(config.comment_defaults.base(), Span::default());
-    }
     // Expected outputs refer to the directory of the test file as `$DIR`. Not
     // `Config::path_filter`, which canonicalizes the path, while the outputs show it relative.
     if let Some(dir) = file_contents.span.file.parent() {
@@ -173,12 +226,6 @@ pub(crate) fn run() -> TestsResult {
             r"(prusti-contracts/src/\S+\.rs):[0-9]+:[0-9]+",
             "${1}:LL:COL",
         );
-        // Unlike a `pass` test, a `ui` test marked `//@ known-failure` is still compared with its
-        // `.stderr` and `.stdout` files, and is run like a known-failing `fail` test (see below).
-        ui.custom_comments
-            .insert("known-failure", |_parser, _args, _span| {
-                KNOWN_FAILURES.fetch_add(1, Ordering::Relaxed);
-            });
         configs.extend([fail, pass, ui]);
     }
     // The PCG's test programs, run like `verify` tests. Their comments are for the PCG's test
@@ -204,27 +251,35 @@ pub(crate) fn run() -> TestsResult {
         }
     }
 
-    // A `fail` test marked `//@ known-failure` does not report the errors it is annotated with
-    // yet, and a `ui` test marked so does not produce the output in its `.stderr` and `.stdout`
-    // files yet. Such a test is run on its own afterwards and succeeds as long as it fails (for a
-    // `ui` test: its output differs from these files), and fails once it passes, so that the
-    // annotation gets removed.
+    // A test marked `//@ known-failure`, or listed in `pcg-known-failures.txt`, does not pass yet:
+    // a `pass` test does not verify, a `fail` test does not report the errors it is annotated
+    // with, and a `ui` test does not produce the output in its `.stderr` and `.stdout` files.
+    // Known failures are run after the other tests and succeed as long as they fail, printing
+    // their first errors, and fail once they pass, so that they are no longer marked.
     let is_known_failure = |path: &Path| {
-        fs::read_to_string(path).is_ok_and(|contents| contents.contains("//@ known-failure"))
+        PCG_KNOWN_FAILURES.contains(path)
+            || fs::read_to_string(path).is_ok_and(|contents| contents.contains("//@ known-failure"))
     };
-    let known_failing_tests = Mutex::new(vec![]);
+    let known_failure_paths = Mutex::new(BTreeSet::new());
+    // The configs of the known failures, one for each directory that has some.
+    let known_failure_configs = Mutex::new(BTreeMap::new());
     let result = run_tests_generic(
         configs,
         |path, config| {
             let matched = default_file_filter(path, config)?;
-            let rerun = config.root_dir.ends_with("fail") || config.root_dir.ends_with("ui");
-            if matched && rerun && is_known_failure(path) {
+            if matched && is_known_failure(path) {
+                known_failure_paths
+                    .lock()
+                    .unwrap()
+                    .insert(path.to_path_buf());
                 let mut config = config.clone();
                 // `--bless` must not replace the expected output of a known-failing `ui` test with
                 // the wrong output it produces.
                 config.output_conflict_handling = ui_test::error_on_output_conflict;
-                let test = (path.to_path_buf(), config);
-                known_failing_tests.lock().unwrap().push(test);
+                known_failure_configs
+                    .lock()
+                    .unwrap()
+                    .insert(config.root_dir.clone(), config);
                 return Some(false);
             }
             Some(matched)
@@ -238,35 +293,54 @@ pub(crate) fn run() -> TestsResult {
             },
         ),
     );
+    let known_failure_paths = known_failure_paths.into_inner().unwrap();
+    let known_failures = known_failure_paths.len();
+    let results = KnownFailureResults::default();
+    run_tests_generic(
+        known_failure_configs
+            .into_inner()
+            .unwrap()
+            .into_values()
+            .collect(),
+        |path, config| {
+            Some(default_file_filter(path, config)? && known_failure_paths.contains(path))
+        },
+        per_file_config,
+        RecordKnownFailures {
+            results: results.clone(),
+            path: PathBuf::new(),
+            revision: String::new(),
+        },
+    )
+    .ok();
     let mut fixed = vec![];
-    for (path, config) in known_failing_tests.into_inner().unwrap() {
-        let passed = run_tests_generic(
-            vec![config],
-            |candidate, _| Some(candidate == path),
-            per_file_config,
-            (),
-        )
-        .is_ok();
-        println!(
-            "{} ... {}",
-            path.display(),
-            if passed { "FIXED" } else { "known failure" }
-        );
-        if passed {
+    for (path, stderr) in results.lock().unwrap().iter() {
+        if !known_failure_paths.contains(path) {
+            // An auxiliary file.
+            continue;
+        }
+        let Some(stderr) = stderr else {
+            println!("{} ... FIXED", path.display());
             // Reported like a failing `pass` test: annotated at the marker in the PR diff.
-            let marker_line = fs::read_to_string(&path)?
+            let marker_line = fs::read_to_string(path)?
                 .lines()
                 .position(|line| line.contains("//@ known-failure"))
                 .and_then(|index| NonZeroUsize::new(index + 1));
             let error = ui_test::github_actions::error(
                 path.display(),
-                "test marked `//@ known-failure` now passes, remove the annotation",
+                "known failure now passes, remove its `//@ known-failure` marker or its line in \
+                 `pcg-known-failures.txt`",
             );
             drop(match marker_line {
                 Some(line) => error.line(line),
                 None => error,
             });
-            fixed.push(path);
+            fixed.push(path.clone());
+            continue;
+        };
+        println!("{} ... known failure", path.display());
+        for line in failure_reason(stderr) {
+            println!("    {line}");
         }
     }
 
@@ -276,8 +350,7 @@ pub(crate) fn run() -> TestsResult {
     });
 
     let known_failures = format!(
-        "Known failures (`//@ known-failure` and `pcg-known-failures.txt`): {}",
-        KNOWN_FAILURES.load(Ordering::Relaxed)
+        "Known failures (`//@ known-failure` and `pcg-known-failures.txt`): {known_failures}"
     );
     println!("{known_failures}");
     if let Some(cache_usage) = &cache_usage {
@@ -289,7 +362,7 @@ pub(crate) fn run() -> TestsResult {
             writeln!(summary, "\n{cache_usage}")?;
         }
         if !fixed.is_empty() {
-            writeln!(summary, "### `//@ known-failure` tests that now pass")?;
+            writeln!(summary, "### Known failures that now pass")?;
             for path in &fixed {
                 writeln!(summary, "* {}", path.display())?;
             }
@@ -298,7 +371,7 @@ pub(crate) fn run() -> TestsResult {
     result?;
     if !fixed.is_empty() {
         ui_test::color_eyre::eyre::bail!(
-            "tests marked `//@ known-failure` now pass, remove the annotation: {fixed:?}"
+            "known failures now pass, remove their markers: {fixed:?}"
         );
     }
     Ok(())

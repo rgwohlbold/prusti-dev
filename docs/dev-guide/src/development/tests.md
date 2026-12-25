@@ -40,7 +40,7 @@ $ ./x.py test --test main -- --bless tests/verify/ui/warnings.rs
 
 ## Known failures
 
-A test marked `//@ known-failure` shows a bug or a missing feature: it succeeds as long as it fails and fails once it passes, so that the marker gets removed. For a `ui` test, failing means that its output differs from its files, which `--bless` then leaves unchanged. Removing the marker line shifts the line numbers in the output, so bless the test again afterwards. Some known failures are tests of features that do not exist yet; their files keep the output of an older Prusti, which the test can never match, so once the feature works, remove the marker and bless the test.
+A test marked `//@ known-failure` shows a bug or a missing feature: it is run after the other tests, succeeds as long as it fails, printing its first errors, and fails once it passes, so that the marker gets removed. For a `ui` test, failing means that its output differs from its files, which `--bless` then leaves unchanged. Removing the marker line shifts the line numbers in the output, so bless the test again afterwards. Some known failures are tests of features that do not exist yet; their files keep the output of an older Prusti, which the test can never match, so once the feature works, remove the marker and bless the test.
 
 ## The PCG's tests
 
