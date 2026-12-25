@@ -21,8 +21,17 @@ impl<'vir> Simplifier<'_, 'vir, '_> {
             ExprKindGenData::Forall(q) => self.fold_quantifier(q.body.as_dyn()),
             ExprKindGenData::Exists(q) => self.fold_quantifier(q.body.as_dyn()),
             ExprKindGenData::Let(l) => self.fold_let(l),
+            ExprKindGenData::Old(o) => self.fold_old(o.expr),
             _ => None,
         }
+    }
+
+    fn fold_old(&mut self, e: ExprDyn<'vir>) -> Option<ExprDyn<'vir>> {
+        matches!(
+            e.kind,
+            ExprKindGenData::Old(_) | ExprKindGenData::Local(_) | ExprKindGenData::Const(_)
+        )
+        .then_some(e)
     }
 
     /// `let x = v in b`:
