@@ -20,7 +20,7 @@ use super::{
 /// to their Viper indirect predicates (`p_T_ind`), keys, and deep snapshots --
 /// one `p_T_ind` per position where the lifetime occurs in the type.
 #[derive(Debug, Clone)]
-pub struct NodePredicates<'vir> {
+pub struct TyUseIndirect<'vir> {
     ty: RustTyDecomposition<'vir>,
     graph: EnclosureGraph<'vir>,
     ind: IndirectPredRef<'vir>,
@@ -28,7 +28,7 @@ pub struct NodePredicates<'vir> {
     consts: &'vir [vir::ExprCSnap<'vir>],
 }
 
-impl<'vir> NodePredicates<'vir> {
+impl<'vir> TyUseIndirect<'vir> {
     pub fn new<E: TaskEncoder>(
         ty: RustTyDecomposition<'vir>,
         deps: &mut TaskEncoderDependencies<'vir, E>,
@@ -331,7 +331,7 @@ mod tests {
     use prusti_rustc_interface::{middle::ty, span::DUMMY_SP};
     use task_encoder::TaskEncoder;
 
-    use super::NodePredicates;
+    use super::TyUseIndirect;
     use crate::encoders::ty::{
         RustTyDecomposition,
         generics::{GArgsTyEnc, lifetime_position::LifetimePositionEnc},
@@ -344,7 +344,7 @@ mod tests {
     fn with_node<R: Send>(
         src: &str,
         name: &str,
-        f: impl for<'vir> FnOnce(&NodePredicates<'vir>, PcgLifetime<'vir>, vir::ExprSnap<'vir>) -> R
+        f: impl for<'vir> FnOnce(&TyUseIndirect<'vir>, PcgLifetime<'vir>, vir::ExprSnap<'vir>) -> R
         + Send,
     ) -> R {
         let name = name.to_string();
@@ -359,7 +359,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let (pure, _, _) = TyPureEnc::encode(ty.ty, true, DUMMY_SP).unwrap().unwrap();
-            let nodes = NodePredicates {
+            let nodes = TyUseIndirect {
                 ty,
                 graph,
                 ind,

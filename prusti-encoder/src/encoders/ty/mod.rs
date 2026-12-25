@@ -6,7 +6,7 @@ pub mod indirect;
 pub mod indirect_pred;
 // Not used until the body encoding switches to the indirect predicates.
 #[allow(dead_code)]
-pub mod indirect_nodes;
+pub mod use_indirect;
 pub mod impure;
 pub mod kinds;
 pub mod use_impure;
