@@ -189,6 +189,7 @@ pub fn backtranslate_error(
     error_kind: &str,
     offending_pos_id: usize,
     reason_pos_id: Option<usize>,
+    message: &str,
 ) -> Vec<PrustiError> {
-    vir::with_vcx(|vcx| vcx.backtranslate(error_kind, offending_pos_id, reason_pos_id))
+    vir::with_vcx(|vcx| vcx.backtranslate(error_kind, offending_pos_id, reason_pos_id, message))
 }
