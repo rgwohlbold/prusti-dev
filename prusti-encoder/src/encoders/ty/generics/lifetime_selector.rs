@@ -65,10 +65,6 @@ pub struct LifetimeSelectorDecls<'vir> {
 }
 
 impl LifetimeSelectorEnc {
-    const PARAM_NAME: &str = "Param";
-    const UNKNOWN_NAME: &str = "p_Param_Unknown";
-    const UNKNOWN_ID: &str = "p_Param_Unknown_id";
-
     fn adt_name(name: &str) -> String {
         format!("p_{name}_lft_index")
     }
@@ -100,12 +96,8 @@ impl TaskEncoder for LifetimeSelectorEnc {
         deps: &mut TaskEncoderDependencies<'vir, Self>,
     ) -> EncodeFullResult<'vir, Self> {
         vir::with_vcx(|vcx| {
-            let param_ty = Self::selector_ty(Self::PARAM_NAME);
-            let param_all = FunctionIdn::new(
-                vir::vir_format_identifier!(vcx, "p_{}_all", Self::PARAM_NAME),
-                (),
-                param_ty,
-            );
+            let param_ty = Self::selector_ty("Param");
+            let param_all = FunctionIdn::new(vir::ViperIdent::new("p_Param_all"), (), param_ty);
             // Type params and `dyn Trait` share `p_Param_lft_index`.
             if task_key.specifics.is_param() {
                 deps.emit_output_ref(
@@ -166,15 +158,12 @@ impl TaskEncoder for LifetimeSelectorEnc {
             }
 
             let wrap = FunctionIdn::new(
-                vir::vir_format_identifier!(vcx, "p_{}_{name}", Self::PARAM_NAME),
+                vir::vir_format_identifier!(vcx, "p_Param_{name}"),
                 ty,
                 param_ty,
             );
-            let unwrap = vcx.mk_adt_destructor(
-                vir::vir_format!(vcx, "p_{}_{name}_index", Self::PARAM_NAME),
-                param_ty,
-                ty,
-            );
+            let unwrap =
+                vcx.mk_adt_destructor(vir::vir_format!(vcx, "p_Param_{name}_index"), param_ty, ty);
             let wrap_constructor = vcx.mk_adt_constructor(
                 wrap.name().to_str(),
                 vcx.alloc_slice(&[vcx.mk_local_decl(unwrap.name, ty)]),
@@ -247,9 +236,8 @@ impl TaskEncoder for LifetimeSelectorEnc {
             return;
         }
         vir::with_vcx(|vcx| {
-            let param_all = vir::vir_format!(vcx, "p_{}_all", Self::PARAM_NAME);
             let no_fields: &[vir::LocalDeclDyn<'vir>] = &[];
-            let mut constructors = vec![vcx.mk_adt_constructor(param_all, no_fields)];
+            let mut constructors = vec![vcx.mk_adt_constructor("p_Param_all", no_fields)];
             for decls in outputs.into_iter().flatten() {
                 program.add_adt(decls.adt);
                 for cast in decls.casts {
@@ -258,10 +246,10 @@ impl TaskEncoder for LifetimeSelectorEnc {
                 constructors.push(decls.wrap);
             }
             let unknown_args =
-                vcx.alloc_array(&[vcx.mk_local_decl(Self::UNKNOWN_ID, vir::TYPE_INT)]);
-            constructors.push(vcx.mk_adt_constructor(Self::UNKNOWN_NAME, unknown_args));
+                vcx.alloc_array(&[vcx.mk_local_decl("p_Param_Unknown_id", vir::TYPE_INT)]);
+            constructors.push(vcx.mk_adt_constructor("p_Param_Unknown", unknown_args));
             program.add_adt(vcx.mk_adt(
-                vir::ViperIdent::new(vcx.alloc_str(&Self::adt_name(Self::PARAM_NAME))),
+                vir::ViperIdent::new(vcx.alloc_str(&Self::adt_name("Param"))),
                 &[],
                 vcx.alloc_slice(&constructors),
             ));
