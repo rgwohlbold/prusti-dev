@@ -9,7 +9,6 @@
 026_ref_in_struct.rs
 028_ranged_slice.rs
 032_deflate64_inputbuffer_advance.rs
-033_hashtable_shrink_to_fit.rs
 035_miniz_oxide_new_output_buffer.rs
 037_demo_loop.rs
 039_cfi.rs
