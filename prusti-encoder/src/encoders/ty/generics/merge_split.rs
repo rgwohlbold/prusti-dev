@@ -98,7 +98,7 @@ impl TaskEncoder for MergeSplitEnc {
             let consts = args.get_const();
             let k = vcx.mk_local_ex(k_decl);
             let pred = ind.predicate;
-            let acc = |key: vir::ExprSnap<'vir>, sel: vir::ExprSel<'vir>| {
+            let acc = |key: vir::ExprSnap<'vir>, sel: vir::ExprLifetimeSelector<'vir>| {
                 vir::expr! { vcx; acc([pred](key, [..[tys]], [..[consts]], sel)) }
             };
             // Outermost first, so that each key's extensions are framed by the

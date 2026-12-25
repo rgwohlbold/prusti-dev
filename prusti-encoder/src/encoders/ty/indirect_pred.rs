@@ -23,9 +23,26 @@ pub struct IndirectPredEnc;
 
 #[derive(Debug, Clone, Copy)]
 pub struct IndirectPredRef<'vir> {
-    pub predicate: PredicateIdn<'vir, (vir::Snap, vir::ManyTyVal, vir::ManyCSnap, vir::Sel)>,
+    pub predicate: PredicateIdn<
+        'vir,
+        (
+            vir::Snap,
+            vir::ManyTyVal,
+            vir::ManyCSnap,
+            vir::LifetimeSelector,
+        ),
+    >,
     /// `k` extended by `sel`, reading current referents through `p_X_ind(k, T.., sel)`.
-    pub extend: FunctionIdn<'vir, (vir::Snap, vir::ManyTyVal, vir::ManyCSnap, vir::Sel), vir::Snap>,
+    pub extend: FunctionIdn<
+        'vir,
+        (
+            vir::Snap,
+            vir::ManyTyVal,
+            vir::ManyCSnap,
+            vir::LifetimeSelector,
+        ),
+        vir::Snap,
+    >,
     /// `s` with positions in `sel` taken from `t` (other positions collapsed).
     pub graft: FunctionIdn<
         'vir,
@@ -34,7 +51,7 @@ pub struct IndirectPredRef<'vir> {
             vir::ManyTyVal,
             vir::ManyCSnap,
             vir::Snap,
-            vir::Sel,
+            vir::LifetimeSelector,
         ),
         vir::Snap,
     >,
@@ -57,7 +74,7 @@ pub type ElementPredIdn<'vir> = PredicateIdn<
         vir::PSnap,
         vir::ManyTyVal,
         vir::ManyCSnap,
-        vir::Sel,
+        vir::LifetimeSelector,
     ),
 >;
 
@@ -72,7 +89,7 @@ impl<'vir> IndirectPredRef<'vir> {
         key: vir::ExprSnap<'vir>,
         tys: &'vir [vir::ExprTyVal<'vir>],
         consts: &'vir [vir::ExprCSnap<'vir>],
-        sel: vir::ExprSel<'vir>,
+        sel: vir::ExprLifetimeSelector<'vir>,
     ) -> vir::ExprSnap<'vir> {
         if vir::simplify::syntactic_eq(snap.as_dyn(), key.as_dyn()) {
             self.extend.call()(snap, tys, consts, sel)
@@ -92,7 +109,7 @@ struct Subquery<'vir> {
     /// Whether the query selects this position, or positions of it for a type parameter.
     guard: vir::ExprBool<'vir>,
     /// For a type parameter, the positions of it that the query selects, where `guard` holds.
-    tail: Option<vir::ExprSel<'vir>>,
+    tail: Option<vir::ExprLifetimeSelector<'vir>>,
 }
 
 impl<'vir> Subquery<'vir> {
@@ -104,7 +121,7 @@ impl<'vir> Subquery<'vir> {
         graph: &EnclosureGraph<'vir>,
         p: LifetimePosition,
         deps: &mut TaskEncoderDependencies<'vir, E>,
-    ) -> Result<vir::ExprSel<'vir>, EncodeFullError<'vir, E>> {
+    ) -> Result<vir::ExprLifetimeSelector<'vir>, EncodeFullError<'vir, E>> {
         path_selector(field_ty, graph.path(p), self.tail, deps)
     }
 
@@ -126,7 +143,7 @@ type Field<'vir> = (
 impl IndirectPredEnc {
     fn subqueries<'vir>(
         ty: RustTy<'vir>,
-        sel: vir::ExprSel<'vir>,
+        sel: vir::ExprLifetimeSelector<'vir>,
         deps: &mut TaskEncoderDependencies<'vir, Self>,
     ) -> Result<Vec<Subquery<'vir>>, EncodeFullError<'vir, Self>> {
         let graph = deps.require_dep::<LifetimePositionEnc>(RustTyDecomposition::identity(ty))?;
@@ -202,7 +219,7 @@ impl IndirectPredEnc {
         field_ty: RustTyDecomposition<'vir>,
         snap: vir::ExprSnap<'vir>,
         key: vir::ExprSnap<'vir>,
-        sel: vir::ExprSel<'vir>,
+        sel: vir::ExprLifetimeSelector<'vir>,
         deps: &mut TaskEncoderDependencies<'vir, Self>,
     ) -> Result<vir::ExprSnap<'vir>, EncodeFullError<'vir, Self>> {
         let field_ind = deps.require_ref::<IndirectPredEnc>(field_ty.ty)?;
@@ -439,7 +456,7 @@ impl IndirectPredEnc {
                 vir::ManyTyVal,
                 vir::ManyCSnap,
                 vir::Snap,
-                vir::Sel,
+                vir::LifetimeSelector,
             ),
             vir::Snap,
         >,

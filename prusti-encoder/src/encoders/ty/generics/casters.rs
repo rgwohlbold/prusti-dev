@@ -392,8 +392,15 @@ pub struct IndirectCasters<'vir> {
     pub make_concrete: IndirectCastIdn<'vir>,
 }
 
-pub type IndirectCastIdn<'vir> =
-    MethodIdn<'vir, (vir::Snap, vir::ManyTyVal, vir::ManyCSnap, vir::Sel)>;
+pub type IndirectCastIdn<'vir> = MethodIdn<
+    'vir,
+    (
+        vir::Snap,
+        vir::ManyTyVal,
+        vir::ManyCSnap,
+        vir::LifetimeSelector,
+    ),
+>;
 
 impl<'vir> task_encoder::OutputRefAny for IndirectCasters<'vir> {}
 
