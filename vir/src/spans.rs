@@ -233,12 +233,14 @@ impl<'tcx> VirCtxt<'tcx> {
         self.spans.borrow().early_errors.clone()
     }
 
-    /// Attempt to backtranslate the given error at the given position.
+    /// Attempt to backtranslate the given error at the given position. Viper's
+    /// `message` is shown if no handler is found.
     pub fn backtranslate(
         &self,
         error_kind: &str,
         offending_pos_id: usize,
         reason_pos_id: Option<usize>,
+        message: &str,
     ) -> Vec<PrustiError> {
         let manager = self.spans.borrow();
         let reason_span_opt = reason_pos_id
@@ -278,7 +280,7 @@ impl<'tcx> VirCtxt<'tcx> {
             .get(offending_pos_id)
             .map(|vir_span| vir_span.span)
             .unwrap_or(DUMMY_SP);
-        vec![PrustiError::internal(format!("A verification error occurred, but it could not be backtranslated: no handler found for error kind: {error_kind}."), span.into())]
+        vec![PrustiError::internal(format!("A verification error occurred, but it could not be backtranslated: no handler found for error kind: {error_kind}. Viper reported: {message}"), span.into())]
     }
 
     /// Attempt to backtranslate a position id to a rust span
