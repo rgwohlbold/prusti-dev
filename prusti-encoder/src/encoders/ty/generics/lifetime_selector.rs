@@ -39,7 +39,7 @@ impl<'vir> ParamSelector<'vir> {
     /// Predicate testing whether `sel` picks this argument's positions.
     pub fn selects(self, sel: vir::ExprSel<'vir>) -> vir::ExprBool<'vir> {
         vir::with_vcx(|vcx| match self {
-            ParamSelector::Lifetime(lifetime) => vcx.mk_eq_expr(sel, lifetime()),
+            ParamSelector::Lifetime(lifetime) => vir::expr! { vcx; (sel) == ([lifetime]()) },
             ParamSelector::Type { constructor, .. } => {
                 vcx.mk_adt_discriminator_expr(sel, constructor.name().to_str())
             }
@@ -209,12 +209,13 @@ impl TaskEncoder for LifetimeSelectorEnc {
             // `p_Param_X(p_X_all())` is unreachable as a valid selector.
             let s_decl = vcx.mk_local_decl("s", ty);
             let s = vcx.mk_local_ex(s_decl);
-            let is_all = vcx.mk_eq_expr(s, all());
-            let make_generic_body = vcx.mk_ternary_expr(is_all, param_all(), wrap(s));
+            let make_generic_body =
+                vir::expr! { vcx; ((s) == ([all]())) ? ([param_all]()) : ([wrap](s)) };
             let p_decl = vcx.mk_local_decl("p", param_ty);
             let p = vcx.mk_local_ex(p_decl);
             let p_is_all = vcx.mk_adt_discriminator_expr(p, param_all.name().to_str());
-            let make_concrete_body = vcx.mk_ternary_expr(p_is_all, all(), unwrap.call()(p));
+            let make_concrete_body =
+                vir::expr! { vcx; (p_is_all) ? ([all]()) : ([unwrap.call()(p)]) };
             let casts = [
                 vcx.mk_function(
                     make_generic,
