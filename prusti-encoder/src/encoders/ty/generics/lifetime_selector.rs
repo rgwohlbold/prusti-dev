@@ -40,9 +40,7 @@ impl<'vir> ParamSelector<'vir> {
     pub fn selects(self, sel: vir::ExprLifetimeSelector<'vir>) -> vir::ExprBool<'vir> {
         vir::with_vcx(|vcx| match self {
             ParamSelector::Lifetime(lifetime) => vir::expr! { vcx; (sel) == ([lifetime]()) },
-            ParamSelector::Type { constructor, .. } => {
-                vcx.mk_adt_discriminator_expr(sel, constructor.name().to_str())
-            }
+            ParamSelector::Type { constructor, .. } => vir::expr! { vcx; (sel).is([constructor]) },
         })
     }
 }
@@ -207,27 +205,17 @@ impl TaskEncoder for LifetimeSelectorEnc {
 
             // Maps `p_X_all()` <-> `p_Param_all()` and wraps all other selectors;
             // `p_Param_X(p_X_all())` is unreachable as a valid selector.
-            let s_decl = vcx.mk_local_decl("s", ty);
-            let s = vcx.mk_local_ex(s_decl);
+            let s = vcx.mk_local_decl("s", ty);
             let make_generic_body =
                 vir::expr! { vcx; ((s) == ([all]())) ? ([param_all]()) : ([wrap](s)) };
-            let p_decl = vcx.mk_local_decl("p", param_ty);
-            let p = vcx.mk_local_ex(p_decl);
-            let p_is_all = vcx.mk_adt_discriminator_expr(p, param_all.name().to_str());
+            let p = vcx.mk_local_decl("p", param_ty);
             let make_concrete_body =
-                vir::expr! { vcx; (p_is_all) ? ([all]()) : ([unwrap.call()(p)]) };
+                vir::expr! { vcx; ((p).is([param_all])) ? ([all]()) : ([unwrap](p)) };
             let casts = [
-                vcx.mk_function(
-                    make_generic,
-                    (s_decl,),
-                    &[],
-                    &[],
-                    None,
-                    Some(make_generic_body),
-                ),
+                vcx.mk_function(make_generic, (s,), &[], &[], None, Some(make_generic_body)),
                 vcx.mk_function(
                     make_concrete,
-                    (p_decl,),
+                    (p,),
                     &[],
                     &[],
                     None,
