@@ -428,6 +428,10 @@ macro_rules! expr_inner {
         $crate::expr_inner!(@expr_one; $($base)*),
         $crate::expr_inner!(@expr_one; $($index)*),
     ) };
+    (@expr_one; ( $($e:tt)+ ).is([ $cons:expr ])) => { vcx!().mk_adt_discriminator_expr(
+        $crate::expr_inner!(@expr_one; $($e)*),
+        $crate::CallableIdn::name(&$cons).to_str(),
+    ) };
     (@expr_one; ! ( $($inner:tt)+ )) => { $crate::CastType::inner_cast_ty::<$crate::Bool>(
         vcx!().mk_unary_op_expr(
             $crate::UnOpKind::Not,

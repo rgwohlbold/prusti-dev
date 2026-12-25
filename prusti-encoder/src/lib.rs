@@ -21,14 +21,17 @@ use crate::encoders::{
     custom::{PairUseEnc, ReadPermEnc},
     ty::{
         generics::{
-            GArgsCastEnc,
+            GArgsCastEnc, IndirectCastersEnc,
             builtin_impls::BuiltinImplEnc,
+            lifetime_selector::LifetimeSelectorEnc,
+            merge_split::MergeSplitEnc,
             r#trait::{AssocTypeBoundEnc, TraitEnc},
             trait_fn::TraitFnEnc,
             trait_impls::{
                 TraitImplConditionEnc, TraitImplDefaultFnEnc, TraitImplEnc, TraitImplItemEnc,
             },
         },
+        indirect_pred::IndirectPredEnc,
         interpretation::{bitvec::BitVecEnc, float::FloatLitEnc, float_conv::FloatBitVecConvEnc},
         lifted::TyConstructorEnc,
     },
@@ -137,6 +140,10 @@ pub fn test_entrypoint<'tcx>(
     TraitEnc::emit_outputs(&mut program);
     AssocTypeBoundEnc::emit_outputs(&mut program);
     BuiltinImplEnc::emit_outputs(&mut program);
+    LifetimeSelectorEnc::emit_outputs(&mut program);
+    IndirectPredEnc::emit_outputs(&mut program);
+    IndirectCastersEnc::emit_outputs(&mut program);
+    MergeSplitEnc::emit_outputs(&mut program);
     TraitFnEnc::emit_outputs(&mut program);
     TraitImplEnc::emit_outputs(&mut program);
     TraitImplConditionEnc::emit_outputs(&mut program);
