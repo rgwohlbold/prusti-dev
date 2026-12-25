@@ -16,8 +16,9 @@ use super::{
     indirect_pred::{IndirectPredEnc, IndirectPredRef},
 };
 
-/// The predicates of the nodes on places of a type: one `p_T_ind` per
-/// occurrence of the node's generalized lifetime in the type.
+/// Maps a type's PCG lifetime projection nodes (for a region or `RegionsIn(T)`)
+/// to their Viper indirect predicates (`p_T_ind`), keys, and deep snapshots --
+/// one `p_T_ind` per position where the lifetime occurs in the type.
 #[derive(Debug, Clone)]
 pub struct NodePredicates<'vir> {
     ty: RustTyDecomposition<'vir>,
@@ -43,7 +44,11 @@ impl<'vir> NodePredicates<'vir> {
         })
     }
 
-    fn acc(&self, key: vir::ExprSnap<'vir>, sel: vir::ExprSel<'vir>) -> vir::ExprBool<'vir> {
+    fn acc(
+        &self,
+        key: vir::ExprSnap<'vir>,
+        sel: vir::ExprLifetimeSelector<'vir>,
+    ) -> vir::ExprBool<'vir> {
         let pred = self.ind.predicate;
         let (tys, consts) = (self.tys, self.consts);
         vir::expr! { acc([pred](key, [..[tys]], [..[consts]], sel)) }
@@ -266,7 +271,7 @@ impl<'vir> NodePredicates<'vir> {
         self.arg_positions(1)
     }
 
-    pub fn selector(&self, p: LifetimePosition) -> vir::ExprSel<'vir> {
+    pub fn selector(&self, p: LifetimePosition) -> vir::ExprLifetimeSelector<'vir> {
         self.graph.selector(p)
     }
 

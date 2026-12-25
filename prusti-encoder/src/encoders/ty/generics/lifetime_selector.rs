@@ -13,8 +13,8 @@ pub struct LifetimeSelectorEnc;
 
 #[derive(Debug, Clone, Copy)]
 pub struct LifetimeSelector<'vir> {
-    pub ty: vir::TypeSel<'vir>,
-    pub all: FunctionIdn<'vir, (), vir::Sel>,
+    pub ty: vir::TypeLifetimeSelector<'vir>,
+    pub all: FunctionIdn<'vir, (), vir::LifetimeSelector>,
     /// Selector constructor for each generic parameter of `X` (at its generic
     /// parameter index); `None` for const parameters.
     pub param_selectors: &'vir [Option<ParamSelector<'vir>>],
@@ -26,18 +26,18 @@ pub struct LifetimeSelector<'vir> {
 #[derive(Debug, Clone, Copy)]
 pub enum ParamSelector<'vir> {
     /// `p_X_lft_i()` -- selects a lifetime parameter directly.
-    Lifetime(FunctionIdn<'vir, (), vir::Sel>),
+    Lifetime(FunctionIdn<'vir, (), vir::LifetimeSelector>),
     /// `p_X_ty_j(s)` -- selects lifetime(s) inside a type parameter, with
     /// `accessor` projecting out the inner `p_Param_lft_index`.
     Type {
-        constructor: FunctionIdn<'vir, vir::Sel, vir::Sel>,
-        accessor: vir::AdtDestructor<'vir, vir::Sel, vir::Sel>,
+        constructor: FunctionIdn<'vir, vir::LifetimeSelector, vir::LifetimeSelector>,
+        accessor: vir::AdtDestructor<'vir, vir::LifetimeSelector, vir::LifetimeSelector>,
     },
 }
 
 impl<'vir> ParamSelector<'vir> {
     /// Predicate testing whether `sel` picks this argument's positions.
-    pub fn selects(self, sel: vir::ExprSel<'vir>) -> vir::ExprBool<'vir> {
+    pub fn selects(self, sel: vir::ExprLifetimeSelector<'vir>) -> vir::ExprBool<'vir> {
         vir::with_vcx(|vcx| match self {
             ParamSelector::Lifetime(lifetime) => vir::expr! { vcx; (sel) == ([lifetime]()) },
             ParamSelector::Type { constructor, .. } => {
@@ -51,10 +51,10 @@ impl<'vir> ParamSelector<'vir> {
 /// selectors of `X` and `p_Param_all()`).
 #[derive(Debug, Clone, Copy)]
 pub struct LifetimeSelectorCasts<'vir> {
-    pub make_generic: FunctionIdn<'vir, vir::Sel, vir::Sel>,
-    pub make_concrete: FunctionIdn<'vir, vir::Sel, vir::Sel>,
+    pub make_generic: FunctionIdn<'vir, vir::LifetimeSelector, vir::LifetimeSelector>,
+    pub make_concrete: FunctionIdn<'vir, vir::LifetimeSelector, vir::LifetimeSelector>,
     /// `p_Param_X(s)`, wrapping a selector of `X` into `p_Param_lft_index`.
-    wrap: FunctionIdn<'vir, vir::Sel, vir::Sel>,
+    wrap: FunctionIdn<'vir, vir::LifetimeSelector, vir::LifetimeSelector>,
 }
 
 impl<'vir> task_encoder::OutputRefAny for LifetimeSelector<'vir> {}
@@ -75,9 +75,9 @@ impl LifetimeSelectorEnc {
         format!("p_{name}_lft_index")
     }
 
-    fn selector_ty<'vir>(name: &str) -> vir::TypeSel<'vir> {
+    fn selector_ty<'vir>(name: &str) -> vir::TypeLifetimeSelector<'vir> {
         vir::with_vcx(|vcx| {
-            vir::DomainIdn::<vir::Sel>::new(
+            vir::DomainIdn::<vir::LifetimeSelector>::new(
                 vir::ViperIdent::new(vcx.alloc_str(&Self::adt_name(name))),
                 0,
             )()
@@ -287,9 +287,9 @@ impl TaskEncoder for LifetimeSelectorEnc {
 pub fn path_selector<'vir, E: TaskEncoder>(
     ty: RustTyDecomposition<'vir>,
     path: &[usize],
-    tail: Option<vir::ExprSel<'vir>>,
+    tail: Option<vir::ExprLifetimeSelector<'vir>>,
     deps: &mut TaskEncoderDependencies<'vir, E>,
-) -> Result<vir::ExprSel<'vir>, EncodeFullError<'vir, E>> {
+) -> Result<vir::ExprLifetimeSelector<'vir>, EncodeFullError<'vir, E>> {
     let selector = deps.require_ref::<LifetimeSelectorEnc>(ty.ty)?;
     let Some((&arg, rest)) = path.split_first() else {
         return Ok(match tail {

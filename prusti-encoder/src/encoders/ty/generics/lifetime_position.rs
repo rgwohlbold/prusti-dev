@@ -42,7 +42,7 @@ pub struct EnclosureGraph<'vir> {
     /// For each position, its enclosing positions transitively, outermost first.
     ancestors: IndexVec<LifetimePosition, Vec<LifetimePosition>>,
     /// Cached selector for each position (see [`path_selector`]).
-    selectors: IndexVec<LifetimePosition, vir::ExprSel<'vir>>,
+    selectors: IndexVec<LifetimePosition, vir::ExprLifetimeSelector<'vir>>,
 }
 
 impl<'vir> EnclosureGraph<'vir> {
@@ -65,7 +65,7 @@ impl<'vir> EnclosureGraph<'vir> {
         self.lifetimes[p]
     }
 
-    pub fn selector(&self, p: LifetimePosition) -> vir::ExprSel<'vir> {
+    pub fn selector(&self, p: LifetimePosition) -> vir::ExprLifetimeSelector<'vir> {
         self.selectors[p]
     }
 
