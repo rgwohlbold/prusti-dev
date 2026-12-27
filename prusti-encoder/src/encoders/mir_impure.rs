@@ -252,6 +252,10 @@ where
     /// (intrinsics, `prusti_contracts` builtins) and thus
     /// created no wand to apply on expiry.
     pub wandless_calls: FxHashSet<mir::BasicBlock>,
+    /// The snapshots of the places that a weakening to Write exhaled, saved
+    /// before the exhale: the keys of the predicates of their nodes, which
+    /// they may still have, are read from them (see `place_read_in`).
+    pub weakened: FxHashMap<Place<'vir>, vir::ExprSnap<'vir>>,
     pub from_to_vars: FromToVars<'vir>,
 
     // for the current basic block
@@ -1687,6 +1691,17 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 && !self.is_expanded_in(*parent, pcg)
         });
         let Some((parent, elem)) = parent else {
+            // A place weakened to Write has its snapshot from before the
+            // weakening.
+            if let MaybeLabelledPlace::Current(current) = place
+                && let Some(&saved) = self.weakened.get(&current)
+                && matches!(
+                    pcg.place_capability(current, ctxt),
+                    None | Some(CapabilityKind::Write)
+                )
+            {
+                return Ok(PlaceRead::Held(saved));
+            }
             return Ok(PlaceRead::Held(self.place_snap(place)?));
         };
         let parent_ty = parent.ty(ctxt);
@@ -3080,6 +3095,21 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         }
 
         let place_ty_out = self.ty_use_impure(place_ty.ty);
+
+        let ctxt = self.pcg_ctxt();
+        let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> = ctxt.extract_regions(place_ty.ty);
+        if !lifetimes.is_empty() {
+            let snap = self.encode_place_with_snap(place)?.1;
+            let saved = match self.weakened.get(&place) {
+                Some(&saved) => saved,
+                None => {
+                    let saved = self.new_tmp(place_ty_out.snapshot());
+                    self.weakened.insert(place, saved);
+                    saved
+                }
+            };
+            self.stmt(self.vcx.mk_pure_assign_stmt(saved, snap));
+        }
 
         let place_enc = self.encode_place(place)?;
         comment!(self, "exhale due to weaken to Write");

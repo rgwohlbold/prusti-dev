@@ -360,6 +360,7 @@ impl TaskEncoder for MethodEnc {
                     label_ctr: 0,
                     call_labels: Default::default(),
                     wandless_calls: Default::default(),
+                    weakened: Default::default(),
                     from_to_vars: Default::default(),
 
                     current_block: None,
