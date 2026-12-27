@@ -795,13 +795,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .map(|node| (node.base(), node.region_idx()))
             .collect();
         // A node holds its predicates unless an edge passes them on. A
-        // borrower's edge into its lender's future node does so only once the
-        // future node becomes current.
+        // borrower's edge into its lender's future node, and a part's edge
+        // into its base's future node, do so only once the future node
+        // becomes current.
         let passed_on = graph
             .edges()
             .filter(|edge| match edge.kind() {
                 BorrowPcgEdgeKind::BorrowFlow(flow) => {
-                    !(flow.kind().is_future_from_borrow()
+                    !((flow.kind().is_future_from_borrow()
+                        || flow.kind().is_future_from_expansion())
                         && flow.short().label() == Some(LifetimeProjectionLabel::Future))
                 }
                 _ => true,
