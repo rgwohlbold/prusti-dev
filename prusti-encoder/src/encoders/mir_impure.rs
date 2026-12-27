@@ -256,6 +256,7 @@ where
     /// before the exhale: the keys of the predicates of their nodes, which
     /// they may still have, are read from them (see `place_read_in`).
     pub weakened: FxHashMap<Place<'vir>, vir::ExprSnap<'vir>>,
+    pub weakened_decls: Vec<vir::LocalDecl<'vir, vir::Snap>>,
     pub from_to_vars: FromToVars<'vir>,
 
     // for the current basic block
@@ -3103,7 +3104,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             let saved = match self.weakened.get(&place) {
                 Some(&saved) => saved,
                 None => {
-                    let saved = self.new_tmp(place_ty_out.snapshot());
+                    // Declared at the start of the method: the
+                    // snapshot is read in later blocks.
+                    let name = vir::vir_format!(self.vcx, "_weakened{}", self.weakened.len());
+                    let local =
+                        vir::vir_local_decl! { self.vcx; [name] : [place_ty_out.snapshot()] };
+                    self.weakened_decls.push(local);
+                    let saved = self.vcx.mk_local_ex(local);
                     self.weakened.insert(place, saved);
                     saved
                 }
