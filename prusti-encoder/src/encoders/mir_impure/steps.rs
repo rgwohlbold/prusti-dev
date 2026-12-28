@@ -135,10 +135,6 @@ pub(super) struct PlanningCtxt<'vir> {
     pub(super) renames: Renames<'vir>,
     /// The future nodes the phase makes current, with their current names.
     pub(super) currents: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
-    /// The nodes after the calls whose edges the actions before removed, by
-    /// the nodes before the calls that the wands' applications gave their
-    /// predicates.
-    pub(super) given_back: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
 }
 
 impl<'vir> PlanningCtxt<'vir> {
@@ -163,7 +159,6 @@ impl<'vir> PlanningCtxt<'vir> {
     /// take from it is planned: its current name if the phase makes it
     /// current, else its name after the actions before.
     pub(super) fn borrower_name(&self, borrower: NodeLp<'vir>) -> NodeLp<'vir> {
-        let borrower = self.given_back.get(&borrower).copied().unwrap_or(borrower);
         self.currents
             .get(&borrower)
             .or_else(|| self.renames.get(&borrower))
@@ -419,55 +414,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 PcgNode::LifetimeProjection(node) => Some(node),
                 PcgNode::Place(_) => None,
             })
-    }
-
-    /// Records what removing a call's `edge` gives back, if it applies the
-    /// call's wands: each argument's node before the call gets what its node
-    /// after the call held (see `PlanningCtxt::given_back`).
-    pub(super) fn record_given_back(
-        &mut self,
-        cx: &mut PlanningCtxt<'vir>,
-        edge: &BorrowPcgEdge<'vir>,
-    ) -> EncodeResult<'vir, (), E> {
-        let BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(FunctionCallOrLoop::FunctionCall(
-            call_edge,
-        ))) = edge.kind()
-        else {
-            return Ok(());
-        };
-        if self
-            .wandless_calls
-            .contains(&call_edge.metadata().location().block)
-        {
-            return Ok(());
-        }
-        let ctxt = self.pcg_ctxt();
-        let inputs = edge
-            .blocked_nodes(ctxt)
-            .filter_map(|node| match node {
-                PcgNode::LifetimeProjection(node) => local_node(node),
-                PcgNode::Place(_) => None,
-            })
-            .collect::<Vec<_>>();
-        let outputs = edge
-            .blocked_by_nodes(ctxt)
-            .filter_map(|node| match node {
-                PcgNode::LifetimeProjection(node) => Some(node),
-                PcgNode::Place(_) => None,
-            })
-            .collect::<Vec<_>>();
-        for output in outputs {
-            // Only what the application takes (see `apply_wands_effects`).
-            if self.top_level(output)?.is_empty() {
-                continue;
-            }
-            if let Some(&input) = inputs.iter().find(|input| {
-                input.base() == output.base() && input.region_idx() == output.region_idx()
-            }) {
-                cx.given_back.insert(output, input);
-            }
-        }
-        Ok(())
     }
 
     /// The steps of adding or removing `edge`, guarded by its condition.

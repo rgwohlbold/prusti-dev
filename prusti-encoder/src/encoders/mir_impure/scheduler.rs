@@ -10,7 +10,7 @@ use std::{cmp::Reverse, collections::BinaryHeap, hash::Hash};
 use pcg::{
     action::PcgAction,
     borrow_pcg::{
-        action::{BorrowPcgActionKind, PermissionSemantics},
+        action::BorrowPcgActionKind,
         borrow_pcg_edge::BorrowPcgEdge,
         edge::{abstraction::FunctionCallOrLoop, kind::BorrowPcgEdgeKind},
         edge_data::{EdgeData, NodeReplacement},
@@ -557,14 +557,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let mut renames_before = Vec::with_capacity(actions.len());
         for action in actions {
             renames_before.push(cx.renames.clone());
-            if let PcgAction::Borrow(borrow) = action
-                && let BorrowPcgActionKind::RemoveEdge {
-                    edge,
-                    semantics: PermissionSemantics::Return,
-                } = borrow.kind()
-            {
-                self.record_given_back(cx, edge)?;
-            }
             cx.record_renames(renamed_nodes(action));
             for (from, to) in renamed_nodes(action).iter().filter_map(renamed_local) {
                 if from.label() == Some(LifetimeProjectionLabel::Future) && to.label().is_none() {
