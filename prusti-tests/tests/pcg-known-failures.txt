@@ -100,3 +100,6 @@
 244_loop_read_deref_mut_field.rs
 247_call_result_edges.rs
 251_closure_capture_borrow_flow.rs
+272_field_borrow_moved_out_of_result.rs
+253_normalize.rs
+271_raw_pointer_reborrow.rs
