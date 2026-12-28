@@ -492,11 +492,7 @@ impl<'vir> WandEncOutput<'vir> {
 
     /// The inputs whose post-states are on the left side of a wand.
     fn post_state_inputs(&self) -> Vec<FunctionShapeInput<Generalized>> {
-        let targets = self
-            .wands
-            .iter()
-            .flat_map(|wand| wand.lhs.iter().copied())
-            .collect::<FxHashSet<_>>();
+        let targets = self.left_sides().collect::<FxHashSet<_>>();
         self.inputs()
             .filter(|g| targets.contains(&g.to_function_shape_node()))
             .collect()
@@ -1164,6 +1160,12 @@ impl<'vir> WandEncOutput<'vir> {
 
     pub fn viper_wands(&self) -> Vec<WandData<'vir>> {
         self.wands.clone()
+    }
+
+    /// The lifetime projections on the left sides of the wands: the result's,
+    /// and the post-states of arguments that keep them in a wand.
+    pub fn left_sides(&self) -> impl Iterator<Item = WandLhsKey> + '_ {
+        self.wands.iter().flat_map(|wand| wand.lhs.iter().copied())
     }
 
     /// All lifetime projections in the arguments that are blocked by any of the
