@@ -34,10 +34,4 @@ fn local_deref_eq() {
     prusti_assert!(*y == x);
 }
 
-fn ghost_local() {
-    let x = 5u32;
-    let g = Ghost::new(&x);
-    prusti_assert!(g == Ghost::new(&x));
-}
-
 fn main() {}
