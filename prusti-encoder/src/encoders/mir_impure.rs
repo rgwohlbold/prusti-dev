@@ -1784,12 +1784,17 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             })
     }
 
-    /// The current places into whose lifetime projections the PCG state `pcg`
-    /// has expanded the current lifetime projection of the current `place`:
+    /// The places into whose lifetime projections the PCG state `pcg`
+    /// has expanded the unlabelled lifetime projection of `place`:
     /// a view that reading through `place` creates, and keeps after `place`
-    /// is collapsed again. While it is expanded, the predicates of the parts
-    /// hold what `place` refers to, not those of `place`.
-    fn view_parts_in(&self, place: Place<'vir>, pcg: &Pcg<'_, 'vir>) -> Vec<Place<'vir>> {
+    /// is collapsed again or labelled. While it is expanded, the predicates
+    /// of the parts hold what `place` refers to, not those of `place`.
+    fn view_parts_in(
+        &self,
+        place: MaybeLabelledPlace<'vir>,
+        pcg: &Pcg<'_, 'vir>,
+    ) -> Vec<MaybeLabelledPlace<'vir>> {
+        let label = pcg::pcg::MaybeHasLocation::location(&place);
         pcg.borrow_pcg()
             .graph()
             .edges()
@@ -1797,7 +1802,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 BorrowPcgEdgeKind::BorrowPcgExpansion(expansion)
                     if let PcgNode::LifetimeProjection(base) = expansion.base()
                         && base.label().is_none()
-                        && base.base() == MaybeLabelledPlace::Current(place) =>
+                        && base.base() == place =>
                 {
                     Some(expansion.expansion())
                 }
@@ -1805,8 +1810,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             })
             .flatten()
             .filter_map(|part| match part {
-                PcgNode::LifetimeProjection(part) => part.base().as_current_place(),
-                PcgNode::Place(_) => None,
+                PcgNode::LifetimeProjection(part)
+                    if pcg::pcg::MaybeHasLocation::location(&part.base()) == label =>
+                {
+                    Some(part.base())
+                }
+                _ => None,
             })
             .collect()
     }
@@ -1853,10 +1862,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         .is_empty()
                 {
                     snap
-                } else if let MaybeLabelledPlace::Current(current) = place
-                    && !self.view_parts_in(current, pcg).is_empty()
-                {
-                    self.view_value(current, snap, pcg)?
+                } else if !self.view_parts_in(place, pcg).is_empty() {
+                    self.view_value(place, snap, pcg)?
                 } else {
                     let created_since = self
                         .nodes_created_after(place, |label| Some(label.snapshot_location()) == at);
@@ -1907,12 +1914,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// its variant's value.
     fn view_value(
         &mut self,
-        place: Place<'vir>,
+        place: MaybeLabelledPlace<'vir>,
         snap: vir::ExprSnap<'vir>,
         pcg: &Pcg<'_, 'vir>,
     ) -> EncodeResult<'vir, vir::ExprSnap<'vir>, E> {
         let ctxt = self.pcg_ctxt();
-        let ty = place.ty(ctxt);
+        let raw = place.place();
+        let ty = raw.ty(ctxt);
         let parts = self.view_parts_in(place, pcg);
         if parts.is_empty() {
             let decomposition = RustTyDecomposition::from_ty(ty.ty, self.def_id);
@@ -1920,9 +1928,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         }
         if ty.ty.is_enum() && ty.variant_index.is_none() {
             let variant = parts.into_iter().find(|part| {
-                part.projection.len() == place.projection.len() + 1
+                part.place().projection.len() == raw.projection.len() + 1
                     && matches!(
-                        part.projection.last(),
+                        part.place().projection.last(),
                         Some(mir::ProjectionElem::Downcast(..))
                     )
             });
@@ -1936,21 +1944,21 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         }
         // A box holds its referent in its snapshot, as a struct holds a field.
         if ty.ty.is_box() {
-            let deref = place.project_deref(ctxt);
-            if !parts.contains(&deref) {
+            let deref = raw.project_deref(ctxt);
+            let Some(&deref_part) = parts.iter().find(|part| part.place() == deref) else {
                 return Err(EncodeFullError::unsupported(
                     format!("INTERNAL ERROR: no referent in the view of `{place:?}`"),
                     vec![self.current_span()],
                 ));
-            }
+            };
             let pure = self.ty_use_pure(ty.ty).expect_structlike();
             let referent = pure.box_value_access(snap.downcast_ty());
-            let referent = self.view_value(deref, referent, pcg)?;
+            let referent = self.view_value(deref_part, referent, pcg)?;
             return Ok(pure
                 .with_box_value(snap.downcast_ty(), referent)
                 .upcast_ty());
         }
-        let fields = place.expand_field(None, ctxt).map_err(|_| {
+        let fields = raw.expand_field(None, ctxt).map_err(|_| {
             EncodeFullError::unsupported(
                 format!("INTERNAL ERROR: no fields in the view of `{place:?}`"),
                 vec![self.current_span()],
@@ -1964,11 +1972,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 unreachable!("a field place ends with its field")
             };
             let shallow = variant.fields[index.index()].read(snap.downcast_ty());
-            values.push(if parts.contains(&field) {
-                self.view_value(field, shallow.upcast_ty(), pcg)?
-            } else {
-                shallow.upcast_ty()
-            });
+            values.push(
+                if let Some(&field_part) = parts.iter().find(|part| part.place() == field) {
+                    self.view_value(field_part, shallow.upcast_ty(), pcg)?
+                } else {
+                    shallow.upcast_ty()
+                },
+            );
         }
         Ok(variant.field_snaps_to_snap(values).upcast_ty())
     }
