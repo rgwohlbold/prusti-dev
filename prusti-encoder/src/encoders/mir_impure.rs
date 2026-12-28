@@ -48,8 +48,8 @@ use vir::{CastType, CompType, LocalDeclData};
 
 use crate::encoders::{
     self, MirBuiltinUseCastEnc, MirBuiltinUseCastTask, MirPureEnc, MirPureEncTask, PrustiBuiltin,
-    PrustiBuiltinEnc, PrustiBuiltinTask, PureKind, TyUseImpureEnc, WandEnc, WandEncTask,
-    builtin::MirBuiltinUseCastOutput,
+    PureKind, TyUseImpureEnc, WandEnc, WandEncTask,
+    builtin::{GhostOp, MirBuiltinUseCastOutput},
     impure::{WandOldOuter, assert_error_message},
     mir_fn::{CallTaskDescription, RustSignature, SpecBlockKind, SpecBlocks},
     mir_shared::{EncodeResult, PureRvalueEnc, RustcIntrinsic, unsupported_opaque},
@@ -4421,12 +4421,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     .expr
                     .expect_predicate();
                 self.vcx.with_span(span, |vcx| {
-                    let builtin = self.call_builtin(func_def_id, caller_substs, span)?;
-                    let pure = if builtin.is_none() {
-                        self.pure_call_result(func_def_id, caller_substs, args)?
-                    } else {
-                        None
-                    };
+                    let pure = self.pure_call_result(func_def_id, caller_substs, args, span)?;
                     if let Some(pure) = pure {
                         self.wandless_calls.insert(self.current_block.unwrap());
                         let return_ty = destination.ty(self.local_decls, self.vcx.tcx()).ty;
@@ -4436,6 +4431,33 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         // The call returned a value of the return type, therefore
                         // it is inhabited.
                         self.stmt(vcx.mk_inhale_stmt(return_ty_use.inhabited()));
+                        // `Ghost::new(value)` and `ghost_call(&closure, value)`
+                        // wrap `value`: the result's predicates hold its
+                        // predicates. Only for a value of a type parameter,
+                        // which needs no cast into the wrapper's.
+                        if let Some(PrustiBuiltin::Ghost(GhostOp::New | GhostOp::Call)) =
+                            PrustiBuiltin::new(func_def_id, self.gargs(caller_substs))
+                            && let Some(value) = args.last()
+                            && matches!(
+                                value.node.ty(self.local_decls, self.vcx.tcx()).kind(),
+                                ty::Param(_)
+                            )
+                        {
+                            let nodes = NodePredicates::new(
+                                RustTyDecomposition::from_ty(return_ty, self.def_id),
+                                self.deps,
+                            )?;
+                            if nodes.has_body() {
+                                let snap =
+                                    self.encode_place_with_snap(Place::from(*destination))?.1;
+                                let folds = nodes
+                                    .positions()
+                                    .into_iter()
+                                    .map(|p| vcx.mk_fold_stmt(nodes.predicate(p, snap)))
+                                    .collect::<Vec<_>>();
+                                self.stmts(folds);
+                            }
+                        }
                     } else {
                         let func_out = self.deps.require_dep_spanned::<encoders::MethodCallEnc>(
                             CallTaskDescription::new(self.def_id, caller_substs, func_def_id),
@@ -4498,20 +4520,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                             let after =
                                 wands.after_call(vcx, self.deps, &arg_snaps, result, call_ctx)?;
                             self.stmts(after);
-                            // A builtin's result is its value.
-                            if let Some(builtin) = builtin {
-                                let value = self
-                                    .deps
-                                    .require_dep::<PrustiBuiltinEnc>(PrustiBuiltinTask {
-                                        builtin,
-                                        def_id: func_def_id,
-                                        args: call_ctx,
-                                        is_pure: false,
-                                        span: Some(span),
-                                    })?
-                                    .apply(vcx, &arg_snaps);
-                                self.stmt(vcx.mk_inhale_stmt(vcx.mk_eq_expr(result, value)));
-                            }
                         }
                     }
                     Ok(())
@@ -4617,41 +4625,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         Ok(())
     }
 
-    /// The `prusti_contracts` builtin that `func_def_id` is, if any. It is
-    /// called as a method, which gives the result and the arguments the
-    /// predicates of any call, and its value is the builtin's.
-    fn call_builtin(
-        &self,
-        func_def_id: DefId,
-        caller_substs: ty::GenericArgsRef<'vir>,
-        span: Span,
-    ) -> EncodeResult<'vir, Option<PrustiBuiltin>, E> {
-        let Some(builtin) = PrustiBuiltin::new(func_def_id, self.gargs(caller_substs)) else {
-            return Ok(None);
-        };
-        // The spec-only builtins (those gated behind the `prusti` feature)
-        // are rejected in executable code, except in ghost code (the inline
-        // bodies of `ghost!` blocks), where all non-`Spec` builtins are
-        // allowed.
-        let in_ghost_code = self
-            .spec_blocks
-            .ghost
-            .code
-            .contains(&self.current_block.unwrap());
-        if builtin.is_spec_only() && (!in_ghost_code || matches!(builtin, PrustiBuiltin::Spec(_))) {
-            return Err(EncodeFullError::unsupported(
-                format!("`prusti_contracts` builtin {builtin:?} cannot be used in executable code"),
-                vec![span],
-            ));
-        }
-        Ok(Some(builtin))
-    }
-
     fn pure_call_result(
         &mut self,
         func_def_id: DefId,
         caller_substs: ty::GenericArgsRef<'vir>,
         args: &[Spanned<mir::Operand<'vir>>],
+        span: Span,
     ) -> EncodeResult<'vir, Option<vir::ExprSnap<'vir>>, E> {
         // The bodiless `ptr_metadata` intrinsic is only lowered to
         // `UnOp::PtrMetadata` in optimized MIR; do the lowering here.
@@ -4659,6 +4638,38 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let intrinsic = intrinsic.and_then(RustcIntrinsic::from_intrinsic);
         Ok(if let Some(intrinsic) = intrinsic {
             Some(self.encode_intrinsic(intrinsic, caller_substs, args, &None)?)
+        } else if let Some(builtin) = PrustiBuiltin::new(func_def_id, self.gargs(caller_substs)) {
+            // A `prusti_contracts` builtin used in executable code
+            // (e.g. `Int::from(2) + Int::from(3)`): encode it with
+            // the shared operand-based encoding and assign the
+            // resulting ghost snapshot into the destination. The
+            // spec-only builtins (those gated behind the `prusti`
+            // feature) are rejected, except in ghost code (the inline
+            // bodies of `ghost!` blocks), where all non-`Spec` builtins
+            // are allowed.
+            let in_ghost_code = self
+                .spec_blocks
+                .ghost
+                .code
+                .contains(&self.current_block.unwrap());
+            if builtin.is_spec_only()
+                && (!in_ghost_code || matches!(builtin, PrustiBuiltin::Spec(_)))
+            {
+                return Err(EncodeFullError::unsupported(
+                    format!(
+                        "`prusti_contracts` builtin {builtin:?} cannot be used in executable code"
+                    ),
+                    vec![span],
+                ));
+            }
+            Some(self.encode_prusti_builtin(
+                builtin,
+                func_def_id,
+                self.gargs(caller_substs),
+                args,
+                span,
+                &None,
+            )?)
         } else {
             None
         })
