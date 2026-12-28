@@ -48,7 +48,7 @@ use vir::{CastType, CompType, LocalDeclData};
 use crate::encoders::{
     self, MirBuiltinUseCastEnc, MirBuiltinUseCastTask, MirPureEnc, MirPureEncTask, PrustiBuiltin,
     PureKind, TyUseImpureEnc, WandEnc, WandEncTask,
-    builtin::MirBuiltinUseCastOutput,
+    builtin::{GhostOp, MirBuiltinUseCastOutput},
     impure::{WandOldOuter, assert_error_message},
     mir_fn::{CallTaskDescription, RustSignature, SpecBlockKind, SpecBlocks},
     mir_shared::{EncodeResult, PureRvalueEnc, RustcIntrinsic, unsupported_opaque},
@@ -4346,6 +4346,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         // The call returned a value of the return type, therefore
                         // it is inhabited.
                         self.stmt(vcx.mk_inhale_stmt(return_ty_use.inhabited()));
+                        // `Ghost::new(value)` and `ghost_call(&closure, value)`
+                        // wrap `value`, whose predicates the result's hold.
+                        if let Some(PrustiBuiltin::Ghost(GhostOp::New | GhostOp::Call)) =
+                            PrustiBuiltin::new(func_def_id, self.gargs(caller_substs))
+                        {
+                            self.fold_ghost(return_ty, Place::from(*destination), span)?;
+                        }
                     } else {
                         let func_out = self.deps.require_dep_spanned::<encoders::MethodCallEnc>(
                             CallTaskDescription::new(self.def_id, caller_substs, func_def_id),
@@ -4510,6 +4517,63 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
         };
         assert!(self.current_terminator.replace(terminator).is_none());
+        Ok(())
+    }
+
+    /// Folds the predicates of a `Ghost` just made at `dest` from a copy of
+    /// those of its value, which the caller keeps. The value must be `Copy`
+    /// if it has lifetimes: its predicates then hold no `&mut`, so they can be
+    /// copied, as can the `Ghost`.
+    fn fold_ghost(
+        &mut self,
+        ghost_ty: ty::Ty<'vir>,
+        dest: Place<'vir>,
+        span: Span,
+    ) -> EncodeResult<'vir, (), E> {
+        let ty::Adt(_, ghost_args) = ghost_ty.kind() else {
+            return Ok(());
+        };
+        let value_ty = ghost_args.type_at(0);
+        let nodes = TyUseIndirect::new(
+            RustTyDecomposition::from_ty(ghost_ty, self.def_id),
+            self.deps,
+        )?;
+        if nodes.positions().is_empty() {
+            return Ok(());
+        }
+        let tcx = self.vcx.tcx();
+        if !tcx.type_is_copy_modulo_regions(self.body.typing_env(tcx), value_ty) {
+            return Err(EncodeFullError::unsupported(
+                format!("a `Ghost` of the non-`Copy` type `{value_ty}`, which has lifetimes"),
+                vec![span],
+            ));
+        }
+        let snap = self.encode_place_with_snap(dest)?.1;
+        let value =
+            self.ty_use_pure(ghost_ty).expect_structlike().fields[0].read(snap.downcast_ty());
+        let value_nodes = TyUseIndirect::new(
+            RustTyDecomposition::from_ty(value_ty, self.def_id),
+            self.deps,
+        )?;
+        let copies = value_nodes.copy(value, self.deps)?;
+        self.stmts(copies);
+        // A concrete value's predicates are cast to the `Ghost`'s field's,
+        // of a type parameter, enclosed positions first.
+        if !matches!(value_ty.kind(), ty::Param(_))
+            && let Some(casts) = self.ty_use_impure(ghost_ty).expect_structlike().fields[0].indirect
+        {
+            let mut positions = value_nodes.positions();
+            positions.reverse();
+            for q in positions {
+                self.stmt(casts.cast_at(value_nodes.key(q, value), q, true));
+            }
+        }
+        let folds = nodes
+            .positions()
+            .into_iter()
+            .map(|p| self.vcx.mk_fold_stmt(nodes.predicate(p, snap)))
+            .collect::<Vec<_>>();
+        self.stmts(folds);
         Ok(())
     }
 
