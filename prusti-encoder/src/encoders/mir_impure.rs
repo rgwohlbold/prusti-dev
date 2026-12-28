@@ -679,10 +679,27 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 .encode_array_snap(rvalue_ty, elements, operand_snaps)?
                 .into()),
 
+            mir::Rvalue::Aggregate(box mir::AggregateKind::Closure(..), captures) => {
+                // A closure's type has no positions for the lifetimes of its
+                // captures, whose regions are erased. A capture is stored
+                // extended through them: the key under which the caller holds
+                // the predicates of the lifetimes inside it.
+                let mut snaps = Vec::new();
+                for capture in captures {
+                    let snap = self.encode_operand_snap(capture, operand_snaps)?;
+                    let ty = capture.ty(self.local_decls, self.vcx.tcx());
+                    let nodes = NodePredicates::new(
+                        RustTyDecomposition::from_ty(ty, self.def_id),
+                        self.deps,
+                    )?;
+                    snaps.push(nodes.key_enclosed_by(&nodes.region_positions(), snap));
+                }
+                let closure = self.ty_use_pure(rvalue_ty).expect_structlike();
+                Ok(closure.field_snaps_to_snap(snaps).upcast_ty().into())
+            }
+
             mir::Rvalue::Aggregate(
-                box kind @ (mir::AggregateKind::Adt(..)
-                | mir::AggregateKind::Tuple
-                | mir::AggregateKind::Closure(..)),
+                box kind @ (mir::AggregateKind::Adt(..) | mir::AggregateKind::Tuple),
                 fields,
             ) => {
                 // The indirect predicates of the fields are folded into those

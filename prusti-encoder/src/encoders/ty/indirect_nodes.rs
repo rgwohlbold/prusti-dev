@@ -160,6 +160,15 @@ impl<'vir> NodePredicates<'vir> {
             .collect()
     }
 
+    /// The positions of the type's own lifetime arguments, as opposed to
+    /// those of the lifetimes inside its type parameters.
+    pub fn region_positions(&self) -> Vec<LifetimePosition> {
+        self.positions()
+            .into_iter()
+            .filter(|&p| matches!(self.graph.lifetime(p), GeneralizedLifetime::Region(_)))
+            .collect()
+    }
+
     pub fn key(&self, p: LifetimePosition, snap: vir::ExprSnap<'vir>) -> vir::ExprSnap<'vir> {
         self.block(snap).key(p)
     }
