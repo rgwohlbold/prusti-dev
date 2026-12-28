@@ -1164,6 +1164,12 @@ impl<'vir> WandEncOutput<'vir> {
         self.wands.clone()
     }
 
+    /// The lifetime projections on the left sides of the wands: the result's,
+    /// and the post-states of arguments that keep them in a wand.
+    pub fn left_sides(&self) -> impl Iterator<Item = WandLhsKey> + '_ {
+        self.wands.iter().flat_map(|wand| wand.lhs.iter().copied())
+    }
+
     /// All lifetime projections in the arguments that are blocked by any of the
     /// lifetime projections in the function's result.
     pub fn blocked_inputs(&self) -> FxHashSet<FunctionShapeInput<Generalized>> {
