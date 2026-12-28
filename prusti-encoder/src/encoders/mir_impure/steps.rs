@@ -686,7 +686,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 fold_or_unfold,
                 ..
             } => expand_effects(expansion, *base, *fold_or_unfold),
-            Step::ApplyWands { block, .. } => self.apply_wands_effects(*block)?,
+            Step::ApplyWands { block, function } => self.apply_wands_effects(*block, *function)?,
             Step::Weaken {
                 place,
                 for_storage_dead,
@@ -1118,12 +1118,36 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 
     /// Applying the wands of the call in `block` takes the predicates of the
     /// nodes that block the call's edges in the PCG state at the start of the
-    /// phase, which are the wands' left sides, and gives back those of the
-    /// nodes that the edges block.
+    /// phase and are on the wands' left sides, and gives back those of the
+    /// nodes that the edges block. The postcondition, not a wand, gives back
+    /// the other nodes that block the edges, such as the post-state of an
+    /// argument passed by value.
     fn apply_wands_effects(
         &mut self,
         block: mir::BasicBlock,
+        function: FunctionData<'vir>,
     ) -> EncodeResult<'vir, Effects<Resource<'vir>>, E> {
+        let wands = self
+            .deps
+            .require_dep::<WandEnc>(WandEncTask { data: function })?;
+        // The caller's locals of the wands' left sides: the destination for
+        // the result, and the argument's place for an argument's post-state.
+        let mir::TerminatorKind::Call {
+            args, destination, ..
+        } = &self.body[block].terminator().kind
+        else {
+            unreachable!()
+        };
+        let left_sides = wands
+            .left_sides()
+            .filter_map(|g| match g.mir_local() {
+                mir::RETURN_PLACE => Some(destination.local),
+                local => args[local.as_usize() - 1]
+                    .node
+                    .place()
+                    .map(|place| place.local),
+            })
+            .collect::<Vec<_>>();
         let mut effects = Effects {
             consumes: vec![Resource::Wand(block)],
             ..Effects::default()
@@ -1154,6 +1178,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
             for node in edge.blocked_by_nodes(ctxt) {
                 if let PcgNode::LifetimeProjection(node) = node
+                    && left_sides.contains(&node.base().place().local)
                     && !outputs.contains(&node)
                 {
                     outputs.push(node);
