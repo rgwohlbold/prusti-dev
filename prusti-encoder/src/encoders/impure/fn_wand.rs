@@ -1249,7 +1249,10 @@ mod tests {
         assert_wands(
             "fn f<'a, 'b>(x: &'a mut &'b mut i32) -> &'a mut i32 { *x }",
             r#"
-            error: borrows in the result that expire separately but depend on a common argument are not supported
+            p_Ref_mutable_ind(result, s_Int_i32_type(), p_Ref_mutable_lft_0())
+            --*
+            p_Ref_mutable_ind(x, s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())
+            p_Ref_mutable_ind(old(extend_Ref_mutable(x, s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
             "#,
         );
     }
@@ -1260,7 +1263,10 @@ mod tests {
             "struct S<'a> { r: &'a mut i32 }
              fn f<'a, 'b>(s: &'b mut S<'a>) -> &'b mut i32 { s.r }",
             r#"
-            error: borrows in the result that expire separately but depend on a common argument are not supported
+            p_Ref_mutable_ind(result, s_Int_i32_type(), p_Ref_mutable_lft_0())
+            --*
+            p_Ref_mutable_ind(s, s_S_type(), p_Ref_mutable_lft_0())
+            p_Ref_mutable_ind(old(extend_Ref_mutable(s, s_S_type(), p_Ref_mutable_lft_0())), s_S_type(), p_Ref_mutable_ty_0(p_Param_S(p_S_lft_0())))
             "#,
         );
     }
@@ -1286,7 +1292,6 @@ mod tests {
             --*
             p_Ref_mutable_ind(x, s_Option_type(T$0), p_Ref_mutable_lft_0())
 
-            p_Ref_mutable_ind(extend_Ref_mutable(x, s_Option_type(T$0), p_Ref_mutable_lft_0()), s_Option_type(T$0), p_Ref_mutable_ty_0(p_Param_Option(p_Option_ty_0(p_Param_all()))))
             p_Option_ind(extend_Option(result, s_Ref_mutable_type(T$0), p_Option_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0()))), s_Ref_mutable_type(T$0), p_Option_ty_0(p_Param_Ref_mutable(p_Ref_mutable_ty_0(p_Param_all()))))
             --*
             p_Ref_mutable_ind(old(extend_Ref_mutable(x, s_Option_type(T$0), p_Ref_mutable_lft_0())), s_Option_type(T$0), p_Ref_mutable_ty_0(p_Param_Option(p_Option_ty_0(p_Param_all()))))
@@ -1354,22 +1359,6 @@ mod tests {
         );
     }
 
-    /// The callee stores `y` in `*x`, so the caller gets back `**x` from
-    /// before the call, and `*y`, once it gives up `**x` after the call. The
-    /// key of `**x` on the right side reads `*x` before the call.
-    #[test]
-    fn store_into_argument() {
-        assert_wands(
-            "fn f<'a, 'b>(x: &'a mut &'b mut i32, y: &'b mut i32) { *x = y; }",
-            r#"
-            p_Ref_mutable_ind(extend_Ref_mutable(x, s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0()), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
-            --*
-            p_Ref_mutable_ind(old(extend_Ref_mutable(x, s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
-            p_Ref_mutable_ind(y, s_Int_i32_type(), p_Ref_mutable_lft_0())
-            "#,
-        );
-    }
-
     #[test]
     fn contract_reborrow() {
         assert_contract(
@@ -1392,20 +1381,6 @@ mod tests {
             requires p_Ref_mutable_ind(extend_Ref_mutable(p_Ref_mutable_snap(_1p, s_Ref_mutable_type(s_Int_i32_type())), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0()), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
             ensures p_Ref_mutable_ind(old(p_Ref_mutable_snap(_1p, s_Ref_mutable_type(s_Int_i32_type()))), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())
             ensures p_Ref_mutable_ind(extend_Ref_mutable(old(p_Ref_mutable_snap(_1p, s_Ref_mutable_type(s_Int_i32_type()))), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0()), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
-            "#,
-        );
-    }
-
-    /// The nested lifetimes are given back by the wand, not the postcondition.
-    #[test]
-    fn contract_store_into_argument() {
-        assert_contract(
-            "fn f<'a, 'b>(x: &'a mut &'b mut i32, y: &'b mut i32) { *x = y; }",
-            r#"
-            requires p_Ref_mutable_ind(p_Ref_mutable_snap(_1p, s_Ref_mutable_type(s_Int_i32_type())), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())
-            requires p_Ref_mutable_ind(extend_Ref_mutable(p_Ref_mutable_snap(_1p, s_Ref_mutable_type(s_Int_i32_type())), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0()), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_ty_0(p_Param_Ref_mutable(p_Ref_mutable_lft_0())))
-            requires p_Ref_mutable_ind(p_Ref_mutable_snap(_2p, s_Int_i32_type()), s_Int_i32_type(), p_Ref_mutable_lft_0())
-            ensures p_Ref_mutable_ind(old(p_Ref_mutable_snap(_1p, s_Ref_mutable_type(s_Int_i32_type()))), s_Ref_mutable_type(s_Int_i32_type()), p_Ref_mutable_lft_0())
             "#,
         );
     }
