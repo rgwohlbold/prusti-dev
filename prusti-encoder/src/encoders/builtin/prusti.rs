@@ -629,12 +629,12 @@ impl<'enc, 'vir> BuiltinCtxt<'enc, 'vir> {
                 let val = seq.elem_caster().cast_to_callee_ctx(value);
                 if let Some(span) = self.span {
                     self.handle_partial_op_error(
-                        "call.failed:seq.index.length",
+                        "inhale.failed:seq.index.length",
                         "the update index may be out of bounds",
                         span,
                     );
                     self.handle_partial_op_error(
-                        "call.failed:seq.index.negative",
+                        "inhale.failed:seq.index.negative",
                         "the update index may be negative",
                         span,
                     );
@@ -714,12 +714,12 @@ impl<'enc, 'vir> BuiltinCtxt<'enc, 'vir> {
                     let idx = self.index_to_int(self.operands[1], self.sig.inputs()[1])?;
                     let elem = if let Some(span) = self.span {
                         self.handle_partial_op_error(
-                            "call.failed:seq.index.length",
+                            "inhale.failed:seq.index.length",
                             "the sequence index may be out of bounds",
                             span,
                         );
                         self.handle_partial_op_error(
-                            "call.failed:seq.index.negative",
+                            "inhale.failed:seq.index.negative",
                             "the sequence index may be negative",
                             span,
                         );
@@ -930,7 +930,7 @@ impl<'enc, 'vir> BuiltinCtxt<'enc, 'vir> {
                 let key = map_data.map_key_caster().cast_to_callee_ctx(key);
                 let val = if let Some(span) = self.span {
                     self.handle_partial_op_error(
-                        "call.failed:map.key.contains",
+                        "inhale.failed:map.key.contains",
                         "the map may not contain this key",
                         span,
                     );
@@ -1060,7 +1060,8 @@ impl<'enc, 'vir> BuiltinCtxt<'enc, 'vir> {
     /// Registers a backtranslation handler for the well-definedness
     /// obligation of a checked (impure-code) partial collection operation.
     /// The handler attaches to this encoding's span - the call statement,
-    /// which is part of the task key.
+    /// which is part of the task key. The obligation is checked where the
+    /// caller inhales that the call's result is the operation's value.
     fn handle_partial_op_error(&self, error_kind: &'static str, message: &'static str, span: Span) {
         self.vcx.handle_error(error_kind, move |_| {
             Some(vec![PrustiError::verification(message, span.into())])
