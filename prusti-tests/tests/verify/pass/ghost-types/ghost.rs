@@ -67,3 +67,28 @@ fn deref() {
     prusti_assert!(*g == 5u32);
     prusti_assert!(*Ghost::new(Int::from(3)) == Int::from(3));
 }
+
+// A ghost of a shared reference can be copied and returned.
+#[ensures(result == Ghost::new(r))]
+fn copied_reference_payload<'a>(r: &'a u32) -> Ghost<&'a u32> {
+    let g = Ghost::new(r);
+    let h = g;
+    prusti_assert!(h == g);
+    h
+}
+
+fn use_copied_reference_payload() {
+    let x = 5u32;
+    let g = copied_reference_payload(&x);
+    prusti_assert!(g == Ghost::new(&x));
+}
+
+#[derive(Clone, Copy)]
+struct Wrapper<'a>(&'a u32);
+
+// A ghost of a `Copy` struct with a lifetime can be copied and returned.
+fn copied_struct_payload<'a>(w: Wrapper<'a>) -> Ghost<Wrapper<'a>> {
+    let g = Ghost::new(w);
+    let h = g;
+    h
+}
