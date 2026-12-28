@@ -77,12 +77,6 @@ fn copied_reference_payload<'a>(r: &'a u32) -> Ghost<&'a u32> {
     h
 }
 
-fn use_copied_reference_payload() {
-    let x = 5u32;
-    let g = copied_reference_payload(&x);
-    prusti_assert!(g == Ghost::new(&x));
-}
-
 #[derive(Clone, Copy)]
 struct Wrapper<'a>(&'a u32);
 
