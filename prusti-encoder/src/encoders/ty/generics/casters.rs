@@ -6,7 +6,7 @@ use vir::{CallableIdn, FunctionIdn, MethodIdn};
 use crate::encoders::{
     Impure, Pure, Purity,
     ty::{
-        RustTy, generics::selector::SelectorEnc, impure::TyImpureEnc,
+        RustTy, generics::lifetime_selector::LifetimeSelectorEnc, impure::TyImpureEnc,
         indirect_pred::IndirectPredEnc, lifted::ty_constructor::TyConstructorEnc, pure::TyPureEnc,
     },
 };
@@ -390,8 +390,15 @@ pub struct IndirectCasters<'vir> {
     pub make_concrete: IndirectCastIdn<'vir>,
 }
 
-pub type IndirectCastIdn<'vir> =
-    MethodIdn<'vir, (vir::Snap, vir::ManyTyVal, vir::ManyCSnap, vir::Sel)>;
+pub type IndirectCastIdn<'vir> = MethodIdn<
+    'vir,
+    (
+        vir::Snap,
+        vir::ManyTyVal,
+        vir::ManyCSnap,
+        vir::LifetimeSelector,
+    ),
+>;
 
 impl<'vir> task_encoder::OutputRefAny for IndirectCasters<'vir> {}
 
@@ -422,7 +429,7 @@ impl TaskEncoder for IndirectCastersEnc {
             let base_name = concrete.name();
             let generics = deps.require_dep::<GenericParamsEnc>(concrete.params)?;
             let snapshot = deps.require_ref::<TyPureEnc>(concrete)?.snapshot;
-            let selector = deps.require_ref::<SelectorEnc>(*concrete)?;
+            let selector = deps.require_ref::<LifetimeSelectorEnc>(*concrete)?;
             let sel_casts = selector.casts.unwrap();
             let args = (
                 snapshot,
@@ -450,7 +457,7 @@ impl TaskEncoder for IndirectCastersEnc {
             let ty_constructor = deps.require_ref::<TyConstructorEnc>(concrete)?;
             let concrete_ind = deps.require_ref::<IndirectPredEnc>(*concrete)?;
             let param_ind = deps.require_ref::<IndirectPredEnc>(*param)?;
-            let param_selector = deps.require_ref::<SelectorEnc>(*param)?;
+            let param_selector = deps.require_ref::<LifetimeSelectorEnc>(*param)?;
 
             let k_decl = vcx.mk_local_decl("k", snapshot);
             let sel_decl = vcx.mk_local_decl("sel", selector.ty);

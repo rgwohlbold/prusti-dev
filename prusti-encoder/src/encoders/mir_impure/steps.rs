@@ -608,7 +608,22 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             ))) => {
                 let call = call_edge.metadata();
                 let block = call.location().block;
-                if edge_action.is_remove() && !self.wandless_calls.contains(&block) {
+                // An edge along which nothing flows from one place into
+                // another, e.g. from an argument's lifetime to the same
+                // lifetime after the call, has no wand.
+                let ctxt = self.pcg_ctxt();
+                let local = |node: PcgNode<'vir>| match node {
+                    PcgNode::LifetimeProjection(node) => {
+                        local_node(node).map(|node| node.base().place().local)
+                    }
+                    PcgNode::Place(_) => None,
+                };
+                let has_wand = edge.blocked_nodes(ctxt).filter_map(local).any(|input| {
+                    edge.blocked_by_nodes(ctxt)
+                        .filter_map(|node| local(node.into()))
+                        .any(|output| output != input)
+                });
+                if edge_action.is_remove() && has_wand && !self.wandless_calls.contains(&block) {
                     steps.push(Step::ApplyWands {
                         block,
                         // TODO: closures

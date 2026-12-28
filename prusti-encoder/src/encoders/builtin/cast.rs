@@ -11,11 +11,11 @@ use crate::encoders::{
     ty::{
         LazyRustTy, RustTy, RustTyDecomposition, RustTySpecial, TySpecifics,
         generics::{GParams, GenericParamsEnc},
-        indirect_nodes::NodePredicates,
         interpretation::{
             bitvec::BitVecSize,
             float_conv::{FloatBitVecConvEnc, float_pow2_bits},
         },
+        use_indirect::TyUseIndirect,
         use_pure::TyUsePureEnc,
     },
 };
@@ -419,8 +419,8 @@ impl TaskEncoder for MirBuiltinCastEnc {
                             RustTyDecomposition::from_ty(ty, gparams)
                         };
                         let [u, v] = CastTyArgs::referents(vcx);
-                        let u_nodes = NodePredicates::new(mut_ref(u), deps)?;
-                        let v_nodes = NodePredicates::new(mut_ref(v), deps)?;
+                        let u_nodes = TyUseIndirect::new(mut_ref(u), deps)?;
+                        let v_nodes = TyUseIndirect::new(mut_ref(v), deps)?;
 
                         let src_mutref = op_ty.expect_mutref();
                         let src_decl = vcx.mk_local_decl("src", op_ty_snap);
@@ -433,7 +433,7 @@ impl TaskEncoder for MirBuiltinCastEnc {
                         let v_preds = v_nodes.all(cast_ex.upcast_ty());
                         // The referent's snapshot, read in the predicate of the
                         // reference's own position, the outermost one.
-                        let referent_snap = |nodes: &NodePredicates<'vir>, reference, snap| {
+                        let referent_snap = |nodes: &TyUseIndirect<'vir>, reference, snap| {
                             let own = nodes.positions()[0];
                             vcx.mk_unfolding_expr(nodes.predicate(own, reference), snap)
                         };

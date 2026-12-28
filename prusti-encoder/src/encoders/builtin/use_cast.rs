@@ -14,7 +14,7 @@ use crate::encoders::{
             lifetime_position::LifetimePosition,
             merge_split::{MergeSplit, MergeSplitEnc},
         },
-        indirect_nodes::NodePredicates,
+        use_indirect::TyUseIndirect,
     },
 };
 
@@ -107,7 +107,7 @@ impl<'vir> ReferentBlock<'vir> {
         deps: &mut TaskEncoderDependencies<'vir, E>,
     ) -> Result<vir::Stmt<'vir>, EncodeFullError<'vir, E>> {
         // The referent's positions are enclosed by the reference's own.
-        let key = NodePredicates::new(self.ty, deps)?
+        let key = TyUseIndirect::new(self.ty, deps)?
             .key_enclosed_by(&[LifetimePosition::new(0)], reference.upcast_ty());
         let method = if merge {
             self.merge_split.merge

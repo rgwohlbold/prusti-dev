@@ -360,8 +360,6 @@ impl TaskEncoder for MethodEnc {
                     label_ctr: 0,
                     call_labels: Default::default(),
                     wandless_calls: Default::default(),
-                    weakened: Default::default(),
-                    weakened_decls: Default::default(),
                     from_to_vars: Default::default(),
 
                     current_block: None,
@@ -386,12 +384,6 @@ impl TaskEncoder for MethodEnc {
                                 .from_to_vars
                                 .decls()
                                 .map(|v| vcx.mk_local_decl_stmt(v, Some(vcx.mk_bool::<false>()))),
-                        );
-                        start_stmts.extend(
-                            visitor
-                                .weakened_decls
-                                .iter()
-                                .map(|&v| vcx.mk_local_decl_stmt(v, None)),
                         );
                         visitor.encoded_blocks[0] = vcx.mk_cfg_block(
                             &vir::CfgBlockLabelData::Start,

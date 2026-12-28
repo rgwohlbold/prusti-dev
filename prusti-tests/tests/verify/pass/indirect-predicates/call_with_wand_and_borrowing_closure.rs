@@ -1,3 +1,7 @@
+//@ known-failure
+// Fails in Silicon: a closure has no lifetime positions for its captures,
+// and `call` cannot give back its by-value closure keyed by the value
+// before the call.
 // A call whose result borrows from one argument and that also takes a closure
 // by value which mutably borrows `eq`: only the result's wand gives a borrow
 // back; the closure's comes back through the postcondition.

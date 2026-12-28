@@ -27,7 +27,7 @@ use crate::encoders::{
     ty::{
         RustTyDecomposition,
         generics::{GArgs, GParams, lifetime_position::LifetimePosition},
-        indirect_nodes::NodePredicates,
+        use_indirect::TyUseIndirect,
         use_pure::{TyUsePure, TyUsePureEnc},
     },
 };

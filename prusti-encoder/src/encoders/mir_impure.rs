@@ -8,7 +8,8 @@ use pcg::{
         borrow_pcg_edge::{BlockedNode, BorrowPcgEdge},
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
-            aggregate::AggregateEdge, borrow_flow::BorrowFlowEdgeKind, kind::BorrowPcgEdgeKind,
+            abstraction::FunctionCallOrLoop, aggregate::AggregateEdge,
+            borrow_flow::BorrowFlowEdgeKind, kind::BorrowPcgEdgeKind,
         },
         edge_data::EdgeData,
         graph::BorrowsGraph,
@@ -20,6 +21,7 @@ use pcg::{
         unblock_graph::{BorrowPcgUnblockAction, UnblockGraph},
         validity_conditions::BranchChoices,
     },
+    coupling::PcgCoupledEdgeKind,
     free_pcs::RepackGuide,
     r#loop::{LoopAnalysis, LoopId},
     pcg::{CapabilityKind, EvalStmtPhase, Pcg, PcgNode, PcgSuccessor},
@@ -59,8 +61,8 @@ use crate::encoders::{
             GParams,
             lifetime_position::{LifetimePosition, LifetimePositionEnc},
         },
-        indirect_nodes::NodePredicates,
         use_impure::TyUseImpure,
+        use_indirect::TyUseIndirect,
         use_pure::{TyUsePure, TyUsePureEnc},
     },
 };
@@ -252,11 +254,6 @@ where
     /// (intrinsics, `prusti_contracts` builtins) and thus
     /// created no wand to apply on expiry.
     pub wandless_calls: FxHashSet<mir::BasicBlock>,
-    /// The snapshots of the places that a weakening to Write exhaled, saved
-    /// before the exhale: the keys of the predicates of their nodes, which
-    /// they may still have, are read from them (see `place_read_in`).
-    pub weakened: FxHashMap<Place<'vir>, vir::ExprSnap<'vir>>,
-    pub weakened_decls: Vec<vir::LocalDecl<'vir, vir::Snap>>,
     pub from_to_vars: FromToVars<'vir>,
 
     // for the current basic block
@@ -357,7 +354,7 @@ pub(crate) struct Child<'vir> {
 /// `folded_positions`), with the node's type and its predicates.
 pub(crate) struct FoldedPositions<'vir> {
     ty: ty::Ty<'vir>,
-    nodes: NodePredicates<'vir>,
+    nodes: TyUseIndirect<'vir>,
     positions: Vec<LifetimePosition>,
 }
 
@@ -679,27 +676,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 .encode_array_snap(rvalue_ty, elements, operand_snaps)?
                 .into()),
 
-            mir::Rvalue::Aggregate(box mir::AggregateKind::Closure(..), captures) => {
-                // A closure's type has no positions for the lifetimes of its
-                // captures, whose regions are erased. A capture is stored
-                // extended through them: the key under which the caller holds
-                // the predicates of the lifetimes inside it.
-                let mut snaps = Vec::new();
-                for capture in captures {
-                    let snap = self.encode_operand_snap(capture, operand_snaps)?;
-                    let ty = capture.ty(self.local_decls, self.vcx.tcx());
-                    let nodes = NodePredicates::new(
-                        RustTyDecomposition::from_ty(ty, self.def_id),
-                        self.deps,
-                    )?;
-                    snaps.push(nodes.key_enclosed_by(&nodes.region_positions(), snap));
-                }
-                let closure = self.ty_use_pure(rvalue_ty).expect_structlike();
-                Ok(closure.field_snaps_to_snap(snaps).upcast_ty().into())
-            }
-
             mir::Rvalue::Aggregate(
-                box kind @ (mir::AggregateKind::Adt(..) | mir::AggregateKind::Tuple),
+                box kind @ (mir::AggregateKind::Adt(..)
+                | mir::AggregateKind::Tuple
+                | mir::AggregateKind::Closure(..)),
                 fields,
             ) => {
                 // The indirect predicates of the fields are folded into those
@@ -1212,7 +1192,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 .collect::<Vec<_>>();
             let ty = place.place().ty(self.pcg_ctxt()).ty;
             let nodes =
-                NodePredicates::new(RustTyDecomposition::from_ty(ty, self.def_id), self.deps)?;
+                TyUseIndirect::new(RustTyDecomposition::from_ty(ty, self.def_id), self.deps)?;
             let positions = nodes
                 .positions()
                 .into_iter()
@@ -1242,8 +1222,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let ty = dest.ty(ctxt).ty;
         // Abstract predicates, e.g. of a type parameter, cannot be folded; a
         // value of such a type comes with them.
-        if !NodePredicates::new(RustTyDecomposition::from_ty(ty, self.def_id), self.deps)?
-            .has_body()
+        if !TyUseIndirect::new(RustTyDecomposition::from_ty(ty, self.def_id), self.deps)?.has_body()
         {
             return Ok(Vec::new());
         }
@@ -1277,9 +1256,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     fn node_positions(
         &mut self,
         node: NodeLp<'vir>,
-    ) -> EncodeResult<'vir, (ty::Ty<'vir>, NodePredicates<'vir>, Vec<LifetimePosition>), E> {
+    ) -> EncodeResult<'vir, (ty::Ty<'vir>, TyUseIndirect<'vir>, Vec<LifetimePosition>), E> {
         let ty = self.encode_place(node.base().place())?.ty.ty;
-        let nodes = NodePredicates::new(RustTyDecomposition::from_ty(ty, self.def_id), self.deps)?;
+        let nodes = TyUseIndirect::new(RustTyDecomposition::from_ty(ty, self.def_id), self.deps)?;
         let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> = self.pcg_ctxt().extract_regions(ty);
         let positions = nodes.positions_of(lifetimes[node.region_idx()]);
         Ok((ty, nodes, positions))
@@ -1400,7 +1379,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     fn place_keys(
         &mut self,
         place: MaybeLabelledPlace<'vir>,
-        nodes: &NodePredicates<'vir>,
+        nodes: &TyUseIndirect<'vir>,
         positions: &[LifetimePosition],
         state: &LabelledPcg<'_, 'vir>,
     ) -> EncodeResult<'vir, Vec<(LifetimePosition, vir::ExprSnap<'vir>)>, E> {
@@ -1597,7 +1576,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     PlaceRead::Value(value) => {
                         let ty = labelled.place().ty(ctxt).ty;
                         let ty = RustTyDecomposition::from_ty(ty, self.def_id);
-                        NodePredicates::new(ty, self.deps)?.shallow(value)
+                        TyUseIndirect::new(ty, self.deps)?.shallow(value)
                     }
                 };
                 let label = Some(self.get_location_label(labelled.at()));
@@ -1709,17 +1688,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 && !self.is_expanded_in(*parent, pcg)
         });
         let Some((parent, elem)) = parent else {
-            // A place weakened to Write has its snapshot from before the
-            // weakening.
-            if let MaybeLabelledPlace::Current(current) = place
-                && let Some(&saved) = self.weakened.get(&current)
-                && matches!(
-                    pcg.place_capability(current, ctxt),
-                    None | Some(CapabilityKind::Write)
-                )
-            {
-                return Ok(PlaceRead::Held(saved));
-            }
             return Ok(PlaceRead::Held(self.place_snap(place)?));
         };
         let parent_ty = parent.ty(ctxt);
@@ -1903,7 +1871,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     for node in created_since {
                         excluded.extend(self.node_positions(node)?.2);
                     }
-                    NodePredicates::new(decomposition, self.deps)?.deep_snap_except(snap, &excluded)
+                    TyUseIndirect::new(decomposition, self.deps)?.deep_snap_except(snap, &excluded)
                 }
             }
             PlaceRead::Value(value) => value,
@@ -1955,7 +1923,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let parts = self.view_parts_in(place, pcg);
         if parts.is_empty() {
             let decomposition = RustTyDecomposition::from_ty(ty.ty, self.def_id);
-            return Ok(NodePredicates::new(decomposition, self.deps)?.deep_snap(snap));
+            return Ok(TyUseIndirect::new(decomposition, self.deps)?.deep_snap(snap));
         }
         if ty.ty.is_enum() && ty.variant_index.is_none() {
             let variant = parts.into_iter().find(|part| {
@@ -2098,7 +2066,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     fn element_predicates(
         &mut self,
         ty: ty::Ty<'vir>,
-        nodes: &NodePredicates<'vir>,
+        nodes: &TyUseIndirect<'vir>,
         keys: &[(LifetimePosition, vir::ExprSnap<'vir>)],
         elements: &[(vir::ExprCSnap<'vir>, Option<Child<'vir>>)],
     ) -> Vec<vir::PredicateApp<'vir>> {
@@ -2132,7 +2100,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         base: NodeLp<'vir>,
         state: &LabelledPcg<'_, 'vir>,
         keys: &[(LifetimePosition, vir::ExprSnap<'vir>)],
-        nodes: &NodePredicates<'vir>,
+        nodes: &TyUseIndirect<'vir>,
         children: &[Child<'vir>],
         to_generic: bool,
     ) -> EncodeResult<'vir, (), E> {
@@ -2198,7 +2166,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             let Some(indirect) = data.expect_array().element_indirect() else {
                 return Ok(());
             };
-            let element_nodes = NodePredicates::new(
+            let element_nodes = TyUseIndirect::new(
                 RustTyDecomposition::from_ty(*element_ty, self.def_id),
                 self.deps,
             )?;
@@ -2338,7 +2306,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                             mir::PlaceTy::field_ty(self.vcx.tcx(), ty, variant, field_idx)
                                 .skip_normalization()
                         };
-                        let field_nodes = NodePredicates::new(
+                        let field_nodes = TyUseIndirect::new(
                             RustTyDecomposition::from_ty(field_ty, self.def_id),
                             self.deps,
                         )?;
@@ -2413,7 +2381,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             Some((operand, cast)) => {
                 let ty = operand.place().ty(self.pcg_ctxt()).ty;
                 let decomposition = RustTyDecomposition::from_ty(ty, self.def_id);
-                let nodes = NodePredicates::new(decomposition, self.deps)?;
+                let nodes = TyUseIndirect::new(decomposition, self.deps)?;
                 let keys = keys
                     .into_iter()
                     .map(|(p, key)| (p, cast.uncast(key.downcast_ty()).upcast_ty()))
@@ -2552,7 +2520,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         };
         let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> =
             self.pcg_ctxt().extract_regions(folded.ty);
-        let part_nodes = NodePredicates::new(
+        let part_nodes = TyUseIndirect::new(
             RustTyDecomposition::from_ty(part_ty, self.def_id),
             self.deps,
         )?;
@@ -2575,7 +2543,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     fn positions_toward(
         &mut self,
         ty: ty::Ty<'vir>,
-        nodes: &NodePredicates<'vir>,
+        nodes: &TyUseIndirect<'vir>,
         positions: &[LifetimePosition],
         children: &[Child<'vir>],
     ) -> EncodeResult<'vir, Vec<LifetimePosition>, E> {
@@ -2773,7 +2741,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// `base` unfolds or folds its predicates (see the expansion's arm in
     /// `plan_edge`): as the PCG states, but the removal of an expansion of an
     /// earlier version only folds it if the graph `after` the phase still
-    /// blocks it.
+    /// blocks it, or if it is a call's post-state, which the call's wand
+    /// consumes when the call's edge is removed, e.g. a result that a part
+    /// was moved out of.
     fn expansion_moves_predicates(
         &self,
         base: NodeLp<'vir>,
@@ -2788,6 +2758,18 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                             edge.blocked_nodes(self.pcg_ctxt()).any(|node| {
                                 matches!(node, PcgNode::LifetimeProjection(node)
                                     if local_node(node) == Some(base))
+                            })
+                        })
+                    })
+                    || self.phase.start.as_ref().is_some_and(|(pcg, _)| {
+                        pcg.borrow_pcg().graph().edges().any(|edge| {
+                            matches!(
+                                edge.kind(),
+                                BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(
+                                    FunctionCallOrLoop::FunctionCall(_)
+                                ))
+                            ) && edge.blocked_by_nodes(self.pcg_ctxt()).any(|node| {
+                                matches!(node, PcgNode::LifetimeProjection(node) if node == base)
                             })
                         })
                     }))
@@ -3114,27 +3096,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 
         let place_ty_out = self.ty_use_impure(place_ty.ty);
 
-        let ctxt = self.pcg_ctxt();
-        let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> = ctxt.extract_regions(place_ty.ty);
-        if !lifetimes.is_empty() {
-            let snap = self.encode_place_with_snap(place)?.1;
-            let saved = match self.weakened.get(&place) {
-                Some(&saved) => saved,
-                None => {
-                    // Declared at the start of the method: the
-                    // snapshot is read in later blocks.
-                    let name = vir::vir_format!(self.vcx, "_weakened{}", self.weakened.len());
-                    let local =
-                        vir::vir_local_decl! { self.vcx; [name] : [place_ty_out.snapshot()] };
-                    self.weakened_decls.push(local);
-                    let saved = self.vcx.mk_local_ex(local);
-                    self.weakened.insert(place, saved);
-                    saved
-                }
-            };
-            self.stmt(self.vcx.mk_pure_assign_stmt(saved, snap));
-        }
-
         let place_enc = self.encode_place(place)?;
         comment!(self, "exhale due to weaken to Write");
         self.stmt(self.vcx.mk_exhale_stmt(place_ty_out.ref_to_pred(
@@ -3280,13 +3241,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     }
 
     /// Gives a copy of the value `snap` of type `ty` its indirect predicates
-    /// (see [`NodePredicates::copy`]).
+    /// (see [`TyUseIndirect::copy`]).
     fn copy_indirect(
         &mut self,
         ty: ty::Ty<'vir>,
         snap: vir::ExprSnap<'vir>,
     ) -> EncodeResult<'vir, (), E> {
-        let nodes = NodePredicates::new(RustTyDecomposition::from_ty(ty, self.def_id), self.deps)?;
+        let nodes = TyUseIndirect::new(RustTyDecomposition::from_ty(ty, self.def_id), self.deps)?;
         for stmt in nodes.copy(snap, self.deps)? {
             self.stmt(stmt);
         }
@@ -4636,7 +4597,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             return Ok(());
         };
         let value_ty = ghost_args.type_at(0);
-        let nodes = NodePredicates::new(
+        let nodes = TyUseIndirect::new(
             RustTyDecomposition::from_ty(ghost_ty, self.def_id),
             self.deps,
         )?;
@@ -4653,7 +4614,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let snap = self.encode_place_with_snap(dest)?.1;
         let value =
             self.ty_use_pure(ghost_ty).expect_structlike().fields[0].read(snap.downcast_ty());
-        let value_nodes = NodePredicates::new(
+        let value_nodes = TyUseIndirect::new(
             RustTyDecomposition::from_ty(value_ty, self.def_id),
             self.deps,
         )?;

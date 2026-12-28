@@ -7,9 +7,9 @@ use crate::encoders::{
         generics::{
             GArgs, GArgsCastEnc, GArgsTyEnc, GParams, GenericParamsEnc, IndirectCastIdn,
             IndirectCasters, IndirectCastersEnc, lifetime_position::LifetimePositionEnc,
-            merge_split::MergeSplitEnc, selector::SelectorEnc,
+            lifetime_selector::LifetimeSelectorEnc, merge_split::MergeSplitEnc,
         },
-        indirect_nodes::NodePredicates,
+        use_indirect::TyUseIndirect,
     },
 };
 use pcg::{
@@ -243,14 +243,14 @@ impl<'vir> WandEncOutput<'vir> {
         vcx: &'vir vir::VirCtxt<'vir>,
         deps: &mut TaskEncoderDependencies<'vir, E>,
         g: FunctionShapeNode<Generalized>,
-    ) -> Option<(NodePredicates<'vir>, GeneralizedLifetime<'vir>)> {
+    ) -> Option<(TyUseIndirect<'vir>, GeneralizedLifetime<'vir>)> {
         let ty = g.ty(self.fn_sig(vcx, None));
         let lifetime = self
             .function_data
             .shape_node_lifetime(g, vcx.tcx())
             .ok()??;
         let decomp = RustTyDecomposition::from_ty(ty, self.g_params(vcx, None));
-        let nodes = NodePredicates::new(decomp, deps).unwrap();
+        let nodes = TyUseIndirect::new(decomp, deps).unwrap();
         nodes.has_positions(lifetime).then_some((nodes, lifetime))
     }
 
@@ -569,7 +569,9 @@ impl<'vir> WandEncOutput<'vir> {
                 RustTyDecomposition::param(),
                 caller_decomp.ty,
             ))?;
-            let all = deps.require_ref::<SelectorEnc>(caller_decomp.ty)?.all;
+            let all = deps
+                .require_ref::<LifetimeSelectorEnc>(caller_decomp.ty)?
+                .all;
             let cast_args = deps.require_dep::<GArgsTyEnc>(caller_decomp.args)?;
             Some((casters, all, cast_args))
         };

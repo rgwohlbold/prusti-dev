@@ -20,8 +20,8 @@ use super::{
         lifetime_position::{LifetimePosition, LifetimePositionEnc},
     },
     impure::{ImpureTyDatas, TyImpureEnc},
-    indirect_nodes::NodePredicates,
     rust_ty::RustTySpecial,
+    use_indirect::TyUseIndirect,
 };
 
 pub(super) type UseImpureTyDatas = UseTyDatas<Impure>;
@@ -78,7 +78,7 @@ pub struct TyUseImpureMutRef<'vir> {
     /// The predicates of the reference type's positions. Position 0, the
     /// reference's own lifetime, holds the referent; the others hold the
     /// referent's predicates, at the generic type.
-    nodes: &'vir NodePredicates<'vir>,
+    nodes: &'vir TyUseIndirect<'vir>,
     /// The casts of the referent's predicates, if the referent is a concrete
     /// type with positions.
     referent: Option<IndirectCasts<'vir>>,
@@ -89,7 +89,7 @@ pub struct TyUseImpureMutRef<'vir> {
 /// The positions are numbered as in the concrete type.
 #[derive(Debug, Clone, Copy)]
 pub struct IndirectCasts<'vir> {
-    nodes: &'vir NodePredicates<'vir>,
+    nodes: &'vir TyUseIndirect<'vir>,
     casters: IndirectCasters<'vir>,
     args: GArgsTy<'vir>,
 }
@@ -327,8 +327,8 @@ impl<'a, 'vir> TyUseImpureWalker<'a, 'vir> {
     fn alloc_nodes(
         &mut self,
         ty: RustTyDecomposition<'vir>,
-    ) -> EncResult<'vir, &'vir NodePredicates<'vir>> {
-        let nodes = NodePredicates::new(ty, self.deps)?;
+    ) -> EncResult<'vir, &'vir TyUseIndirect<'vir>> {
+        let nodes = TyUseIndirect::new(ty, self.deps)?;
         Ok(vir::with_vcx(|vcx| vcx.alloc(nodes)))
     }
 

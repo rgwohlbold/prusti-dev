@@ -1,7 +1,7 @@
 pub mod pure;
 pub mod inhabited;
 pub mod indirect_pred;
-pub mod indirect_nodes;
+pub mod use_indirect;
 pub mod impure;
 pub mod kinds;
 pub mod use_impure;

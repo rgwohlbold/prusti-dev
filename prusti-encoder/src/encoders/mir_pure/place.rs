@@ -175,7 +175,7 @@ impl<'vir: 'enc, 'enc> Enc<'vir, 'enc> {
             .and_then(|arg| self.arg_tys?.get(arg).copied())
             .unwrap_or(self.body.local_decls[place.local].ty);
         let ty = RustTyDecomposition::from_ty(local_ty, self.context);
-        let nodes = NodePredicates::new(ty, self.deps)?;
+        let nodes = TyUseIndirect::new(ty, self.deps)?;
         let positions = self.read_positions(&nodes, place);
         Ok(self.vcx.mk_lazy_expr(
             "deep_snap",
@@ -199,7 +199,7 @@ impl<'vir: 'enc, 'enc> Enc<'vir, 'enc> {
     /// which case all positions are read.
     fn read_positions(
         &self,
-        nodes: &NodePredicates<'vir>,
+        nodes: &TyUseIndirect<'vir>,
         place: Place<'vir>,
     ) -> Option<Vec<LifetimePosition>> {
         let tcx = self.vcx.tcx();

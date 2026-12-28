@@ -24,7 +24,7 @@ use task_encoder::TaskEncoder;
 
 use crate::encoders::{
     EncodeResult, ImpureEncVisitor, TyUseImpureEnc,
-    ty::{RustTyDecomposition, indirect_nodes::NodePredicates},
+    ty::{RustTyDecomposition, use_indirect::TyUseIndirect},
 };
 
 pub(crate) enum WandOldOuter<'vir> {
@@ -183,7 +183,7 @@ impl<'vir: 'a, 'a, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             let (place_res, _, ty, ty_out) = self.encode_place_with_snap(place)?;
             let snap = ty_out.ref_to_snap(place_res.expr.expect_predicate());
             let nodes =
-                NodePredicates::new(RustTyDecomposition::from_ty(ty.ty, self.def_id), self.deps)?;
+                TyUseIndirect::new(RustTyDecomposition::from_ty(ty.ty, self.def_id), self.deps)?;
             let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> =
                 self.pcg_ctxt().extract_regions(ty.ty);
             let positions = nodes.positions_of(lifetimes[proj.region_idx()]);
@@ -251,7 +251,7 @@ impl<'vir: 'a, 'a, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         };
         let (_, snap, ty, _) = self.encode_place_with_snap(Self::get_place(place))?;
         let decomp = RustTyDecomposition::from_ty(ty.ty, self.def_id);
-        let nodes = NodePredicates::new(decomp, self.deps).unwrap();
+        let nodes = TyUseIndirect::new(decomp, self.deps).unwrap();
         let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> =
             self.pcg_ctxt().extract_regions(ty.ty);
         let lifetime = lifetimes[r.region_idx()];
