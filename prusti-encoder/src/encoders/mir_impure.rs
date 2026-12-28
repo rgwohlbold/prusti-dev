@@ -49,7 +49,7 @@ use vir::{CastType, CompType, LocalDeclData};
 use crate::encoders::{
     self, MirBuiltinUseCastEnc, MirBuiltinUseCastTask, MirPureEnc, MirPureEncTask, PrustiBuiltin,
     PureKind, TyUseImpureEnc, WandEnc, WandEncTask,
-    builtin::{GhostOp, MirBuiltinUseCastOutput},
+    builtin::MirBuiltinUseCastOutput,
     impure::{WandOldOuter, assert_error_message},
     mir_fn::{CallTaskDescription, RustSignature, SpecBlockKind, SpecBlocks},
     mir_shared::{EncodeResult, PureRvalueEnc, RustcIntrinsic, unsupported_opaque},
@@ -4431,33 +4431,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         // The call returned a value of the return type, therefore
                         // it is inhabited.
                         self.stmt(vcx.mk_inhale_stmt(return_ty_use.inhabited()));
-                        // `Ghost::new(value)` and `ghost_call(&closure, value)`
-                        // wrap `value`: the result's predicates hold its
-                        // predicates. Only for a value of a type parameter,
-                        // which needs no cast into the wrapper's.
-                        if let Some(PrustiBuiltin::Ghost(GhostOp::New | GhostOp::Call)) =
-                            PrustiBuiltin::new(func_def_id, self.gargs(caller_substs))
-                            && let Some(value) = args.last()
-                            && matches!(
-                                value.node.ty(self.local_decls, self.vcx.tcx()).kind(),
-                                ty::Param(_)
-                            )
-                        {
-                            let nodes = NodePredicates::new(
-                                RustTyDecomposition::from_ty(return_ty, self.def_id),
-                                self.deps,
-                            )?;
-                            if nodes.has_body() {
-                                let snap =
-                                    self.encode_place_with_snap(Place::from(*destination))?.1;
-                                let folds = nodes
-                                    .positions()
-                                    .into_iter()
-                                    .map(|p| vcx.mk_fold_stmt(nodes.predicate(p, snap)))
-                                    .collect::<Vec<_>>();
-                                self.stmts(folds);
-                            }
-                        }
                     } else {
                         let func_out = self.deps.require_dep_spanned::<encoders::MethodCallEnc>(
                             CallTaskDescription::new(self.def_id, caller_substs, func_def_id),
