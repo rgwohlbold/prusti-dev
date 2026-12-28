@@ -1157,24 +1157,24 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let wands = self
             .deps
             .require_dep::<WandEnc>(WandEncTask { data: function })?;
-        let left_sides: Vec<mir::Local> = wands.left_sides().map(|g| g.mir_local()).collect();
-        // The callee's local of a caller's place of the call: the result's
-        // for the destination, an argument's for a place moved or copied
-        // into it.
+        // The caller's locals of the wands' left sides: the destination for
+        // the result, and the argument's place for an argument's post-state.
         let mir::TerminatorKind::Call {
             args, destination, ..
         } = &self.body[block].terminator().kind
         else {
             unreachable!()
         };
-        let callee_local = |local: mir::Local| {
-            if destination.local == local {
-                return Some(mir::RETURN_PLACE);
-            }
-            args.iter()
-                .position(|arg| arg.node.place().is_some_and(|place| place.local == local))
-                .map(|index| mir::Local::from_usize(index + 1))
-        };
+        let left_sides = wands
+            .left_sides()
+            .filter_map(|g| match g.mir_local() {
+                mir::RETURN_PLACE => Some(destination.local),
+                local => args[local.as_usize() - 1]
+                    .node
+                    .place()
+                    .map(|place| place.local),
+            })
+            .collect::<Vec<_>>();
         let mut effects = Effects {
             consumes: vec![Resource::Wand(block)],
             ..Effects::default()
@@ -1205,8 +1205,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
             for node in edge.blocked_by_nodes(ctxt) {
                 if let PcgNode::LifetimeProjection(node) = node
-                    && callee_local(node.base().place().local)
-                        .is_some_and(|local| left_sides.contains(&local))
+                    && left_sides.contains(&node.base().place().local)
                     && !outputs.contains(&node)
                 {
                     outputs.push(node);

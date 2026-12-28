@@ -492,11 +492,7 @@ impl<'vir> WandEncOutput<'vir> {
 
     /// The inputs whose post-states are on the left side of a wand.
     fn post_state_inputs(&self) -> Vec<FunctionShapeInput<Generalized>> {
-        let targets = self
-            .wands
-            .iter()
-            .flat_map(|wand| wand.lhs.iter().copied())
-            .collect::<FxHashSet<_>>();
+        let targets = self.left_sides().collect::<FxHashSet<_>>();
         self.inputs()
             .filter(|g| targets.contains(&g.to_function_shape_node()))
             .collect()
