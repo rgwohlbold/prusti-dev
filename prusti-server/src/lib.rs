@@ -242,6 +242,7 @@ fn handle_result(
                         &error.full_id,
                         offending_pos_id,
                         error.reason_pos_id.and_then(|id| id.parse::<usize>().ok()),
+                        &error.message,
                     )
                     .into_iter()
                 })
