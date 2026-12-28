@@ -8,7 +8,8 @@ use pcg::{
         borrow_pcg_edge::{BlockedNode, BorrowPcgEdge},
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
-            aggregate::AggregateEdge, borrow_flow::BorrowFlowEdgeKind, kind::BorrowPcgEdgeKind,
+            abstraction::FunctionCallOrLoop, aggregate::AggregateEdge,
+            borrow_flow::BorrowFlowEdgeKind, kind::BorrowPcgEdgeKind,
         },
         edge_data::EdgeData,
         graph::BorrowsGraph,
@@ -20,6 +21,7 @@ use pcg::{
         unblock_graph::{BorrowPcgUnblockAction, UnblockGraph},
         validity_conditions::BranchChoices,
     },
+    coupling::PcgCoupledEdgeKind,
     free_pcs::RepackGuide,
     r#loop::{LoopAnalysis, LoopId},
     pcg::{CapabilityKind, EvalStmtPhase, Pcg, PcgNode, PcgSuccessor},
@@ -2739,7 +2741,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// `base` unfolds or folds its predicates (see the expansion's arm in
     /// `plan_edge`): as the PCG states, but the removal of an expansion of an
     /// earlier version only folds it if the graph `after` the phase still
-    /// blocks it.
+    /// blocks it, or if it is a call's post-state, which the call's wand
+    /// consumes when the call's edge is removed, e.g. a result that a part
+    /// was moved out of.
     fn expansion_moves_predicates(
         &self,
         base: NodeLp<'vir>,
@@ -2754,6 +2758,18 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                             edge.blocked_nodes(self.pcg_ctxt()).any(|node| {
                                 matches!(node, PcgNode::LifetimeProjection(node)
                                     if local_node(node) == Some(base))
+                            })
+                        })
+                    })
+                    || self.phase.start.as_ref().is_some_and(|(pcg, _)| {
+                        pcg.borrow_pcg().graph().edges().any(|edge| {
+                            matches!(
+                                edge.kind(),
+                                BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(
+                                    FunctionCallOrLoop::FunctionCall(_)
+                                ))
+                            ) && edge.blocked_by_nodes(self.pcg_ctxt()).any(|node| {
+                                matches!(node, PcgNode::LifetimeProjection(node) if node == base)
                             })
                         })
                     }))
