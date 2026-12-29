@@ -574,7 +574,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             // `expansion_moves_predicates` for when removing one folds it).
             BorrowPcgEdgeKind::BorrowPcgExpansion(expansion)
                 if let PcgNode::LifetimeProjection(base) = expansion.base()
-                    && self.expansion_moves_predicates(base, edge_action, after) =>
+                    && (edge_action.is_add() || edge_action.moves_permissions()) =>
             {
                 let children = expansion
                     .expansion()
