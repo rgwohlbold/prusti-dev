@@ -643,11 +643,20 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     ) -> EncodeResult<'vir, Vec<Unit<'a, 'vir>>, E> {
         let mut units = Vec::new();
         for (i, action) in actions.iter().enumerate() {
-            let edge_action = match action {
-                BorrowPcgUnblockAction::RemoveEdge(_, semantics) => EdgeAction::Remove(*semantics),
-                BorrowPcgUnblockAction::AddEdge(..) => EdgeAction::Add,
+            let plan = match action {
+                BorrowPcgUnblockAction::RemoveEdge(edge) => {
+                    self.plan_edge(edge, EdgeAction::Remove, false)?
+                }
+                BorrowPcgUnblockAction::AddEdge(edge, _) => {
+                    self.plan_edge(edge, EdgeAction::Add, false)?
+                }
+                BorrowPcgUnblockAction::FoldLifetimeProjection(edge) => {
+                    self.plan_repack_lp(edge, FoldOrUnfold::Fold)
+                }
+                BorrowPcgUnblockAction::UnfoldLifetimeProjection(edge) => {
+                    self.plan_repack_lp(edge, FoldOrUnfold::Unfold)
+                }
             };
-            let plan = self.plan_edge(action.edge(), edge_action, false)?;
             self.push_units(&mut units, Some(i), plan, &Renames::default());
         }
         Ok(merge_shared(units, &FxHashMap::default()))

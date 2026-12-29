@@ -4,7 +4,7 @@ use pcg::{
     action::{PcgAction, PcgActions},
     borrow_pcg::{
         FunctionData, GeneralizedLifetime,
-        action::{BorrowPcgActionKind, PermissionSemantics},
+        action::BorrowPcgActionKind,
         borrow_pcg_edge::{BlockedNode, BorrowPcgEdge},
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
@@ -120,8 +120,7 @@ impl<'vir> FromToVars<'vir> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum EdgeAction {
     Add,
-    /// What the removal does with permissions, as the PCG states it.
-    Remove(PermissionSemantics),
+    Remove,
 }
 
 impl EdgeAction {
@@ -129,16 +128,7 @@ impl EdgeAction {
         matches!(self, EdgeAction::Add)
     }
     pub(crate) fn is_remove(self) -> bool {
-        matches!(self, EdgeAction::Remove(_))
-    }
-
-    /// Whether the edge's permissions move: always for an addition, and for a
-    /// removal that returns them.
-    pub(crate) fn moves_permissions(self) -> bool {
-        matches!(
-            self,
-            EdgeAction::Add | EdgeAction::Remove(PermissionSemantics::Return)
-        )
+        matches!(self, EdgeAction::Remove)
     }
 }
 
@@ -152,16 +142,7 @@ impl FoldOrUnfold {
     pub(crate) fn for_action(action: EdgeAction) -> Self {
         match action {
             EdgeAction::Add => FoldOrUnfold::Unfold,
-            EdgeAction::Remove(_) => FoldOrUnfold::Fold,
-        }
-    }
-
-    /// The operation for an edge that joins its sources into its target,
-    /// rather than splitting its base into its targets.
-    pub(crate) fn for_joining_action(action: EdgeAction) -> Self {
-        match action {
-            EdgeAction::Add => FoldOrUnfold::Fold,
-            EdgeAction::Remove(_) => FoldOrUnfold::Unfold,
+            EdgeAction::Remove => FoldOrUnfold::Fold,
         }
     }
 }
@@ -2850,7 +2831,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let ctxt = self.pcg_ctxt();
         let mut unblocked_under = Vec::new();
         for action in footprint.actions {
-            let BorrowPcgUnblockAction::RemoveEdge(unblocking, _) = action else {
+            let BorrowPcgUnblockAction::RemoveEdge(unblocking) = action else {
                 continue;
             };
             if !unblocking.blocks_node(node, ctxt) {
