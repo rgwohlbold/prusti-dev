@@ -56,12 +56,14 @@
 144_polonius_loop_live.rs
 146_prusti_loop.rs
 147_syn_pairs_punctuated.rs
+148_socket_buffers.rs
 149_serde_error_fmt.rs
 151_bytes_chain.rs
 153_handles_encoding_source.rs
 157_slicevec_split_off.rs
 158_remove_future_lifetime.rs
 160_hybrid_dfa.rs
+161_load_command.rs
 162_prop_from_field.rs
 163_serde_flat_map.rs
 164_itertools_exactly_one_err.rs
