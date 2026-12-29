@@ -14,7 +14,6 @@ use pcg::{
         borrow_pcg_edge::BorrowPcgEdge,
         edge::{abstraction::FunctionCallOrLoop, kind::BorrowPcgEdgeKind},
         edge_data::{EdgeData, NodeReplacement},
-        graph::BorrowsGraph,
         region_projection::{LifetimeProjectionIdx, LifetimeProjectionLabel},
         state::BorrowsState,
         unblock_graph::BorrowPcgUnblockAction,
@@ -549,7 +548,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         cx: &mut PlanningCtxt<'vir>,
         actions: &[&'a PcgAction<'vir>],
         before: Vec<Step<'a, 'vir>>,
-        after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, (Vec<Unit<'a, 'vir>>, Vec<usize>), E> {
         let available = self.available_at_phase_start();
@@ -573,7 +571,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         );
         for (i, (action, renames)) in actions.iter().zip(renames_before).enumerate() {
             cx.renames = renames;
-            let plan = self.plan_action(cx, action, after, edge_to_loop)?;
+            let plan = self.plan_action(cx, action, edge_to_loop)?;
             let renames = cx.renames.clone();
             self.push_units(&mut units, Some(i), plan, &renames);
         }
@@ -643,11 +641,20 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     ) -> EncodeResult<'vir, Vec<Unit<'a, 'vir>>, E> {
         let mut units = Vec::new();
         for (i, action) in actions.iter().enumerate() {
-            let edge_action = match action {
-                BorrowPcgUnblockAction::RemoveEdge(_, semantics) => EdgeAction::Remove(*semantics),
-                BorrowPcgUnblockAction::AddEdge(..) => EdgeAction::Add,
+            let plan = match action {
+                BorrowPcgUnblockAction::RemoveEdge(edge) => {
+                    self.plan_edge(edge, EdgeAction::Remove, false)?
+                }
+                BorrowPcgUnblockAction::AddEdge(edge, _) => {
+                    self.plan_edge(edge, EdgeAction::Add, false)?
+                }
+                BorrowPcgUnblockAction::FoldLifetimeProjection(edge) => {
+                    self.plan_repack_lp(edge, FoldOrUnfold::Fold)
+                }
+                BorrowPcgUnblockAction::UnfoldLifetimeProjection(edge) => {
+                    self.plan_repack_lp(edge, FoldOrUnfold::Unfold)
+                }
             };
-            let plan = self.plan_edge(action.edge(), edge_action, None, false)?;
             self.push_units(&mut units, Some(i), plan, &Renames::default());
         }
         Ok(merge_shared(units, &FxHashMap::default()))

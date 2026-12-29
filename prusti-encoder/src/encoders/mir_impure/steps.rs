@@ -9,7 +9,7 @@ use pcg::{
     action::{BorrowPcgAction, PcgAction},
     borrow_pcg::{
         FunctionData, GeneralizedLifetime,
-        action::{BorrowPcgActionKind, PermissionSemantics},
+        action::BorrowPcgActionKind,
         borrow_pcg_edge::BorrowPcgEdge,
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
@@ -20,7 +20,6 @@ use pcg::{
             kind::BorrowPcgEdgeKind,
         },
         edge_data::{EdgeData, NodeReplacement},
-        graph::BorrowsGraph,
         region_projection::{
             ExtractRegionsCtxt, LifetimeProjection, LifetimeProjectionLabel, PlaceOrConst,
         },
@@ -190,7 +189,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         &mut self,
         cx: &mut PlanningCtxt<'vir>,
         action: &'a PcgAction<'vir>,
-        after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, Plan<'a, 'vir>, E> {
         let renamed = renamed_nodes(action);
@@ -200,7 +198,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 self.plan_renames(cx, renamed, &mut steps)?;
                 Plan::unguarded(steps)
             }
-            PcgAction::Borrow(action) => self.plan_borrow_action(action, after, edge_to_loop)?,
+            PcgAction::Borrow(action) => self.plan_borrow_action(action, edge_to_loop)?,
             PcgAction::Owned(action) => Plan::unguarded(self.plan_repack(action.kind())?),
         })
     }
@@ -208,27 +206,23 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     fn plan_borrow_action<'a>(
         &mut self,
         action: &'a BorrowPcgAction<'vir>,
-        after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, Plan<'a, 'vir>, E> {
         let mut steps = Vec::new();
         match action.kind() {
-            // Replacing or forgetting an edge moves no permissions.
-            BorrowPcgActionKind::ReplaceEdge { .. }
-            | BorrowPcgActionKind::RemoveEdge {
-                semantics: PermissionSemantics::Ignore,
-                ..
-            } => {}
-            BorrowPcgActionKind::RemoveEdge { edge, .. } => {
-                return self.plan_edge(
-                    edge,
-                    EdgeAction::Remove(PermissionSemantics::Return),
-                    Some(after),
-                    edge_to_loop,
-                );
+            // Replacing an edge moves no permissions.
+            BorrowPcgActionKind::ReplaceEdge { .. } => {}
+            BorrowPcgActionKind::RemoveEdge { edge } => {
+                return self.plan_edge(edge, EdgeAction::Remove, edge_to_loop);
             }
             BorrowPcgActionKind::AddEdge { edge } => {
-                return self.plan_edge(edge, EdgeAction::Add, Some(after), edge_to_loop);
+                return self.plan_edge(edge, EdgeAction::Add, edge_to_loop);
+            }
+            BorrowPcgActionKind::FoldLifetimeProjection { edge } => {
+                return Ok(self.plan_repack_lp(edge, FoldOrUnfold::Fold));
+            }
+            BorrowPcgActionKind::UnfoldLifetimeProjection { edge } => {
+                return Ok(self.plan_repack_lp(edge, FoldOrUnfold::Unfold));
             }
             BorrowPcgActionKind::Weaken(weaken)
                 if matches!(
@@ -405,13 +399,48 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             })
     }
 
+    /// Folds or unfolds a lifetime projection along an expansion or aggregate
+    /// edge, guarded by the edge's condition.
+    pub(super) fn plan_repack_lp<'a>(
+        &mut self,
+        edge: &'a BorrowPcgEdge<'vir>,
+        fold_or_unfold: FoldOrUnfold,
+    ) -> Plan<'a, 'vir> {
+        let mut steps = Vec::new();
+        match edge.kind() {
+            BorrowPcgEdgeKind::Aggregate(aggregate) => {
+                let target = aggregate.target();
+                let children = self.aggregate_operand_nodes(aggregate, target);
+                steps.push(Step::node(target, children, fold_or_unfold));
+            }
+            BorrowPcgEdgeKind::BorrowPcgExpansion(expansion)
+                if let PcgNode::LifetimeProjection(base) = expansion.base() =>
+            {
+                let children = expansion
+                    .expansion()
+                    .into_iter()
+                    .filter_map(|child| match child {
+                        PcgNode::LifetimeProjection(child) => Child::of_place(base, child),
+                        PcgNode::Place(_) => None,
+                    })
+                    .collect();
+                steps.push(Step::node(base, children, fold_or_unfold));
+            }
+            other => steps.push(Step::Comment(format!(
+                "(ignoring) {fold_or_unfold:?} {other:?}"
+            ))),
+        }
+        Plan {
+            guard: Some(edge),
+            steps,
+        }
+    }
+
     /// The steps of adding or removing `edge`, guarded by its condition.
-    /// `after` is `None` in an unblock graph.
     pub(super) fn plan_edge<'a>(
         &mut self,
         edge: &'a BorrowPcgEdge<'vir>,
         edge_action: EdgeAction,
-        after: Option<&BorrowsGraph<'vir>>,
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, Plan<'a, 'vir>, E> {
         let mut steps = Vec::new();
@@ -469,23 +498,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     });
                 }
             }
-            // An aggregate edge joins the parts' nodes into the value's.
-            BorrowPcgEdgeKind::Aggregate(aggregate) => {
-                let target = aggregate.target();
-                // An aggregate into a future node is added when its target is
-                // lent or expanded: the node takes the predicates once current.
-                if edge_action.moves_permissions()
-                    && !(edge_action.is_add()
-                        && target.label() == Some(LifetimeProjectionLabel::Future))
-                {
-                    let children = self.aggregate_operand_nodes(aggregate, target);
-                    steps.push(Step::node(
-                        target,
-                        children,
-                        FoldOrUnfold::for_joining_action(edge_action),
-                    ));
-                }
-            }
             // `*x↓'b -> y↓'b` for `y = &mut *x` moves the referent's
             // predicates into the reborrow's; a `FromBorrow` edge gives them
             // back.
@@ -533,26 +545,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 deref,
                 fold_or_unfold: FoldOrUnfold::for_action(edge_action),
             }),
-            // A lifetime projection's expansion unfolds it into its parts (see
-            // `expansion_moves_predicates` for when removing one folds it).
-            BorrowPcgEdgeKind::BorrowPcgExpansion(expansion)
-                if let PcgNode::LifetimeProjection(base) = expansion.base()
-                    && self.expansion_moves_predicates(base, edge_action, after) =>
-            {
-                let children = expansion
-                    .expansion()
-                    .into_iter()
-                    .filter_map(|child| match child {
-                        PcgNode::LifetimeProjection(child) => Child::of_place(base, child),
-                        PcgNode::Place(_) => None,
-                    })
-                    .collect();
-                steps.push(Step::node(
-                    base,
-                    children,
-                    FoldOrUnfold::for_action(edge_action),
-                ));
-            }
             BorrowPcgEdgeKind::BorrowPcgExpansion(expansion)
                 if let PcgNode::Place(base) = expansion.base() =>
             {
