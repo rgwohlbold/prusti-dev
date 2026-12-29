@@ -222,8 +222,8 @@ pub(crate) enum Resource<'vir> {
     Place(MaybeLabelledPlace<'vir>),
     /// The indirect predicate of a node at one of its positions.
     Ind(NodeLp<'vir>, LifetimePosition),
-    /// The wands that the call in a block inhaled.
-    Wand(mir::BasicBlock),
+    /// A wand that the call in a block inhaled, by its index among the call's.
+    Wand(mir::BasicBlock, usize),
     /// The predicates of the result of a `&mut` unsizing coercion as those
     /// of its operand, once the coercion is undone.
     Uncast(Place<'vir>),
@@ -234,7 +234,7 @@ impl<'vir> Resource<'vir> {
         match self {
             Resource::Place(place) => place.to_short_string(ctxt),
             Resource::Ind(node, p) => format!("{} at {p:?}", node.to_short_string(ctxt)),
-            Resource::Wand(block) => format!("the wands of the call in {block:?}"),
+            Resource::Wand(block, wand) => format!("wand {wand} of the call in {block:?}"),
             Resource::Uncast(result) => format!("the undone coercion into {result:?}"),
         }
     }
@@ -246,14 +246,16 @@ impl<'vir> Resource<'vir> {
 /// graph does not mention, unless its future node is in the graph: it gets
 /// them back when that becomes current; every place with capability E, e or
 /// R holds its owned predicate; and every call edge in the graph holds the
-/// call's wands.
+/// call's wands that cover it.
 struct Available<'vir> {
     places: FxHashSet<Place<'vir>>,
     leaves: FxHashSet<NodeLp<'vir>>,
     in_graph: FxHashSet<NodeLp<'vir>>,
     /// The places and lifetimes of the future nodes in the graph.
     futures: FxHashSet<(MaybeLabelledPlace<'vir>, LifetimeProjectionIdx)>,
-    wands: FxHashSet<mir::BasicBlock>,
+    /// The blocks of the calls with an edge in the graph. A wand is only
+    /// consumed by the removal of an edge that it covers, so its block suffices.
+    calls: FxHashSet<mir::BasicBlock>,
     /// The place an assignment wrote right before the phase: its nodes get
     /// their predicates by the phase's actions, or by the phase's folds of
     /// the nodes that no edge involves (see `unproduced_folds`).
@@ -275,7 +277,7 @@ impl<'vir> Available<'vir> {
                             && !self.in_graph.contains(node)
                             && !self.futures.contains(&(node.base(), node.region_idx()))))
             }
-            Resource::Wand(block) => self.wands.contains(block),
+            Resource::Wand(block, _) => self.calls.contains(block),
             Resource::Uncast(_) => false,
         }
     }
@@ -390,8 +392,8 @@ enum Shared<'vir> {
     /// The unfold of a node, by its name at the start of the phase, after
     /// the given number of folds of it in the PCG's order.
     Unfold(NodeLp<'vir>, usize),
-    /// The application of the wands of the call in a block.
-    Wands(mir::BasicBlock),
+    /// The application of a wand of the call in a block.
+    Wand(mir::BasicBlock, usize),
 }
 
 /// The name at the start of the phase of `node`, named as after `renames`.
@@ -426,7 +428,7 @@ fn name_after<'vir>(
 /// Merges the units that do the same of the actions that can both run, each
 /// into the first of them in the PCG's order: the unfolds of the same
 /// version of a node, which unfold it into the parts that all of them unfold
-/// it into, and the applications of a call's wands. A fold of the node
+/// it into, and the applications of a call's wand. A fold of the node
 /// starts a new version.
 fn merge_shared<'a, 'vir>(
     units: Vec<Unit<'a, 'vir>>,
@@ -455,7 +457,7 @@ fn merge_shared<'a, 'vir>(
                     }
                 }
             }
-            Some(Step::ApplyWands { block, .. }) => Some(Shared::Wands(*block)),
+            Some(Step::ApplyWand { block, wand, .. }) => Some(Shared::Wand(*block, *wand)),
             _ => None,
         };
         let Some(shared) = shared else {
@@ -760,7 +762,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             leaves: FxHashSet::default(),
             in_graph: FxHashSet::default(),
             futures: FxHashSet::default(),
-            wands: FxHashSet::default(),
+            calls: FxHashSet::default(),
             written: None,
         };
         let Some((pcg, label)) = self.phase.start.as_ref() else {
@@ -826,7 +828,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .copied()
             .filter(|node| !passed_on.contains(node))
             .collect();
-        available.wands = graph
+        available.calls = graph
             .edges()
             .filter_map(|edge| match edge.kind() {
                 BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(
