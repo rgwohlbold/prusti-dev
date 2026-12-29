@@ -466,7 +466,16 @@ struct Enc<'vir: 'enc, 'enc> {
     captures: Option<IndexVec<abi::FieldIdx, FxHashSet<Modes>>>,
     /// Whether the body is a trigger (see `PureKind::Trigger`).
     trigger: bool,
+    /// Quantifier captures bound in outer `let`s so the body and triggers share
+    /// them and the solver sees them outside the quantifier.
+    capture_lets: Option<Vec<CaptureLet<'vir>>>,
 }
+
+type CaptureLet<'vir> = (
+    (mir::Place<'vir>, Option<usize>, Modes),
+    vir::LocalDeclSnap<'vir>,
+    ExprRet<'vir>,
+);
 
 struct EncodedPlace<'vir> {
     snap: ExprRet<'vir>,
@@ -582,6 +591,7 @@ impl<'vir: 'enc, 'enc> Enc<'vir, 'enc> {
             impure_context,
             captures,
             trigger,
+            capture_lets: None,
         }
     }
 

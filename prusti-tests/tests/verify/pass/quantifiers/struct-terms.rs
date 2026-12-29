@@ -90,3 +90,22 @@ fn capture_old(x: &mut u32) {
     frame(x);
     prusti_assert!(at(*x, 4) == 7);
 }
+
+#[pure]
+fn id(v: u32) -> u32 {
+    v
+}
+
+// The quantifier captures `y`, whose value `id(v)` must stay outside the
+// quantifier so the solver learns `y == v` before matching `at(v, 4)`.
+#[ensures({
+    let y = id(v);
+    forall(|i: u32| at(y, i) == 0)
+})]
+#[trusted]
+fn assume_id_zero(v: u32) {}
+
+fn capture_let(v: u32) {
+    assume_id_zero(v);
+    prusti_assert!(at(v, 4) == 0);
+}

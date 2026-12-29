@@ -297,6 +297,23 @@ impl<'vir: 'enc, 'enc> Enc<'vir, 'enc> {
                 let ref_ty = value.ty(self.body, self.vcx.tcx());
                 self.encode_borrowed_place(curr_ver, (*place).into(), ref_ty)
                     .map(|(snap, place_ref, metadata)| {
+                        let snap = if let Some(lets) = &mut self.capture_lets {
+                            let key = (*place, curr_ver.get(&place.local).map(|v| v.index), modes);
+                            let decl = match lets.iter().find(|(bound, ..)| *bound == key) {
+                                Some(&(_, decl, _)) => decl,
+                                None => {
+                                    let depth = self.encoding_depth;
+                                    let idx = lets.len();
+                                    let name = vir::vir_format!(self.vcx, "capture_{depth}_{idx}");
+                                    let decl = self.vcx.mk_local_decl(name, snap.ty());
+                                    lets.push((key, decl, snap));
+                                    decl
+                                }
+                            };
+                            self.vcx.mk_local_ex(decl).lazy()
+                        } else {
+                            snap
+                        };
                         EncodedPlace::new(snap, Some(place_ref)).with_metadata(metadata)
                     })
             }
@@ -367,15 +384,22 @@ impl<'vir: 'enc, 'enc> Enc<'vir, 'enc> {
                 } else {
                     "exists"
                 };
-                let (qvars, body) =
-                    self.encode_spec_closure(name, arg_tys[2].expect_ty(), closures)?;
-                let triggers =
-                    self.encode_trigger_sets(name, arg_tys[0].expect_ty(), qvars, closures)?;
-                let res = if builtin == SpecBuiltin::Forall {
-                    self.vcx.mk_forall_expr(qvars, triggers, body)
-                } else {
-                    self.vcx.mk_exists_expr(qvars, triggers, body)
-                };
+                let outer = self.capture_lets.replace(Vec::new());
+                let encoded = (|| {
+                    let (qvars, body) =
+                        self.encode_spec_closure(name, arg_tys[2].expect_ty(), closures)?;
+                    let triggers =
+                        self.encode_trigger_sets(name, arg_tys[0].expect_ty(), qvars, closures)?;
+                    Ok(if builtin == SpecBuiltin::Forall {
+                        self.vcx.mk_forall_expr(qvars, triggers, body)
+                    } else {
+                        self.vcx.mk_exists_expr(qvars, triggers, body)
+                    })
+                })();
+                let lets = std::mem::replace(&mut self.capture_lets, outer).unwrap();
+                let res = lets.into_iter().rfold(encoded?, |expr, (_, decl, val)| {
+                    self.vcx.mk_let_expr(decl, val, expr)
+                });
                 mk_bool(res)
             }
             SpecBuiltin::SpecBlock => {
