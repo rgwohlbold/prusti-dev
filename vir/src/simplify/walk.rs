@@ -29,8 +29,8 @@ pub(super) struct Simplifier<'a, 'vir, 'tcx> {
     pub(super) ctx: &'a SimplifyCtx<'vir>,
     /// The bindings whose values mean the same at the current node as at
     /// their `let`: a binder hides the bindings it rebinds or whose values
-    /// mention a local it binds, and `old(..)` and `unfolding` hide those
-    /// with a non-trivial value.
+    /// mention a local it binds, and `old(..)`, `unfolding` and quantifiers
+    /// hide those with a non-trivial value.
     pub(super) env: FxHashMap<&'vir str, Binding<'vir>>,
     /// The node being rewritten, whose span and debug information the nodes
     /// built for it take.
@@ -256,14 +256,16 @@ impl<'a, 'vir, 'tcx> Simplifier<'a, 'vir, 'tcx> {
         changed.then(|| self.vcx.alloc_slice(&sets))
     }
 
-    /// Runs `f` in the body of a quantifier over `qvars`.
+    /// Runs `f` in the body of a quantifier over `qvars`. Only trivial bindings
+    /// are inlined so non-trivial terms stay outside the quantifier for trigger
+    /// matching.
     fn in_quantifier<R>(
         &mut self,
         qvars: &[LocalDeclDyn<'vir>],
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         self.scoped(
-            |name, b| qvars.iter().all(|q| q.name != name && !b.mentions(q.name)),
+            |name, b| b.trivial && qvars.iter().all(|q| q.name != name && !b.mentions(q.name)),
             f,
         )
     }

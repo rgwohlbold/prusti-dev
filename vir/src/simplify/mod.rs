@@ -11,7 +11,9 @@
 //!  - `let`-bound locals are replaced by their values where that means the
 //!    same: inside an `old(..)` or `unfolding` only locals and constants
 //!    (other values may depend on the heap or the permissions held), and
-//!    not values whose locals a binder (a quantifier or `let`) rebinds,
+//!    likewise inside a quantifier (other values would be hidden from the
+//!    solver until instantiation), and not values whose locals a binder (a
+//!    quantifier or `let`) rebinds,
 //!  - the span of the root of an expression tree is kept, since Prusti
 //!    backtranslates Viper errors through it,
 //!  - quantifier triggers are simplified like the body, so that they become
