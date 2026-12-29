@@ -19,3 +19,22 @@ fn consume() {
     let mut y = [&mut x];
     foo(&mut y);
 }
+
+struct Inner<'a> {
+    r: &'a i32,
+}
+
+struct Outer<'a, 'b> {
+    i: &'b Inner<'a>,
+}
+
+// Reading through the shared reference in `o.i` keeps a view of the
+// reference's lifetime projection, while the reference's snapshot holds its
+// full value.
+fn shared_ref_in_struct() {
+    let a = 5;
+    let i = Inner { r: &a };
+    let o = Outer { i: &i };
+    let v = *o.i.r + 1;
+    assert!(v == 6);
+}
