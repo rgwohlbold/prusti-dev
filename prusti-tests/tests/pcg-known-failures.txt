@@ -82,7 +82,6 @@
 190_pest.rs
 191_oopsla_examples.rs
 192_loop_rb.rs
-195_flowistry_pointer_mutate_pointer.rs
 201_jasper_loop.rs
 204_brotli_copy_from_to.rs
 208_issue_91.rs
