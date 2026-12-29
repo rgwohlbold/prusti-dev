@@ -428,6 +428,23 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     .collect();
                 steps.push(Step::node(base, children, fold_or_unfold));
             }
+            BorrowPcgEdgeKind::BorrowFlow(borrow_flow)
+                if matches!(
+                    borrow_flow.kind(),
+                    BorrowFlowEdgeKind::BorrowOutlives {
+                        regions_equal: true
+                    }
+                ) =>
+            {
+                let children = local_node(borrow_flow.long())
+                    .map(|node| Child {
+                        node,
+                        part: Part::Referent,
+                    })
+                    .into_iter()
+                    .collect();
+                steps.push(Step::node(borrow_flow.short(), children, fold_or_unfold));
+            }
             other => steps.push(Step::Comment(format!(
                 "(ignoring) {fold_or_unfold:?} {other:?}"
             ))),
