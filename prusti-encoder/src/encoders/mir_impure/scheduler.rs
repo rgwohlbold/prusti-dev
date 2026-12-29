@@ -14,7 +14,6 @@ use pcg::{
         borrow_pcg_edge::BorrowPcgEdge,
         edge::{abstraction::FunctionCallOrLoop, kind::BorrowPcgEdgeKind},
         edge_data::{EdgeData, NodeReplacement},
-        graph::BorrowsGraph,
         region_projection::{LifetimeProjectionIdx, LifetimeProjectionLabel},
         state::BorrowsState,
         unblock_graph::BorrowPcgUnblockAction,
@@ -551,7 +550,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         cx: &mut PlanningCtxt<'vir>,
         actions: &[&'a PcgAction<'vir>],
         before: Vec<Step<'a, 'vir>>,
-        after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, (Vec<Unit<'a, 'vir>>, Vec<usize>), E> {
         let available = self.available_at_phase_start();
@@ -575,7 +573,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         );
         for (i, (action, renames)) in actions.iter().zip(renames_before).enumerate() {
             cx.renames = renames;
-            let plan = self.plan_action(cx, action, after, edge_to_loop)?;
+            let plan = self.plan_action(cx, action, edge_to_loop)?;
             let renames = cx.renames.clone();
             self.push_units(&mut units, Some(i), plan, &renames);
         }
@@ -649,7 +647,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 BorrowPcgUnblockAction::RemoveEdge(_, semantics) => EdgeAction::Remove(*semantics),
                 BorrowPcgUnblockAction::AddEdge(..) => EdgeAction::Add,
             };
-            let plan = self.plan_edge(action.edge(), edge_action, None, false)?;
+            let plan = self.plan_edge(action.edge(), edge_action, false)?;
             self.push_units(&mut units, Some(i), plan, &Renames::default());
         }
         Ok(merge_shared(units, &FxHashMap::default()))

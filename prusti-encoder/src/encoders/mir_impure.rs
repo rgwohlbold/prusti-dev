@@ -2670,30 +2670,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             ))
     }
 
-    /// Whether adding or removing an expansion of the lifetime projection
-    /// `base` unfolds or folds its predicates (see the expansion's arm in
-    /// `plan_edge`): as the PCG states, but the removal of an expansion of an
-    /// earlier version only folds it if the graph `after` the phase still
-    /// blocks it.
-    fn expansion_moves_predicates(
-        &self,
-        base: NodeLp<'vir>,
-        edge_action: EdgeAction,
-        after: Option<&BorrowsGraph<'vir>>,
-    ) -> bool {
-        edge_action.is_add()
-            || edge_action.moves_permissions()
-                && (base.label().is_none()
-                    || after.is_some_and(|after| {
-                        after.edges().any(|edge| {
-                            edge.blocked_nodes(self.pcg_ctxt()).any(|node| {
-                                matches!(node, PcgNode::LifetimeProjection(node)
-                                    if local_node(node) == Some(base))
-                            })
-                        })
-                    }))
-    }
-
     /// At the return, gives the caller back what flows into its views of the
     /// arguments' lifetime projections, the remote nodes, by unblocking them
     /// in `state` as a package does. The PCG keeps the nodes that the body no
@@ -2903,15 +2879,13 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         )
     }
 
-    /// Encodes `actions`, which turn `pcg` into `after`, and the steps
-    /// `before`: plans each action into steps and emits all steps in the
-    /// order of their effects.
+    /// Encodes `actions` in `pcg` and the steps `before`: plans each action
+    /// into steps and emits all steps in the order of their effects.
     fn pcg_actions(
         &mut self,
         pcg: &Pcg<'_, 'vir>,
         actions: &PcgActions<'vir>,
         before: Vec<Step<'_, 'vir>>,
-        after: &BorrowsGraph<'vir>,
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, (), E> {
         let actions = actions.iter().collect::<Vec<_>>();
@@ -2928,7 +2902,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         self.phase.created.clear();
         let mut cx = PlanningCtxt::default();
         let result = self
-            .plan_phase(&mut cx, &actions, before, after, edge_to_loop)
+            .plan_phase(&mut cx, &actions, before, edge_to_loop)
             .and_then(|(units, order)| self.emit_units(units, order, pcg.borrow_pcg(), None));
         self.phase.redirected.clear();
         self.phase.created.clear();
@@ -2967,13 +2941,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         };
         let result = unproduced.and_then(|unproduced| {
             let pcg = &cfpcs.states[phase];
-            self.pcg_actions(
-                pcg,
-                &cfpcs.actions(phase),
-                unproduced,
-                pcg.borrow_pcg().graph(),
-                false,
-            )
+            self.pcg_actions(pcg, &cfpcs.actions(phase), unproduced, false)
         });
         self.phase.start = None;
         self.current_fpcs = Some(current_fpcs);
@@ -3043,13 +3011,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let label = BodyLabel::Snapshot(SnapshotLocation::After(self.current_block.unwrap()));
         self.phase.start = Some((post_main.clone(), label));
         let edge_to_loop = self.loop_head_of(succ.block()).is_some();
-        let result = self.pcg_actions(
-            post_main,
-            succ.actions(),
-            Vec::new(),
-            succ.entry_graph(),
-            edge_to_loop,
-        );
+        let result = self.pcg_actions(post_main, succ.actions(), Vec::new(), edge_to_loop);
         self.phase.start = None;
         result
     }

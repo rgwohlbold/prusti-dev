@@ -70,7 +70,6 @@
 165_subscriber.rs
 167_once_lock.rs
 168_nested_ref.rs
-169_nested_oopsla.rs
 170_indexmap_entry.rs
 171_miniz_oxide_callback_flush.rs
 173_list_placeholder.rs
@@ -103,7 +102,6 @@
 244_loop_read_deref_mut_field.rs
 247_call_result_edges.rs
 251_closure_capture_borrow_flow.rs
-272_field_borrow_moved_out_of_result.rs
 253_normalize.rs
 254_loop_iter_mut_deref_collapse.rs
 271_raw_pointer_reborrow.rs

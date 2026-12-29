@@ -1,7 +1,6 @@
-//@ known-failure
 // A call's result holding a mutable borrow is written through and then dies.
-// The write labels the result's lifetime projection, whose expansion is only
-// forgotten on removal, so the call's wand misses its indirect predicate.
+// The write labels the result's lifetime projection, whose expansion must
+// still fold back so the call's wand receives its indirect predicate.
 
 struct S<'a>(&'a mut i32);
 
