@@ -641,17 +641,16 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         &mut self,
         actions: &'a [BorrowPcgUnblockAction<'vir>],
     ) -> EncodeResult<'vir, Vec<Unit<'a, 'vir>>, E> {
-        let mut cx = PlanningCtxt::default();
         let mut units = Vec::new();
         for (i, action) in actions.iter().enumerate() {
             let edge_action = match action {
                 BorrowPcgUnblockAction::RemoveEdge(_, semantics) => EdgeAction::Remove(*semantics),
                 BorrowPcgUnblockAction::AddEdge(..) => EdgeAction::Add,
             };
-            let plan = self.plan_edge(&mut cx, action.edge(), edge_action, None, false)?;
-            self.push_units(&mut units, Some(i), plan, &cx.renames);
+            let plan = self.plan_edge(action.edge(), edge_action, None, false)?;
+            self.push_units(&mut units, Some(i), plan, &Renames::default());
         }
-        Ok(merge_shared(units, &cx.currents))
+        Ok(merge_shared(units, &FxHashMap::default()))
     }
 
     /// Splits `plan` into units, one per step that is not a comment, with the

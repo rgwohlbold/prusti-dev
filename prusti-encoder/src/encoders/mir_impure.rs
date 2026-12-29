@@ -1829,6 +1829,21 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 
     /// Whether the PCG state `pcg` has the current `place` expanded into its
     /// parts, as an owned place or by a borrowed expansion.
+    /// Whether `place` is a leaf of its local's owned expansion at the start
+    /// of the phase, and so has its own predicate.
+    fn has_own_predicate_at_phase_start(&self, place: Place<'vir>) -> bool {
+        let Some((pcg, _)) = &self.phase.start else {
+            return false;
+        };
+        let local_state = &pcg.owned()[place.local];
+        local_state.is_allocated()
+            && local_state
+                .expansions()
+                .leaf_places(self.pcg_ctxt())
+                .into_iter()
+                .any(|leaf| Place::from(leaf) == place)
+    }
+
     fn is_expanded_in(&self, place: Place<'vir>, pcg: &Pcg<'_, 'vir>) -> bool {
         let ctxt = self.pcg_ctxt();
         let local_state = &pcg.owned()[place.local];
@@ -2616,76 +2631,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .collect()
     }
 
-    /// The parts of `aggregate`'s target, a node of a place that holds the
-    /// references of borrows, toward each of them (see `holder_path`): when
-    /// the phase removes `aggregate`, that removal unfolds the target into
-    /// them too, since the PCG took the references out of the edge, unless it
-    /// moves a borrow back to the edge's operand.
-    pub(super) fn held_reference_parts(&self, aggregate: &AggregateEdge<'vir>) -> Vec<Child<'vir>> {
-        let Some((pcg, _)) = self.phase.start.as_ref() else {
-            return Vec::new();
-        };
-        let target = aggregate.target();
-        let mut parts: Vec<Child<'vir>> = Vec::new();
-        for edge in pcg.borrow_pcg().graph().edges() {
-            let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind() else {
-                continue;
-            };
-            // A borrow the PCG moves back to the operand is given back by the
-            // operand: in the body (see `PhaseState::redirected`) and in an
-            // unblock graph.
-            if !borrow.is_mut()
-                || borrow.holder().map(|holder| holder.place()) != Some(target.base().place())
-                || self.phase.redirected.contains(edge.kind())
-                || matches!(
-                    aggregate.redirected_held_borrow(borrow, self.pcg_ctxt()),
-                    Ok(Some(_))
-                )
-            {
-                continue;
-            }
-            if let Some((_, child)) = self.holder_path(target, borrow.assigned_ref()).first()
-                && !parts.iter().any(|part| part.node == child.node)
-            {
-                parts.push(*child);
-            }
-        }
-        parts
-    }
-
-    /// The nodes from `holder` toward the reference `assigned`, a part of
-    /// `holder`'s place, each with its child on the way, down to the node of
-    /// the reference's own lifetime.
-    fn holder_path(
-        &self,
-        holder: NodeLp<'vir>,
-        assigned: MaybeLabelledPlace<'vir>,
-    ) -> Vec<(NodeLp<'vir>, Child<'vir>)> {
-        let ctxt = self.pcg_ctxt();
-        let ty::Ref(region, _, _) = assigned.place().ty(ctxt).ty.kind() else {
-            return Vec::new();
-        };
-        let lifetime: GeneralizedLifetime<'vir> = (*region).into();
-        let place = assigned.place();
-        let mut path = Vec::new();
-        let mut node = holder;
-        for len in holder.base().place().projection.len() + 1..=place.projection.len() {
-            let part = MaybeLabelledPlace::new(
-                Place::new(place.local, &place.projection[..len]),
-                pcg::pcg::MaybeHasLocation::location(&assigned),
-            );
-            let Some(part) = LifetimeProjection::new(part, lifetime, holder.label(), ctxt) else {
-                break;
-            };
-            let Some(child) = Child::of_place(node, part) else {
-                break;
-            };
-            path.push((node, child));
-            node = part;
-        }
-        path
-    }
-
     /// Whether `place` blocks a borrow that the phase redirects, e.g. the
     /// operand of an aggregate whose borrows move to the aggregate's target
     /// (see `PhaseState::redirected`).
@@ -2693,26 +2638,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         self.phase.redirected.iter().any(|kind| {
             matches!(kind, BorrowPcgEdgeKind::Borrow(borrow) if borrow.blocking_place() == place)
         })
-    }
-
-    /// Whether the PCG state at the start of the phase expands `node` (or the
-    /// node an earlier action of the phase renamed to it) into parts.
-    fn expanded_at_phase_start(&self, cx: &PlanningCtxt<'vir>, node: NodeLp<'vir>) -> bool {
-        let Some((pcg, _)) = self.phase.start.as_ref() else {
-            return false;
-        };
-        pcg.borrow_pcg()
-            .graph()
-            .edges()
-            .any(|edge| match edge.kind() {
-                BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) => match expansion.base() {
-                    PcgNode::LifetimeProjection(base) => {
-                        base == node || cx.renames.get(&base) == Some(&node)
-                    }
-                    PcgNode::Place(_) => false,
-                },
-                _ => false,
-            })
     }
 
     /// The aggregate edge into `holder` in the PCG state at the start of the
