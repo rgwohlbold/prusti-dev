@@ -311,6 +311,34 @@ impl<'vir> Program<'vir> {
         fold_all(&mut self.methods, f);
     }
 
+    /// What the simplifier knows about the items added so far (see
+    /// [`Self::simplify`]).
+    pub fn simplify_ctx(&self) -> vir::simplify::SimplifyCtx<'vir> {
+        vir::simplify::SimplifyCtx::new(
+            &self.adts,
+            &self.all_domains(),
+            &self.functions,
+            &self.literal_inverses,
+            &self.user_level,
+        )
+    }
+
+    pub fn predicates(&self) -> &[vir::Predicate<'vir>] {
+        &self.predicates
+    }
+
+    pub fn methods(&self) -> &[vir::Method<'vir>] {
+        &self.methods
+    }
+
+    pub fn adts(&self) -> &[vir::Adt<'vir>] {
+        &self.adts
+    }
+
+    pub fn functions(&self) -> &[vir::Function<'vir>] {
+        &self.functions
+    }
+
     pub fn mk_program(&self) -> vir::Program<'vir> {
         vir::with_vcx(|vcx| {
             vcx.mk_program(
