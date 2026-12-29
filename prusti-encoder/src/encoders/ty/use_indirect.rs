@@ -178,6 +178,11 @@ impl<'vir> TyUseIndirect<'vir> {
             .collect()
     }
 
+    /// The path of generic arguments to `p` (see `EnclosureGraph`).
+    pub fn path(&self, p: LifetimePosition) -> &[usize] {
+        self.graph.path(p)
+    }
+
     pub fn key(&self, p: LifetimePosition, snap: vir::ExprSnap<'vir>) -> vir::ExprSnap<'vir> {
         self.fold(snap, self.graph.ancestors(p))
     }

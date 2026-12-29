@@ -166,7 +166,7 @@ enum LhsKeys<'vir, 'a> {
 
 /// Not tied to a caller or callee context. `indirect_pres`, `indirect_posts`,
 /// `wand_posts`, and `package_wands` are identity-substituted and intended for
-/// use in the callee's own contract; `call_wands` is for caller use and
+/// use in the callee's own contract; `call_wand` is for caller use and
 /// re-substitutes via a [`WandCallContext`].
 #[derive(Clone)]
 pub struct WandEncOutput<'vir> {
@@ -300,29 +300,49 @@ impl<'vir> WandEncOutput<'vir> {
         }
     }
 
-    /// Whether a wand gives back a nested position keyed in place (see
+    /// Whether the wand gives back a nested position keyed in place (see
     /// `rhs_key_state`), which a package script applying it cannot key yet.
     pub(crate) fn gives_back_in_place<E: TaskEncoder>(
         &self,
         vcx: &'vir vir::VirCtxt<'vir>,
         deps: &mut TaskEncoderDependencies<'vir, E>,
+        wand: &WandData<'vir>,
     ) -> bool {
-        self.wands.iter().any(|wand| {
-            wand.rhs.iter().any(|g| {
-                let rhs = wand
-                    .rhs
-                    .iter()
-                    .map(|other| (*other).into())
-                    .collect::<Vec<_>>();
-                self.node(vcx, deps, (*g).into())
-                    .is_some_and(|(nodes, lifetime)| {
-                        nodes
-                            .positions_of(lifetime)
-                            .into_iter()
-                            .any(|p| !nodes.enclosing(p).is_empty())
-                    })
-                    && self.holds_enclosing(vcx, deps, (*g).into(), &rhs)
-            })
+        let rhs = wand
+            .rhs
+            .iter()
+            .map(|other| (*other).into())
+            .collect::<Vec<_>>();
+        wand.rhs.iter().any(|g| {
+            self.node(vcx, deps, (*g).into())
+                .is_some_and(|(nodes, lifetime)| {
+                    nodes
+                        .positions_of(lifetime)
+                        .into_iter()
+                        .any(|p| !nodes.enclosing(p).is_empty())
+                })
+                && self.holds_enclosing(vcx, deps, (*g).into(), &rhs)
+        })
+    }
+
+    /// Whether the node `g` covers a caller's node of the same local, whose
+    /// lifetime has the positions with the generic argument paths `paths` in
+    /// the caller's type: a position of `g` covers the caller's positions
+    /// under its path (see `call_adjustments`). A node without positions (e.g.
+    /// a shared reference, whose wand only carries pledges) covers all nodes
+    /// of its local.
+    pub(crate) fn covers<E: TaskEncoder>(
+        &self,
+        vcx: &'vir vir::VirCtxt<'vir>,
+        deps: &mut TaskEncoderDependencies<'vir, E>,
+        g: FunctionShapeNode<Generalized>,
+        paths: &[Vec<usize>],
+    ) -> bool {
+        self.node(vcx, deps, g).is_none_or(|(nodes, lifetime)| {
+            nodes
+                .positions_of(lifetime)
+                .into_iter()
+                .any(|p| paths.iter().any(|path| path.starts_with(nodes.path(p))))
         })
     }
 
@@ -454,30 +474,28 @@ impl<'vir> WandEncOutput<'vir> {
         Ok(stmts)
     }
 
-    /// The statements that give the wands of a call with generic arguments
-    /// `call_ctx` the predicates their left-hand sides require of the result,
-    /// where they differ from the caller's: as before a call, but for the
-    /// result, keyed as after the call, at the label `label_post`, where the
-    /// result had the snapshot `result`.
+    /// The statements that give the wand `wand` of a call with generic
+    /// arguments `call_ctx` the predicates its left-hand side requires, where
+    /// they differ from the caller's: as before a call, but for the result and
+    /// the arguments' post-states, keyed as after the call, at the label
+    /// `label_post`, where the result had the snapshot `result`.
+    #[allow(clippy::too_many_arguments)]
     pub fn before_apply<E: TaskEncoder>(
         &self,
         vcx: &'vir vir::VirCtxt<'vir>,
         deps: &mut TaskEncoderDependencies<'vir, E>,
+        wand: &WandData<'vir>,
         result: vir::ExprSnap<'vir>,
         arguments: &[vir::ExprSnap<'vir>],
         label_post: &'vir str,
         call_ctx: GArgs<'vir>,
     ) -> Result<Vec<vir::Stmt<'vir>>, EncodeFullError<'vir, E>> {
-        let results = self
-            .outputs()
-            .filter(|g| g.mir_local() == mir::RETURN_PLACE)
-            .map(|g| (g, result));
-        let post_states = self
-            .post_state_inputs()
-            .into_iter()
-            .map(|g| (g.into(), arguments[g.mir_local().as_usize() - 1]));
         let mut stmts = Vec::new();
-        for (g, snap) in results.chain(post_states).collect::<Vec<_>>() {
+        for &g in &wand.lhs {
+            let snap = match g.mir_local() {
+                mir::RETURN_PLACE => result,
+                arg => arguments[arg.as_usize() - 1],
+            };
             stmts.extend(self.call_adjustments(
                 vcx,
                 deps,
@@ -498,20 +516,21 @@ impl<'vir> WandEncOutput<'vir> {
             .collect()
     }
 
-    /// The statements that turn the predicates the wands of a call give back
-    /// into the caller's: those of the inputs blocked by the result, which
+    /// The statements that turn the predicates the wand `wand` of a call gives
+    /// back into the caller's: those of the inputs on its right side, which
     /// `after_call` leaves to the wands, keyed as before the call, at the
     /// label `label_pre`, where the arguments had the snapshots `arguments`.
     pub fn after_apply<E: TaskEncoder>(
         &self,
         vcx: &'vir vir::VirCtxt<'vir>,
         deps: &mut TaskEncoderDependencies<'vir, E>,
+        wand: &WandData<'vir>,
         arguments: &[vir::ExprSnap<'vir>],
         label_pre: &'vir str,
         call_ctx: GArgs<'vir>,
     ) -> Result<Vec<vir::Stmt<'vir>>, EncodeFullError<'vir, E>> {
         let mut stmts = Vec::new();
-        for g in self.blocked_inputs() {
+        for &g in &wand.rhs {
             let arg = arguments[g.mir_local().as_usize() - 1];
             stmts.extend(self.call_adjustments(
                 vcx,
@@ -744,14 +763,17 @@ impl<'vir> WandEncOutput<'vir> {
         })
     }
 
-    pub fn call_wands<E: TaskEncoder>(
+    /// The wand `wand` at a call, or `None` if it gives nothing back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_wand<E: TaskEncoder>(
         &self,
+        wand: &WandData<'vir>,
         arguments: &[vir::ExprSnap<'vir>],
         label_pre: &'vir str,
         label_post: &'vir str,
         call_ctx: GArgs<'vir>,
         visitor: &mut ImpureEncVisitor<'vir, '_, E>,
-    ) -> Result<Vec<vir::Wand<'vir>>, EncodeFullError<'vir, E>> {
+    ) -> Result<Option<vir::Wand<'vir>>, EncodeFullError<'vir, E>> {
         // The wands are in the callee's terms.
         let arguments = arguments
             .iter()
@@ -767,22 +789,15 @@ impl<'vir> WandEncOutput<'vir> {
                 .mk_local_labelled_old_expr(arguments[l], label_pre)
         });
         let args = PledgeExpr::pledge_args(result, args);
-        let mut wands = Vec::new();
-        for wand_data in self.viper_wands() {
-            let Some(wand) = self.mk_wand(
-                &wand_data,
-                args,
-                Some(label_pre),
-                LhsKeys::AtLabel(vir::OldLabel::Label(label_post)),
-                Some(call_ctx),
-                visitor.vcx,
-                visitor.deps,
-            ) else {
-                continue;
-            };
-            wands.push(wand);
-        }
-        Ok(wands)
+        Ok(self.mk_wand(
+            wand,
+            args,
+            Some(label_pre),
+            LhsKeys::AtLabel(vir::OldLabel::Label(label_post)),
+            Some(call_ctx),
+            visitor.vcx,
+            visitor.deps,
+        ))
     }
 
     /// `snap`, the caller's snapshot of the callee's local `local` at a call
@@ -983,6 +998,14 @@ pub struct WandData<'vir> {
 }
 
 impl<'vir> WandData<'vir> {
+    pub fn lhs(&self) -> &[WandLhsKey] {
+        &self.lhs
+    }
+
+    pub fn rhs(&self) -> &[WandRhsKey] {
+        &self.rhs
+    }
+
     pub fn new(lhs: Vec<WandLhsKey>, rhs: Vec<WandRhsKey>, pledges: EncodedPledges<'vir>) -> Self {
         debug_assert!(!lhs.is_empty());
         debug_assert!(!rhs.is_empty());
