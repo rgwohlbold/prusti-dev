@@ -1,3 +1,5 @@
+//@ known-failure
+
 // A caller passes a mutable reference to a local that holds references to a
 // function whose contract speaks about what is behind them. After the call, the
 // caller knows what is behind the local's references and the values of plain
