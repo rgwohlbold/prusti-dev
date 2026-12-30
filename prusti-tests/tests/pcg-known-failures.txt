@@ -107,6 +107,7 @@
 243_dead_lifetime_struct_join.rs
 244_loop_read_deref_mut_field.rs
 247_call_result_edges.rs
+249_edges_between_regions_in.rs
 251_closure_capture_borrow_flow.rs
 253_normalize.rs
 254_loop_iter_mut_deref_collapse.rs
