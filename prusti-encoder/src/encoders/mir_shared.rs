@@ -8,7 +8,7 @@ use crate::encoders::{
     ConstEnc, MirBuiltinBinOpEnc, MirBuiltinBinOpTask, MirBuiltinUnOpEnc, MirBuiltinUnOpTask,
     MirBuiltinUseCastEnc, MirBuiltinUseCastTask, PrustiBuiltin, PrustiBuiltinEnc,
     PrustiBuiltinTask,
-    builtin::seq_repeat_function,
+    builtin::{MirBuiltinUseCastOutput, seq_repeat_function},
     r#const::ConstEncTask,
     ty::{
         RustTyDecomposition,
@@ -55,13 +55,35 @@ pub(crate) fn unsupported_opaque<'vir, E: TaskEncoder + 'vir>(
     ])
 }
 
+/// If `ty` is the type of a closure that captures by mutable reference, reports
+/// it at `span`. The closure's indirect predicate has positions only for the
+/// lifetimes in its generic arguments, so what such a capture borrows would be
+/// lost. A captured value that contains a mutable reference is accepted.
+pub(crate) fn check_closure_captures<'vir, E: TaskEncoder + 'vir>(
+    ty: ty::Ty<'vir>,
+    span: Span,
+) -> EncodeResult<'vir, (), E> {
+    let ty::TyKind::Closure(_, args) = ty.kind() else {
+        return Ok(());
+    };
+    let mut captures = args.as_closure().upvar_tys().iter();
+    if captures.any(|capture| matches!(capture.kind(), ty::TyKind::Ref(.., ty::Mutability::Mut))) {
+        return Err(EncodeFullError::unsupported(
+            "closures that capture by mutable reference are not supported yet".to_string(),
+            vec![span],
+        ));
+    }
+    Ok(())
+}
+
 #[allow(type_alias_bounds)]
 type ExprResult<'vir, Enc: PureRvalueEnc<'vir>> =
     EncodeResult<'vir, ExprOutput<'vir, Enc>, Enc::Encoder>;
 
 #[allow(type_alias_bounds)]
 type CastSnap<'vir, Enc: PureRvalueEnc<'vir>> = (
-    Option<vir::StmtGen<'vir, Enc::ExprCurr, Enc::ExprNext>>,
+    MirBuiltinUseCastOutput<'vir>,
+    vir::ExprGenCSnap<'vir, Enc::ExprCurr, Enc::ExprNext>,
     ExprOutput<'vir, Enc>,
 );
 
@@ -185,8 +207,7 @@ pub(crate) trait PureRvalueEnc<'vir> {
             span,
         )?;
         let cast = cast_output.cast(encoded_operand).upcast_ty();
-        let cast_stmt = cast_output.unsize(encoded_operand);
-        Ok((cast_stmt, cast))
+        Ok((cast_output, encoded_operand, cast))
     }
 
     fn encode_binop_snap(

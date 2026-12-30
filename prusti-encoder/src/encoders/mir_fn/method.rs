@@ -8,8 +8,9 @@ use vir::MethodIdn;
 
 use crate::encoders::{
     FunctionCallEnc, Impure, ImpureEncVisitor, MirLocalDefEnc, MirLocalDefEncTask, MirSpecEnc,
-    WandEnc, WandEncTask,
+    PhaseState, WandEnc, WandEncTask,
     mir_fn::{CallTaskDescription, RustSignature, SpecBlocks, SpecBlocksEnc},
+    mir_shared::check_closure_captures,
     pure::spec::MirSpecEncMode,
     ty::generics::{
         GArgCaster, GArgs, GArgsCastEnc, GArgsTy, GArgsTyEnc, GParams, GenericParamsEnc,
@@ -293,7 +294,15 @@ impl TaskEncoder for MethodEnc {
                     span,
                 )?;
 
-                let pcg_creator = pcg::PcgCtxtCreator::new(vcx.tcx());
+                // TODO: the keys of the indirect predicates are snapshots of
+                // whole values, which also change when data without lifetimes
+                // changes. A lifetime projection is therefore re-keyed at
+                // every change of its place, so the PCG must label it then,
+                // not only when its loans may change. Keys that depend only on
+                // what holds the loans would make this setting unnecessary.
+                let mut pcg_settings = pcg::utils::PcgSettings::new();
+                pcg_settings.label_all_lifetime_projections = true;
+                let pcg_creator = pcg::PcgCtxtCreator::with_settings(vcx.tcx(), pcg_settings);
                 let pcg_ctxt = pcg_creator.new_nll_ctxt(&body_with_facts);
                 let fpcs_analysis = pcg::run_pcg(pcg_ctxt);
                 pcg_ctxt.update_debug_visualization_metadata();
@@ -330,11 +339,17 @@ impl TaskEncoder for MethodEnc {
                 );
 
                 deps.check_cycle()?;
+                // The types of the locals normalized as the PCG and the
+                // signatures have them.
+                let mut local_decls = body.local_decls.clone();
+                for decl in local_decls.iter_mut() {
+                    decl.ty = pcg::utils::normalize::normalize_opaque_types(vcx.tcx(), decl.ty);
+                }
                 let mut visitor = ImpureEncVisitor {
                     vcx,
                     deps,
                     def_id,
-                    local_decls: &body.local_decls,
+                    local_decls: vcx.alloc(local_decls),
                     fpcs_analysis,
                     local_defs,
                     spec_blocks,
@@ -356,12 +371,16 @@ impl TaskEncoder for MethodEnc {
 
                     current_stmts: None,
                     current_terminator: None,
+                    package_label: None,
+                    phase: PhaseState::default(),
                     encoded_blocks,
                 };
+                let ty = vcx.tcx().type_of(def_id).instantiate_identity();
+                let ty = ty.skip_normalization();
                 // if we encountered an error/cycle during encoding, we don't
                 // emit a method body; encoding errors additionally surface as
                 // early errors rather than silently degrading to a stub
-                match visitor.visit_body(body) {
+                match check_closure_captures(ty, span).and_then(|()| visitor.visit_body(body)) {
                     Ok(()) => {
                         start_stmts.extend(
                             visitor

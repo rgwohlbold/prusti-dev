@@ -3,7 +3,7 @@
 // drops the `&mut` loan at the closure aggregate (it only creates borrow-flow
 // edges for ADTs, tuples and arrays), and the closure type has no capture
 // regions, so the closure's contract cannot refer to the captured places.
-// Verification fails with an unbacktranslatable `call.precondition:insufficient.permission`.
+// Prusti reports them as unsupported.
 
 pub fn straight_line() {
     let mut c = 0;
