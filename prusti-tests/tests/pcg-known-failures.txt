@@ -36,6 +36,7 @@
 094_inline_asm.rs
 103_function_w_reborrow.rs
 105_loop.rs
+106_swap.rs
 107_swap2.rs
 112_oopsla_nested.rs
 114_loop_oopsla.rs
