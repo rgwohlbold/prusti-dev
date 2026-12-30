@@ -1,7 +1,13 @@
 use std::ops::Deref;
 
 use prusti_interface::environment::EnvQuery;
-use prusti_rustc_interface::{abi, hir::attrs::LangItem, index, middle::ty, span::symbol};
+use prusti_rustc_interface::{
+    abi,
+    hir::attrs::LangItem,
+    index,
+    middle::ty,
+    span::{def_id::DefId, symbol},
+};
 
 use super::{
     data::*,
@@ -68,6 +74,124 @@ impl<'tcx> RustTyDecomposition<'tcx> {
         Self::new(ty, args)
     }
 
+    /// Renames type and const params to `P0`/`C0`, `P1`/`C1`, ... (first-seen
+    /// order) in a minimal context and erases lifetimes/trait objects so
+    /// equivalent instantiations share a key.
+    pub fn canonical(self) -> Self {
+        self.canonical_with_params().0
+    }
+
+    /// Like [`Self::canonical`], also returning the original type and const
+    /// params that the canonical ones replace.
+    pub fn canonical_with_params(self) -> (Self, Vec<ty::GenericArg<'tcx>>) {
+        vir::with_vcx(|vcx| {
+            let tcx = vcx.tcx();
+            struct State<'tcx> {
+                params: Vec<ty::GenericArg<'tcx>>,
+                context: Vec<ty::GenericArg<'tcx>>,
+                clauses: Vec<ty::Clause<'tcx>>,
+            }
+            let state = std::cell::RefCell::new(State {
+                params: Vec::new(),
+                context: Vec::new(),
+                clauses: Vec::new(),
+            });
+            let mut folder = ty::BottomUpFolder {
+                tcx,
+                ty_op: |t: ty::Ty<'tcx>| {
+                    // Trait objects are all encoded alike, without positions.
+                    if let ty::TyKind::Dynamic(..) = t.kind() {
+                        return ty::Ty::new_dynamic(
+                            tcx,
+                            ty::List::empty(),
+                            tcx.lifetimes.re_erased,
+                        );
+                    }
+                    let ty::TyKind::Param(_) = t.kind() else {
+                        return t;
+                    };
+                    let mut state = state.borrow_mut();
+                    let arg = ty::GenericArg::from(t);
+                    if let Some(index) = state.params.iter().position(|&p| p == arg) {
+                        return state.context[index].expect_ty();
+                    }
+                    let index = state.params.len();
+                    let name = symbol::Symbol::intern(&format!("P{index}"));
+                    let new_ty = ty::Ty::new_param(tcx, index as u32, name);
+                    state.params.push(arg);
+                    state.context.push(new_ty.into());
+                    new_ty
+                },
+                lt_op: |_| tcx.lifetimes.re_erased,
+                ct_op: |c: ty::Const<'tcx>| {
+                    let ty::ConstKind::Param(p) = c.kind() else {
+                        return c;
+                    };
+                    let mut state = state.borrow_mut();
+                    let arg = ty::GenericArg::from(c);
+                    if let Some(index) = state.params.iter().position(|&q| q == arg) {
+                        return state.context[index].expect_const();
+                    }
+                    let index = state.params.len();
+                    let name = symbol::Symbol::intern(&format!("C{index}"));
+                    let new_const = ty::Const::new_param(
+                        tcx,
+                        ty::ParamConst {
+                            index: index as u32,
+                            name,
+                        },
+                    );
+                    let const_ty = self.args.context().expect_const(p.index as usize).1;
+                    let predicate = tcx.mk_predicate(ty::Binder::dummy(ty::PredicateKind::Clause(
+                        ty::ClauseKind::ConstArgHasType(new_const, const_ty),
+                    )));
+                    state.params.push(arg);
+                    state.context.push(new_const.into());
+                    state.clauses.push(predicate.expect_clause());
+                    new_const
+                },
+            };
+            let args = tcx.mk_args_from_iter(
+                self.args
+                    .args()
+                    .iter()
+                    .map(|arg| ty::TypeFoldable::fold_with(*arg, &mut folder)),
+            );
+            let state = state.into_inner();
+            let context = tcx.mk_args(&state.context);
+            let gparams = if state.clauses.is_empty() {
+                GParams::empty_env(context)
+            } else {
+                GParams::new(context, ty::ParamEnv::new(tcx.mk_clauses(&state.clauses)))
+            };
+            let canonical = Self::new(self.ty, GArgs::new(gparams, args));
+            (canonical, state.params)
+        })
+    }
+
+    /// The name of the type with its type and const arguments, e.g.
+    /// `Option<Ref_mutable<P0>>`; lifetimes are left out.
+    pub fn instantiated_name(self) -> String {
+        let args = self
+            .args
+            .args()
+            .iter()
+            .filter_map(|arg| match arg.kind() {
+                ty::GenericArgKind::Lifetime(_) => None,
+                ty::GenericArgKind::Type(t) => Some(match t.kind() {
+                    ty::TyKind::Param(_) | ty::TyKind::Alias(..) => t.to_string(),
+                    _ => Self::from_ty(t, self.args.context()).instantiated_name(),
+                }),
+                ty::GenericArgKind::Const(c) => Some(c.to_string()),
+            })
+            .collect::<Vec<_>>();
+        if args.is_empty() {
+            self.ty.name().to_string()
+        } else {
+            format!("{}<{}>", self.ty.name(), args.join(", "))
+        }
+    }
+
     pub fn param() -> RustTy<'tcx> {
         let gty = TyData::<RustTyDatas>::args_from_tys([TySpecifics::new_param_ty(0)]);
         let data = RustTyData {
@@ -76,6 +200,7 @@ impl<'tcx> RustTyDecomposition<'tcx> {
             special: RustTySpecial::None,
             sizedness: RustTySizedness::None,
             user_level: false,
+            adt: None,
         };
         let specifics = TySpecifics::Param(RustParamData::Generic);
         TyData::<RustTyDatas>::new(data, specifics).alloc()
@@ -276,6 +401,7 @@ pub struct RustTyData<'tcx> {
     /// rustc or the encoding adds, which the simplifier may fold away (see
     /// `add_user_adt`).
     pub user_level: bool,
+    pub adt: Option<DefId>,
 }
 
 /// Which of the sizedness traits (`Sized`, `MetaSized`, `PointeeSized`) the
@@ -440,6 +566,7 @@ impl<'tcx> TyData<'tcx, RustTyDatas> {
                 ty::TyKind::Array(..) | ty::TyKind::Slice(_) => true,
                 _ => false,
             },
+            adt: ty.ty_adt_def().map(|adt| adt.did()),
         };
         RustTyDecomposition::new(Self::new(data, specifics).alloc(), args)
     }
@@ -454,6 +581,7 @@ impl<'tcx> TyData<'tcx, RustTyDatas> {
             special: RustTySpecial::None,
             sizedness: RustTySizedness::from_ty(ty),
             user_level: false,
+            adt: None,
         };
         let specifics = TySpecifics::from_prim_ty(ty);
         RustTyDecomposition::new(Self::new(data, specifics).alloc(), args)
