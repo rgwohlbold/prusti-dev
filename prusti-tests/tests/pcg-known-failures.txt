@@ -115,5 +115,6 @@
 255_write_array_element.rs
 268_loop_borrow_of_dead_argument_field.rs
 271_raw_pointer_reborrow.rs
+274_return_local_after_call_on_its_reborrow.rs
 275_loop_projection_of_shared_borrowed_holder.rs
 276_loop_after_reborrow_on_one_branch.rs
