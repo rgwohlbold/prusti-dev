@@ -55,19 +55,19 @@ pub(crate) fn unsupported_opaque<'vir, E: TaskEncoder + 'vir>(
     ])
 }
 
-/// Reports a closure of type `closure_ty` that captures by mutable reference
-/// at `span`. Its indirect predicate has positions only for the lifetimes in
-/// the closure's generic arguments, so what such a capture borrows would be
+/// If `ty` is the type of a closure that captures by mutable reference, reports
+/// it at `span`. The closure's indirect predicate has positions only for the
+/// lifetimes in its generic arguments, so what such a capture borrows would be
 /// lost. A captured value that contains a mutable reference is accepted.
 pub(crate) fn check_closure_captures<'vir, E: TaskEncoder + 'vir>(
-    closure_ty: ty::Ty<'vir>,
+    ty: ty::Ty<'vir>,
     span: Span,
 ) -> EncodeResult<'vir, (), E> {
-    let ty::TyKind::Closure(_, args) = closure_ty.kind() else {
+    let ty::TyKind::Closure(_, args) = ty.kind() else {
         return Ok(());
     };
     let mut captures = args.as_closure().upvar_tys().iter();
-    if captures.any(|ty| matches!(ty.kind(), ty::TyKind::Ref(.., ty::Mutability::Mut))) {
+    if captures.any(|capture| matches!(capture.kind(), ty::TyKind::Ref(.., ty::Mutability::Mut))) {
         return Err(EncodeFullError::unsupported(
             "closures that capture by mutable reference are not supported yet".to_string(),
             vec![span],
