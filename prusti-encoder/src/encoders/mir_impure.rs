@@ -51,7 +51,9 @@ use crate::encoders::{
     builtin::{GhostOp, MirBuiltinUseCastOutput},
     impure::{WandOldOuter, assert_error_message},
     mir_fn::{CallTaskDescription, RustSignature, SpecBlockKind, SpecBlocks},
-    mir_shared::{EncodeResult, PureRvalueEnc, RustcIntrinsic, unsupported_opaque},
+    mir_shared::{
+        EncodeResult, PureRvalueEnc, RustcIntrinsic, check_closure_captures, unsupported_opaque,
+    },
     ty::{
         RustFieldAddress, RustTyDecomposition, RustTySpecial,
         generics::{
@@ -660,6 +662,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 | mir::AggregateKind::Closure(..)),
                 fields,
             ) => {
+                check_closure_captures(rvalue_ty, span)?;
                 // The indirect predicates of the fields are folded into those
                 // of the new value by the PCG's aggregate edges.
                 Ok(self
