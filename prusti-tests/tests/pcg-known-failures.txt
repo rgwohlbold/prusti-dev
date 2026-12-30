@@ -108,4 +108,7 @@
 251_closure_capture_borrow_flow.rs
 253_normalize.rs
 254_loop_iter_mut_deref_collapse.rs
+268_loop_borrow_of_dead_argument_field.rs
 271_raw_pointer_reborrow.rs
+275_loop_projection_of_shared_borrowed_holder.rs
+276_loop_after_reborrow_on_one_branch.rs
