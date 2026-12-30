@@ -1347,6 +1347,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// predicates, the values are read through them, as a contract reads
     /// them; otherwise they are taken from the place's value.
     ///
+    /// If an enclosing position's lifetime projection is expanded into parts
+    /// (see `view_parts_in`), its predicate on `place` is unfolded, so the key
+    /// is taken from the place's value instead.
+    ///
     /// A key read through the predicate of an enclosing position that an
     /// action of the current phase created is read where it is used instead:
     /// the predicate is not held at the start of the phase, and the value is
@@ -1374,10 +1378,34 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
             _ => FxHashSet::default(),
         };
+        let expanded = match read {
+            PlaceRead::Held(_) if positions.iter().any(|&p| !nodes.enclosing(p).is_empty()) => {
+                self.expanded_positions_in(place, &state.pcg)?
+            }
+            _ => FxHashSet::default(),
+        };
+        let reads_expanded = |p| {
+            nodes
+                .enclosing(p)
+                .iter()
+                .any(|q| expanded.contains(q) && !created.contains(q))
+        };
+        let view = match read {
+            PlaceRead::Held(snap) if positions.iter().any(|&p| reads_expanded(p)) => {
+                Some(self.view_value(place, snap, &state.pcg)?)
+            }
+            _ => None,
+        };
         Ok(positions
             .iter()
             .map(|&p| {
                 let key = match read {
+                    PlaceRead::Held(_)
+                        if let Some(value) = view
+                            && reads_expanded(p) =>
+                    {
+                        nodes.key_of_value(p, value)
+                    }
                     PlaceRead::Held(snap) => nodes.key(p, snap),
                     PlaceRead::Value(value) => nodes.key_of_value(p, value),
                 };
@@ -1768,6 +1796,27 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             })
     }
 
+    /// Unlabelled lifetime-projection expansions of `place` in `pcg`.
+    fn lp_expansions_in<'a>(
+        place: MaybeLabelledPlace<'vir>,
+        pcg: &'a Pcg<'_, 'vir>,
+    ) -> impl Iterator<Item = (NodeLp<'vir>, BorrowPcgExpansion<'vir>)> + use<'a, 'vir, 'enc, E>
+    {
+        pcg.borrow_pcg()
+            .graph()
+            .edges()
+            .filter_map(move |edge| match edge.kind() {
+                BorrowPcgEdgeKind::BorrowPcgExpansion(expansion)
+                    if let PcgNode::LifetimeProjection(base) = expansion.base()
+                        && base.label().is_none()
+                        && base.base() == place =>
+                {
+                    Some((base, expansion.clone()))
+                }
+                _ => None,
+            })
+    }
+
     /// The places into whose lifetime projections the PCG state `pcg`
     /// has expanded the unlabelled lifetime projection of `place`:
     /// a view that reading through `place` creates, and keeps after `place`
@@ -1779,20 +1828,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         pcg: &Pcg<'_, 'vir>,
     ) -> Vec<MaybeLabelledPlace<'vir>> {
         let label = pcg::pcg::MaybeHasLocation::location(&place);
-        pcg.borrow_pcg()
-            .graph()
-            .edges()
-            .filter_map(|edge| match edge.kind() {
-                BorrowPcgEdgeKind::BorrowPcgExpansion(expansion)
-                    if let PcgNode::LifetimeProjection(base) = expansion.base()
-                        && base.label().is_none()
-                        && base.base() == place =>
-                {
-                    Some(expansion.expansion())
-                }
-                _ => None,
-            })
-            .flatten()
+        Self::lp_expansions_in(place, pcg)
+            .flat_map(|(_, expansion)| expansion.expansion())
             .filter_map(|part| match part {
                 PcgNode::LifetimeProjection(part)
                     if pcg::pcg::MaybeHasLocation::location(&part.base()) == label =>
@@ -1802,6 +1839,23 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Positions of `place` whose unlabelled lifetime projections `pcg` has
+    /// expanded (see `view_parts_in`).
+    fn expanded_positions_in(
+        &mut self,
+        place: MaybeLabelledPlace<'vir>,
+        pcg: &Pcg<'_, 'vir>,
+    ) -> EncodeResult<'vir, FxHashSet<LifetimePosition>, E> {
+        let expanded: Vec<_> = Self::lp_expansions_in(place, pcg)
+            .map(|(base, _)| base)
+            .collect();
+        let mut positions = FxHashSet::default();
+        for node in expanded {
+            positions.extend(self.node_positions(node)?.2);
+        }
+        Ok(positions)
     }
 
     /// Whether `place` is a leaf of its local's owned expansion at the start
