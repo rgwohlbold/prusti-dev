@@ -91,6 +91,7 @@
 214_guide.rs
 220_alias.rs
 224.rs
+225_hrtb_closure.rs
 229_closure_body_annotations.rs
 231_loop_invariant_unpack.rs
 235_remote_loop_root.rs

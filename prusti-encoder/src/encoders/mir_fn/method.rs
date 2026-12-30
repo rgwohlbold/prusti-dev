@@ -10,6 +10,7 @@ use crate::encoders::{
     FunctionCallEnc, Impure, ImpureEncVisitor, MirLocalDefEnc, MirLocalDefEncTask, MirSpecEnc,
     PhaseState, WandEnc, WandEncTask,
     mir_fn::{CallTaskDescription, RustSignature, SpecBlocks, SpecBlocksEnc},
+    mir_shared::check_closure_captures,
     pure::spec::MirSpecEncMode,
     ty::generics::{
         GArgCaster, GArgs, GArgsCastEnc, GArgsTy, GArgsTyEnc, GParams, GenericParamsEnc,
@@ -374,10 +375,12 @@ impl TaskEncoder for MethodEnc {
                     phase: PhaseState::default(),
                     encoded_blocks,
                 };
+                let ty = vcx.tcx().type_of(def_id).instantiate_identity();
+                let ty = ty.skip_normalization();
                 // if we encountered an error/cycle during encoding, we don't
                 // emit a method body; encoding errors additionally surface as
                 // early errors rather than silently degrading to a stub
-                match visitor.visit_body(body) {
+                match check_closure_captures(ty, span).and_then(|()| visitor.visit_body(body)) {
                     Ok(()) => {
                         start_stmts.extend(
                             visitor

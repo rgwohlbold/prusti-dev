@@ -1,7 +1,7 @@
 //@ known-failure
-// Fails in Silicon: a closure has no lifetime positions for its captures,
-// and `call` cannot give back its by-value closure keyed by the value
-// before the call.
+// Closures that capture by mutable reference are not supported yet: a closure
+// has no lifetime positions for its captures. Also, `call` cannot give
+// back its by-value closure keyed by the value before the call.
 // A call without wands that takes a closure by value which mutably borrows
 // `eq`: the postcondition gives the borrow back.
 fn call<F: FnMut(&i32) -> bool>(mut c: F) -> bool {
