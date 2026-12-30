@@ -39,6 +39,7 @@
 106_swap.rs
 107_swap2.rs
 108_double_ref.rs
+109_iterated_borrow.rs
 112_oopsla_nested.rs
 114_loop_oopsla.rs
 116_jonas_loop.rs
