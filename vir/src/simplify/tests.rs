@@ -434,6 +434,15 @@ fn let_scopes() {
         },
         |actual| assert!(actual.contains("a.f0"), "{actual}"),
     );
+    // A non-trivial value does not move into a quantifier at all.
+    check_prefix("(let a ==", |c| {
+        let val = c.app("f", &[c.i("x")]);
+        c.let_(
+            "a",
+            val,
+            c.forall("q", &[], c.bin(CmpEq, c.i("a"), c.i("q"))),
+        )
+    });
     // Uses in triggers are substituted like those in the body.
     check_with(
         |c| {
