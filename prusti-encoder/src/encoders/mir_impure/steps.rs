@@ -8,7 +8,7 @@
 use pcg::{
     action::{BorrowPcgAction, PcgAction},
     borrow_pcg::{
-        FunctionData, GeneralizedLifetime,
+        FunctionData, FunctionShapeNode, GeneralizedLifetime,
         action::BorrowPcgActionKind,
         borrow_pcg_edge::BorrowPcgEdge,
         borrow_pcg_expansion::BorrowPcgExpansion,
@@ -21,7 +21,8 @@ use pcg::{
         },
         edge_data::{EdgeData, NodeReplacement},
         region_projection::{
-            ExtractRegionsCtxt, LifetimeProjection, LifetimeProjectionLabel, PlaceOrConst,
+            ExtractRegionsCtxt, Generalized, LifetimeProjection, LifetimeProjectionLabel,
+            PlaceOrConst,
         },
         state::BorrowsState,
     },
@@ -46,7 +47,7 @@ use super::{
     scheduler::{Effects, Held, Renames, Resource, renamed_nodes},
 };
 use crate::encoders::{
-    MirBuiltinUseCastEnc, MirBuiltinUseCastTask, WandEnc, WandEncTask,
+    MirBuiltinUseCastEnc, MirBuiltinUseCastTask, WandEnc, WandEncOutput, WandEncTask,
     builtin::MirBuiltinUseCastOutput,
     mir_shared::{EncodeResult, PureRvalueEnc, unsupported_opaque},
     ty::RustTyDecomposition,
@@ -98,10 +99,11 @@ pub(super) enum Step<'a, 'vir> {
         base: MaybeLabelledPlace<'vir>,
         fold_or_unfold: FoldOrUnfold,
     },
-    /// Applies the wands of the call in `block`.
-    ApplyWands {
+    /// Applies the wand with index `wand` among those of the call in `block`.
+    ApplyWand {
         block: mir::BasicBlock,
         function: FunctionData<'vir>,
+        wand: usize,
     },
     /// Packages or applies the wand of a loop.
     Loop {
@@ -564,20 +566,26 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     fold_or_unfold: FoldOrUnfold::for_action(edge_action),
                 });
             }
-            // Removing a call's edge applies all its wands (Viper has no
-            // hyperwands), so the applications of a call's edges are merged
-            // into one (see `merge_shared`). TODO: apply only the edge's wand.
+            // Removing a call's edge applies the wands that cover it. A wand
+            // can cover several edges (Viper has no hyperwands), whose
+            // applications are merged into one (see `merge_shared`). No wand
+            // covers an edge into an argument's post-state that the
+            // postcondition gives back.
             BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(FunctionCallOrLoop::FunctionCall(
                 call_edge,
             ))) => {
                 let call = call_edge.metadata();
                 let block = call.location().block;
                 if edge_action.is_remove() && !self.wandless_calls.contains(&block) {
-                    steps.push(Step::ApplyWands {
-                        block,
-                        // TODO: closures
-                        function: call.function_data().unwrap(),
-                    });
+                    // TODO: closures
+                    let function = call.function_data().unwrap();
+                    for wand in self.covering_wands(block, function, edge)? {
+                        steps.push(Step::ApplyWand {
+                            block,
+                            function,
+                            wand,
+                        });
+                    }
                 }
             }
             BorrowPcgEdgeKind::Abstraction(at @ AbstractionEdge::Loop(_)) => {
@@ -684,7 +692,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 fold_or_unfold,
                 ..
             } => expand_effects(expansion, *base, *fold_or_unfold),
-            Step::ApplyWands { block, .. } => self.apply_wands_effects(*block)?,
+            Step::ApplyWand {
+                block,
+                function,
+                wand,
+            } => self.apply_wand_effects(*block, *function, *wand)?,
             Step::Weaken {
                 place,
                 for_storage_dead,
@@ -797,9 +809,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         self.fold_footprint(footprint, edge, frame)?;
                     }
                 }
-                Step::ApplyWands { block, function } => {
-                    self.emit_apply_wands(*block, *function, footprint.as_deref_mut())?
-                }
+                Step::ApplyWand {
+                    block,
+                    function,
+                    wand,
+                } => self.emit_apply_wand(*block, *function, *wand, footprint.as_deref_mut())?,
                 Step::Loop {
                     edge,
                     add,
@@ -1114,15 +1128,94 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         ))
     }
 
-    /// Applying the wands of the call in `block` gives back the predicates of
-    /// the nodes that the call's edges in the PCG state at the start of the
-    /// phase block.
-    fn apply_wands_effects(
+    /// The indices of the wands of the call in `block` that cover its edge
+    /// `edge`: those with a node that the edge flows into on their left side.
+    fn covering_wands(
         &mut self,
         block: mir::BasicBlock,
+        function: FunctionData<'vir>,
+        edge: &BorrowPcgEdge<'vir>,
+    ) -> EncodeResult<'vir, Vec<usize>, E> {
+        let wands = self
+            .deps
+            .require_dep::<WandEnc>(WandEncTask { data: function })?;
+        let ctxt = self.pcg_ctxt();
+        let outputs = edge
+            .blocked_by_nodes(ctxt)
+            .filter_map(|node| match node {
+                PcgNode::LifetimeProjection(node) => Some(node),
+                PcgNode::Place(_) => None,
+            })
+            .collect::<Vec<_>>();
+        let mut covering = Vec::new();
+        for (i, wand) in wands.viper_wands().iter().enumerate() {
+            for &output in &outputs {
+                if self.covered_by(block, &wands, wand.lhs(), output)? {
+                    covering.push(i);
+                    break;
+                }
+            }
+        }
+        Ok(covering)
+    }
+
+    /// Whether one of the nodes `side` of a wand of the call in `block`
+    /// covers `node`, a node of the call's destination or arguments.
+    fn covered_by(
+        &mut self,
+        block: mir::BasicBlock,
+        wands: &WandEncOutput<'vir>,
+        side: &[FunctionShapeNode<Generalized>],
+        node: NodeLp<'vir>,
+    ) -> EncodeResult<'vir, bool, E> {
+        let mir::TerminatorKind::Call {
+            args, destination, ..
+        } = &self.body[block].terminator().kind
+        else {
+            unreachable!()
+        };
+        let side = side
+            .iter()
+            .copied()
+            .filter(|g| {
+                let place = match g.mir_local() {
+                    mir::RETURN_PLACE => Some(*destination),
+                    arg => args[arg.as_usize() - 1].node.place(),
+                };
+                place.is_some_and(|place| Place::from(place) == node.base().place())
+            })
+            .collect::<Vec<_>>();
+        if side.is_empty() {
+            return Ok(false);
+        }
+        let (_, nodes, positions) = self.node_positions(node)?;
+        let paths = positions
+            .into_iter()
+            .map(|p| nodes.path(p).to_vec())
+            .collect::<Vec<_>>();
+        Ok(side
+            .into_iter()
+            .any(|g| wands.covers(self.vcx, self.deps, g, &paths)))
+    }
+
+    /// Applying the wand with index `wand` of the call in `block` takes the
+    /// predicates of the nodes on its left side that block the call's edges in
+    /// the PCG state at the start of the phase, and gives back those of the
+    /// nodes on its right side that the edges block. The postcondition, not a
+    /// wand, gives back the other nodes that block the edges, such as the
+    /// post-state of an argument passed by value.
+    fn apply_wand_effects(
+        &mut self,
+        block: mir::BasicBlock,
+        function: FunctionData<'vir>,
+        wand: usize,
     ) -> EncodeResult<'vir, Effects<Resource<'vir>>, E> {
+        let wands = self
+            .deps
+            .require_dep::<WandEnc>(WandEncTask { data: function })?;
+        let wand_data = &wands.viper_wands()[wand];
         let mut effects = Effects {
-            consumes: vec![Resource::Wand(block)],
+            consumes: vec![Resource::Wand(block, wand)],
             ..Effects::default()
         };
         let Some((pcg, _)) = &self.phase.start else {
@@ -1130,6 +1223,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         };
         let ctxt = self.pcg_ctxt();
         let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
         for edge in pcg.borrow_pcg().graph().edges() {
             let BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(FunctionCallOrLoop::FunctionCall(
                 call_edge,
@@ -1148,26 +1242,48 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     inputs.push(node);
                 }
             }
+            for node in edge.blocked_by_nodes(ctxt) {
+                if let PcgNode::LifetimeProjection(node) = node
+                    && !outputs.contains(&node)
+                {
+                    outputs.push(node);
+                }
+            }
+        }
+        let rhs = wand_data
+            .rhs()
+            .iter()
+            .map(|&g| g.into())
+            .collect::<Vec<_>>();
+        for node in outputs {
+            if self.covered_by(block, &wands, wand_data.lhs(), node)? {
+                effects.consumes.extend(self.top_level(node)?);
+            }
         }
         for node in inputs {
-            effects.produces.extend(self.all_positions(node)?);
+            if self.covered_by(block, &wands, &rhs, node)? {
+                effects.produces.extend(self.all_positions(node)?);
+            }
         }
         Ok(effects)
     }
 
-    /// Applies the wands of the call in `block`.
-    fn emit_apply_wands(
+    /// Applies the wand with index `wand` among those of the call in `block`.
+    fn emit_apply_wand(
         &mut self,
         block: mir::BasicBlock,
         function: FunctionData<'vir>,
-        mut footprint: Option<&mut Footprint<'_, 'vir>>,
+        wand: usize,
+        footprint: Option<&mut Footprint<'_, 'vir>>,
     ) -> EncodeResult<'vir, (), E> {
         let wands = self
             .deps
             .require_dep::<WandEnc>(WandEncTask { data: function })?;
+        let wand_data = &wands.viper_wands()[wand];
         let terminator = self.body[block].terminator.as_ref().unwrap();
         // TODO: key what such wands give back in package scripts.
-        if self.package_label.is_some() && wands.gives_back_in_place(self.vcx, self.deps) {
+        if self.package_label.is_some() && wands.gives_back_in_place(self.vcx, self.deps, wand_data)
+        {
             return Err(EncodeFullError::unsupported(
                 "giving back an `&'a mut T<'a>` argument passed to this call is not supported yet"
                     .to_string(),
@@ -1199,13 +1315,15 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             .iter()
             .map(|&arg| vcx.mk_local_labelled_old_expr(arg, label_pre))
             .collect::<Vec<_>>();
-        let before =
-            wands.before_apply(vcx, self.deps, result, &arg_snaps, label_post, call_ctx)?;
-        let after = wands.after_apply(vcx, self.deps, &arg_snaps, label_pre, call_ctx)?;
-        let call_wands = wands.call_wands(&wand_args, label_pre, label_post, call_ctx, self)?;
+        let before = wands.before_apply(
+            vcx, self.deps, wand_data, result, &arg_snaps, label_post, call_ctx,
+        )?;
+        let after =
+            wands.after_apply(vcx, self.deps, wand_data, &arg_snaps, label_pre, call_ctx)?;
+        let wand = wands.call_wand(wand_data, &wand_args, label_pre, label_post, call_ctx, self)?;
         self.stmts(before);
-        for wand in call_wands {
-            if let Some(footprint) = footprint.as_deref_mut() {
+        if let Some(wand) = wand {
+            if let Some(footprint) = footprint {
                 footprint.parts.push(self.vcx.mk_wand_expr(wand));
             }
             self.stmt(self.vcx.mk_apply_stmt(wand));
