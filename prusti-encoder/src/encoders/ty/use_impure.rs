@@ -1,4 +1,7 @@
-use prusti_rustc_interface::abi;
+use prusti_rustc_interface::{
+    abi,
+    middle::ty::{self, TypeVisitableExt},
+};
 use task_encoder::{EncodeFullError, EncodeFullResult, TaskEncoder, TaskEncoderDependencies};
 use vir::{CastType, PredicateIdn};
 
@@ -17,7 +20,7 @@ use super::{
     data::*,
     generics::{
         GArgCaster, GArgsTy, IndirectCastIdn, IndirectCasters, IndirectCastersEnc,
-        lifetime_position::{LifetimePosition, LifetimePositionEnc},
+        lifetime_position::{GeneralizedLifetime, LifetimePosition, LifetimePositionEnc},
     },
     impure::{ImpureTyDatas, TyImpureEnc},
     rust_ty::RustTySpecial,
@@ -164,6 +167,11 @@ pub struct TyUseImpureStructData<'vir> {
     ref_to_pred: PredicateIdn<'vir, (vir::Ref, vir::ManyTyVal, vir::ManyCSnap)>,
     impure: <ImpureTyDatas as TyDatas<'vir>>::StructData,
     box_data: Option<TyUseImpureBoxData<'vir>>,
+    /// Whether any field's type contains an associated type that can hold
+    /// references (e.g. `I::Item` in `struct S<I: Iterator>(I::Item)`).
+    /// Indirect predicates only track lifetimes from generic arguments, so
+    /// borrows inside associated types are not represented.
+    pub has_associated_type_with_lifetimes: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -361,6 +369,38 @@ impl<'a, 'vir> TyUseImpureWalker<'a, 'vir> {
         }))
     }
 
+    /// Whether a field type `inner` (under definition parameters `params`)
+    /// contains an associated type with lifetime positions once instantiated.
+    fn has_associated_type_positions(
+        &mut self,
+        inner: LazyRustTy<'vir>,
+        params: GParams<'vir>,
+    ) -> EncResult<'vir, bool> {
+        let inner = inner.decompose(params);
+        // Skip fields without aliases before querying `LifetimePositionEnc`,
+        // which fails on types with cyclic lifetime enclosure.
+        if !inner.args.args().iter().any(|arg| arg.has_aliases()) {
+            return Ok(false);
+        }
+        let graph = self.deps.require_dep::<LifetimePositionEnc>(inner)?;
+        for p in graph.positions() {
+            let GeneralizedLifetime::RegionsIn(opaque) = graph.lifetime(p) else {
+                continue;
+            };
+            let opaque = opaque.args.args()[0].expect_ty();
+            if !matches!(opaque.kind(), ty::TyKind::Alias(..)) {
+                continue;
+            }
+            let instantiated =
+                RustTyDecomposition::from_ty(self.args.normalize(opaque), self.args.context());
+            let graph = self.deps.require_dep::<LifetimePositionEnc>(instantiated)?;
+            if !graph.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn encode_normalized(
         &mut self,
         inner: LazyRustTy<'vir>,
@@ -418,11 +458,19 @@ impl<'a, 'vir> TyUseImpureWalker<'a, 'vir> {
                 })
             })
             .collect::<EncResult<'vir, Vec<_>>>()?;
+        let mut has_associated_type_with_lifetimes = false;
+        for field in &data.fields {
+            if self.has_associated_type_positions(field.0.ty(), params)? {
+                has_associated_type_with_lifetimes = true;
+                break;
+            }
+        }
         let data = TyUseImpureStructData {
             args: self.args_t,
             ref_to_pred,
             impure: *data.1,
             box_data,
+            has_associated_type_with_lifetimes,
         };
         Ok(StructData::new(data, fields))
     }

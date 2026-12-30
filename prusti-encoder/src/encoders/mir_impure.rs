@@ -2332,9 +2332,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         let ty::Param(param) =
                             self.vcx.tcx().type_of(field_def.did).skip_binder().kind()
                         else {
-                            unreachable!(
-                                "a field with indirect predicates has a type parameter's type"
-                            )
+                            return Err(self.unsupported_associated_type_field(ty));
                         };
                         param.index as usize
                     }
@@ -3253,6 +3251,16 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         Ok((result, snap, ty, ty_out))
     }
 
+    fn unsupported_associated_type_field(&self, ty: ty::Ty<'vir>) -> EncodeFullError<'vir, E> {
+        EncodeFullError::unsupported(
+            format!(
+                "using the fields of `{ty}` is not supported yet, as the type of one of them \
+                 contains an associated type that can hold references"
+            ),
+            vec![self.current_span()],
+        )
+    }
+
     fn encode_place_element(
         &mut self,
         place: Place<'vir>,
@@ -3267,6 +3275,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     return Err(unsupported_opaque(place_ty.ty, self.current_span()));
                 }
                 let field_access = e_ty.expect_variant_opt(place_ty.variant_index);
+                // Behind a shared reference, the field is read from a snapshot
+                // and needs no indirect predicates.
+                if expr.snap.is_none() && field_access.data.has_associated_type_with_lifetimes {
+                    return Err(self.unsupported_associated_type_field(place_ty.ty));
+                }
                 // Only the last field of a struct/tuple can be unsized (a DST's
                 // tail); it then shares the containing value's pointer metadata.
                 let is_last_field = field_idx.index() + 1 == field_access.fields.len();
