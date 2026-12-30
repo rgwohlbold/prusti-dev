@@ -71,16 +71,22 @@ impl<'vir> TyUseIndirect<'vir> {
     }
 
     /// Predicates for `lifetime`'s positions on `snap`, outermost first;
-    /// `in_state` maps each key to its target state.
+    /// `in_state` maps each key (with `enclosed` flag) to its target state.
     pub fn of(
         &self,
         lifetime: PcgLifetime<'vir>,
         snap: vir::ExprSnap<'vir>,
-        mut in_state: impl FnMut(vir::ExprSnap<'vir>) -> vir::ExprSnap<'vir>,
+        mut in_state: impl FnMut(bool, vir::ExprSnap<'vir>) -> vir::ExprSnap<'vir>,
     ) -> Vec<vir::ExprBool<'vir>> {
         self.positions_of(lifetime)
             .into_iter()
-            .map(|p| self.acc(in_state(self.key(p, snap)), self.graph.selector(p)))
+            .map(|p| {
+                let enclosed = !self.enclosing(p).is_empty();
+                self.acc(
+                    in_state(enclosed, self.key(p, snap)),
+                    self.graph.selector(p),
+                )
+            })
             .collect()
     }
 
@@ -383,7 +389,7 @@ mod tests {
     fn node(src: &str, name: &str) -> Vec<String> {
         with_node(src, name, |nodes, lifetime, x| {
             nodes
-                .of(lifetime, x, |key| key)
+                .of(lifetime, x, |_, key| key)
                 .into_iter()
                 .map(|pred| format!("{:?}", simplified(pred)))
                 .collect()
