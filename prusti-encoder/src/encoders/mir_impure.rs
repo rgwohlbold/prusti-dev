@@ -539,7 +539,7 @@ macro_rules! comment {
 
 mod steps;
 
-use steps::{PlanningCtxt, Step};
+use steps::PlanningCtxt;
 
 /// Snapshots of the current statement's operands, captured between the
 /// `PreOperands` and `PostOperands` repacks by
@@ -1188,49 +1188,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
         }
         Ok(inv)
-    }
-
-    /// The folds of the predicates of the lifetime projections of `dest`,
-    /// just assigned, that no edge of `graph` involves: no part of the
-    /// assigned value brings them, e.g. for `None` or a value whose fields
-    /// have no lifetimes, so their predicates hold nothing that is not already
-    /// held. Their keys are read after the assignment (see `keys_state`).
-    fn unproduced_folds<'a>(
-        &mut self,
-        dest: Place<'vir>,
-        graph: &BorrowsGraph<'vir>,
-    ) -> EncodeResult<'vir, Vec<Step<'a, 'vir>>, E> {
-        let ctxt = self.pcg_ctxt();
-        let ty = dest.ty(ctxt).ty;
-        // Abstract predicates, e.g. of a type parameter, cannot be folded; a
-        // value of such a type comes with them.
-        if !TyUseIndirect::new(RustTyDecomposition::from_ty(ty, self.def_id), self.deps)?.has_body()
-        {
-            return Ok(Vec::new());
-        }
-        let involved = graph
-            .frozen_graph()
-            .nodes(ctxt)
-            .iter()
-            .filter_map(|node| match node {
-                PcgNode::LifetimeProjection(node) => local_node(*node),
-                PcgNode::Place(_) => None,
-            })
-            .collect::<Vec<_>>();
-        let lifetimes: IndexVec<_, GeneralizedLifetime<'vir>> = ctxt.extract_regions(ty);
-        Ok(lifetimes
-            .into_iter()
-            .filter_map(|lifetime| {
-                LifetimeProjection::new(MaybeLabelledPlace::Current(dest), lifetime, None, ctxt)
-            })
-            .filter(|node| !involved.contains(node))
-            .map(|node| Step::Node {
-                base: node,
-                children: Vec::new(),
-                fold_or_unfold: FoldOrUnfold::Fold,
-                coercion: None,
-            })
-            .collect())
     }
 
     /// The type of `node`'s place, the predicates of its type, and the
@@ -2915,13 +2872,12 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         )
     }
 
-    /// Encodes `actions` in `pcg` and the steps `before`: plans each action
-    /// into steps and emits all steps in the order of their effects.
+    /// Encodes `actions` in `pcg`: plans each action into steps and emits all
+    /// steps in the order of their effects.
     fn pcg_actions(
         &mut self,
         pcg: &Pcg<'_, 'vir>,
         actions: &PcgActions<'vir>,
-        before: Vec<Step<'_, 'vir>>,
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, (), E> {
         let actions = actions.iter().collect::<Vec<_>>();
@@ -2938,7 +2894,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         self.phase.created.clear();
         let mut cx = PlanningCtxt::default();
         let result = self
-            .plan_phase(&mut cx, &actions, before, edge_to_loop)
+            .plan_phase(&mut cx, &actions, edge_to_loop)
             .and_then(|(units, order)| self.emit_units(units, order, pcg.borrow_pcg(), None));
         self.phase.redirected.clear();
         self.phase.created.clear();
@@ -2960,25 +2916,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let cfpcs = &current_fpcs.statements[location.statement_index];
         let label = BodyLabel::phase_start(location, phase);
         self.phase.start = Some((Self::phase_start_state(cfpcs, phase).clone(), label));
-        // The predicates an assignment creates without an edge are folded
-        // after its effect.
-        let unproduced = if phase == EvalStmtPhase::PostMain
-            && let Some(statement) = self.body[location.block]
-                .statements
-                .get(location.statement_index)
-            && let mir::StatementKind::Assign(box (dest, _)) = &statement.kind
-        {
-            self.unproduced_folds(
-                Place::from(*dest),
-                cfpcs.states[EvalStmtPhase::PostMain].borrow_pcg().graph(),
-            )
-        } else {
-            Ok(Vec::new())
-        };
-        let result = unproduced.and_then(|unproduced| {
-            let pcg = &cfpcs.states[phase];
-            self.pcg_actions(pcg, &cfpcs.actions(phase), unproduced, false)
-        });
+        let pcg = &cfpcs.states[phase];
+        let result = self.pcg_actions(pcg, &cfpcs.actions(phase), false);
         self.phase.start = None;
         self.current_fpcs = Some(current_fpcs);
         // The effects are encoded right after the `PreOperands` and `PreMain`
@@ -3047,7 +2986,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         let label = BodyLabel::Snapshot(SnapshotLocation::After(self.current_block.unwrap()));
         self.phase.start = Some((post_main.clone(), label));
         let edge_to_loop = self.loop_head_of(succ.block()).is_some();
-        let result = self.pcg_actions(post_main, succ.actions(), Vec::new(), edge_to_loop);
+        let result = self.pcg_actions(post_main, succ.actions(), edge_to_loop);
         self.phase.start = None;
         result
     }

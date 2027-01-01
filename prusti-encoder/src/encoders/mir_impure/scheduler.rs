@@ -257,8 +257,7 @@ struct Available<'vir> {
     /// consumed by the removal of an edge that it covers, so its block suffices.
     calls: FxHashSet<mir::BasicBlock>,
     /// The place an assignment wrote right before the phase: its nodes get
-    /// their predicates by the phase's actions, or by the phase's folds of
-    /// the nodes that no edge involves (see `unproduced_folds`).
+    /// their predicates from the phase's actions.
     written: Option<Place<'vir>>,
 }
 
@@ -347,9 +346,8 @@ fn collapse_effects<'vir>(
 pub(super) struct Unit<'a, 'vir> {
     /// The step and its comments, under the guard of the action's plan.
     plan: Plan<'a, 'vir>,
-    /// The index of the action whose plan the step is of; `None` for a step
-    /// that the phase needs besides its actions (see `unproduced_folds`).
-    action: Option<usize>,
+    /// The index of the action whose plan the step is of.
+    action: usize,
     /// The nodes renamed before the step was planned (see
     /// `PlanningCtxt::renames`).
     renames: Renames<'vir>,
@@ -542,14 +540,11 @@ fn renamed_local<'vir>(
 impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     /// Plans each of `actions` once, in the PCG's order, splits the plans
     /// into their steps, merges the steps that the actions share (see
-    /// `merge_shared`), and orders the steps by their effects. `before` are
-    /// steps that the phase needs besides its actions, first in the order
-    /// unless their effects say otherwise.
+    /// `merge_shared`), and orders the steps by their effects.
     pub(super) fn plan_phase<'a>(
         &mut self,
         cx: &mut PlanningCtxt<'vir>,
         actions: &[&'a PcgAction<'vir>],
-        before: Vec<Step<'a, 'vir>>,
         edge_to_loop: bool,
     ) -> EncodeResult<'vir, (Vec<Unit<'a, 'vir>>, Vec<usize>), E> {
         let available = self.available_at_phase_start();
@@ -565,17 +560,11 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             }
         }
         let mut units = Vec::new();
-        self.push_units(
-            &mut units,
-            None,
-            Plan::unguarded(before),
-            &Renames::default(),
-        );
         for (i, (action, renames)) in actions.iter().zip(renames_before).enumerate() {
             cx.renames = renames;
             let plan = self.plan_action(cx, action, edge_to_loop)?;
             let renames = cx.renames.clone();
-            self.push_units(&mut units, Some(i), plan, &renames);
+            self.push_units(&mut units, i, plan, &renames);
         }
         cx.renames.clear();
         let units = merge_shared(units, &cx.currents);
@@ -605,10 +594,9 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         )
         .map_err(|error| {
             let ctxt = self.pcg_ctxt();
-            let describe = |i: usize| match units[i].action.map(|action| actions[action]) {
-                Some(PcgAction::Borrow(action)) => action.kind().to_short_string(ctxt),
-                Some(PcgAction::Owned(action)) => format!("{:?}", action.kind()),
-                None => "a fold of a node of the assigned place".to_string(),
+            let describe = |i: usize| match actions[units[i].action] {
+                PcgAction::Borrow(action) => action.kind().to_short_string(ctxt),
+                PcgAction::Owned(action) => format!("{:?}", action.kind()),
             };
             let message = match error {
                 ScheduleError::Cycle(waiting) => format!(
@@ -657,7 +645,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     self.plan_repack_lp(edge, FoldOrUnfold::Unfold)
                 }
             };
-            self.push_units(&mut units, Some(i), plan, &Renames::default());
+            self.push_units(&mut units, i, plan, &Renames::default());
         }
         Ok(merge_shared(units, &FxHashMap::default()))
     }
@@ -667,7 +655,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
     fn push_units<'a>(
         &self,
         units: &mut Vec<Unit<'a, 'vir>>,
-        action: Option<usize>,
+        action: usize,
         plan: Plan<'a, 'vir>,
         renames: &Renames<'vir>,
     ) {
@@ -719,11 +707,10 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         mut footprint: Option<&mut Footprint<'_, 'vir>>,
     ) -> EncodeResult<'vir, (), E> {
         let mut units = units.into_iter().map(Some).collect::<Vec<_>>();
-        let mut group: Option<(Option<usize>, Plan<'_, 'vir>)> = None;
+        let mut group: Option<(usize, Plan<'_, 'vir>)> = None;
         for i in order {
             let unit = units[i].take().unwrap();
             if let Some((action, plan)) = &mut group
-                && action.is_some()
                 && *action == unit.action
             {
                 plan.steps.extend(unit.plan.steps);
