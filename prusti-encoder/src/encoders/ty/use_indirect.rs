@@ -211,11 +211,6 @@ impl<'vir> TyUseIndirect<'vir> {
         snap
     }
 
-    /// Whether the predicates have a body (see `IndirectPredRef::has_body`).
-    pub fn has_body(&self) -> bool {
-        self.ind.has_body
-    }
-
     /// Shallow snapshot (`value` with every reference collapsed).
     pub fn shallow(&self, value: vir::ExprSnap<'vir>) -> vir::ExprSnap<'vir> {
         if self.graph.is_empty() {

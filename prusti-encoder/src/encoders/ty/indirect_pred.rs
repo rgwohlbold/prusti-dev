@@ -60,8 +60,6 @@ pub struct IndirectPredRef<'vir> {
     /// For arrays, per-element predicate `p_X_elem_ind(i, v, T.., sel)`; `i`
     /// keeps equal elements distinct.
     pub element: Option<ElementPredIdn<'vir>>,
-    /// False for abstract predicates (type params, slices, or unimplemented types).
-    pub has_body: bool,
     /// For type params, `copy_ind_X`: duplicates the predicate when `Copy`
     /// (no mutable references, hence no permissions).
     pub copy: Option<IndirectCastIdn<'vir>>,
@@ -618,7 +616,6 @@ impl TaskEncoder for IndirectPredEnc {
                     graft,
                     shallow,
                     element,
-                    has_body,
                     copy,
                 },
             )?;

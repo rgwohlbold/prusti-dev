@@ -19,6 +19,7 @@
 044_rand_weighted_index.rs
 045_closure.rs
 047_demo_choose.rs
+061_hashset_union.rs
 067_proc_macro2_trailing_backslash.rs
 068_miniz_push_dict_out.rs
 069_http_header_map.rs
@@ -114,3 +115,4 @@
 274_return_local_after_call_on_its_reborrow.rs
 275_loop_projection_of_shared_borrowed_holder.rs
 276_loop_after_reborrow_on_one_branch.rs
+282_expand_places_at_joins.rs
