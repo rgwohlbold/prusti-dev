@@ -1032,6 +1032,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         // referent: the referent's predicates are `node`'s.
                         sources.push(ReturnedBy::Referent(source));
                     } else {
+                        let source = cx.stored_borrower(source, target).unwrap_or(source);
                         sources.push(ReturnedBy::Borrower(source));
                     }
                 }
@@ -2623,30 +2624,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         self.phase.redirected.iter().any(|kind| {
             matches!(kind, BorrowPcgEdgeKind::Borrow(borrow) if borrow.blocking_place() == place)
         })
-    }
-
-    /// The aggregate edge into `holder` in the PCG state at the start of the
-    /// phase, also under a name that the phase renames to `holder` (see
-    /// `borrower_name`), e.g. the future node of a lent place, which an
-    /// aggregate edge leads into while the place is lent.
-    fn holder_aggregate(
-        &self,
-        cx: &PlanningCtxt<'vir>,
-        holder: NodeLp<'vir>,
-    ) -> Option<AggregateEdge<'vir>> {
-        let (pcg, _) = self.phase.start.as_ref()?;
-        pcg.borrow_pcg()
-            .graph()
-            .edges()
-            .find_map(|edge| match edge.kind() {
-                BorrowPcgEdgeKind::Aggregate(aggregate)
-                    if aggregate.target() == holder
-                        || cx.borrower_name(aggregate.target()) == holder =>
-                {
-                    Some(aggregate.clone())
-                }
-                _ => None,
-            })
     }
 
     /// Whether `node` is folded and unfolded by its own predicates: a node of
