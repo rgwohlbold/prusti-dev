@@ -5,10 +5,14 @@ use prusti_utils::config;
 /// message `msg` might not hold, or `None` if the condition is assumed rather
 /// than checked.
 pub(crate) fn assert_error_message(msg: &mir::AssertMessage<'_>) -> Option<&'static str> {
-    if !config::check_panics() {
-        return None;
-    }
     match *msg {
+        mir::AssertMessage::BoundsCheck { .. }
+        | mir::AssertMessage::DivisionByZero(..)
+        | mir::AssertMessage::RemainderByZero(..)
+            if !config::check_panics() =>
+        {
+            None
+        }
         mir::AssertMessage::BoundsCheck { .. } => {
             Some("the array or slice index may be out of bounds")
         }
