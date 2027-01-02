@@ -3,13 +3,14 @@ use rustc_hash::FxHashMap;
 use pcg::{
     borrow_pcg::{
         GeneralizedLifetime,
-        edge::kind::BorrowPcgEdgeKind,
+        edge::{abstraction::FunctionCallOrLoop, kind::BorrowPcgEdgeKind},
         graph::BorrowsGraph,
         region_projection::{
             ExtractRegionsCtxt, LifetimeProjection, PcgLifetimeProjectionBase,
             PcgLifetimeProjectionBaseLike,
         },
     },
+    coupling::PcgCoupledEdgeKind,
     r#loop::PlaceUsages,
     pcg::{CapabilityKind, EvalStmtPhase, PcgNode},
     results::PcgBasicBlock,
@@ -197,7 +198,17 @@ impl<'vir: 'a, 'a, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
 
         for edge in state.borrow_pcg().graph().coupled_edges() {
             let mut let_bind = WandOldOuter::LetBind(Vec::new());
-            let (wand, _) = self.coupled_wand(edge.value(), &mut let_bind)?;
+            let (wand, given_back) = self.coupled_wand(edge.value(), &mut let_bind)?;
+            // A call's contract provides a wand only if it gives back a resource
+            // (see `WandEncOutput::select_wands`), which borrows from a shared
+            // reference do not. A loop packages all of its wands.
+            if matches!(
+                edge.value(),
+                PcgCoupledEdgeKind(FunctionCallOrLoop::FunctionCall(_))
+            ) && given_back.iter().all(|(_, resources)| resources.is_empty())
+            {
+                continue;
+            }
             let mut wand = self.vcx.mk_wand_expr(wand);
             let WandOldOuter::LetBind(let_bind) = let_bind else {
                 unreachable!()
