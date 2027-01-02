@@ -27,8 +27,6 @@ impl Viper {
 
     #[tracing::instrument(level = "debug")]
     pub fn new_with_args(viper_home: &str, java_args: Vec<String>) -> Self {
-        let heap_size = env::var("JAVA_HEAP_SIZE").unwrap_or_else(|_| "1024".to_string());
-
         debug!("Using Viper home: '{}'", &viper_home);
         assert!(
             Path::new(&viper_home).is_dir(),
@@ -43,14 +41,12 @@ impl Viper {
         debug!("Java classpath: {}", jar_paths.join(":"));
 
         let classpath_separator = if cfg!(windows) { ";" } else { ":" };
-        let init_args = InitArgsBuilder::new()
+        let mut init_args = InitArgsBuilder::new()
             .version(JNIVersion::V8)
             .option(&format!(
                 "-Djava.class.path={}",
                 jar_paths.join(classpath_separator)
             ))
-            // maximum heap size
-            .option(&format!("-Xmx{heap_size}m"))
             // stack size
             .option("-Xss512m");
         //.option("-Xdebug")
@@ -60,6 +56,11 @@ impl Viper {
         //.option("-Djava.security.debug=all")
         //.option("-verbose:jni")
         //.option("-XX:+TraceJNICalls")
+        // Maximum heap size in MB. By default, Java uses up to a quarter of the
+        // machine's memory.
+        if let Ok(heap_size) = env::var("JAVA_HEAP_SIZE") {
+            init_args = init_args.option(&format!("-Xmx{heap_size}m"));
+        }
         let jvm_args = java_args
             .into_iter()
             .fold(init_args, |curr_args, opt| curr_args.option(&opt))
