@@ -119,6 +119,12 @@ pub fn terminates(_attr: TokenStream, _tokens: TokenStream) -> TokenStream {
 }
 
 #[cfg(not(feature = "prusti"))]
+#[proc_macro_attribute]
+pub fn panics(_attr: TokenStream, tokens: TokenStream) -> TokenStream {
+    tokens
+}
+
+#[cfg(not(feature = "prusti"))]
 #[proc_macro]
 pub fn body_variant(_tokens: TokenStream) -> TokenStream {
     TokenStream::new()
@@ -259,6 +265,12 @@ pub fn print_counterexample(attr: TokenStream, tokens: TokenStream) -> TokenStre
 #[proc_macro_attribute]
 pub fn terminates(attr: TokenStream, tokens: TokenStream) -> TokenStream {
     rewrite_prusti_attributes(SpecAttributeKind::Terminates, attr.into(), tokens.into()).into()
+}
+
+#[cfg(feature = "prusti")]
+#[proc_macro_attribute]
+pub fn panics(attr: TokenStream, tokens: TokenStream) -> TokenStream {
+    rewrite_prusti_attributes(SpecAttributeKind::Panics, attr.into(), tokens.into()).into()
 }
 
 #[cfg(feature = "prusti")]

@@ -36,3 +36,24 @@ pub fn main() {
 Since Prusti is conservative, if it reports no verification errors then the program is provably correct *with regard to the checked properties.*
 The last part is important because checks such as [overflow checks](overflow.md) may be disabled. 
 Furthermore, Prusti may verify a program although some (or even all) of its executions do not terminate because it verifies partial correctness properties.
+
+## Functions that panic
+
+A function whose only purpose is to panic can be marked with `#[panics]`. Prusti then reports an error wherever a call of the function might be reached, as it does for `panic!()`:
+
+```rust,noplaypen,ignore
+use prusti_contracts::*;
+
+#[panics]
+fn fail() -> ! {
+    panic!("something went wrong")
+}
+
+fn test(x: u32) {
+    if x > 10 {
+        fail(); // error: this call might be reached
+    }
+}
+```
+
+Only functions that return `!` can be marked with `#[panics]`. The annotation acts like the precondition `#[requires(false)]`, except when the check for panics is disabled with the flag `check_panics=false`: then, calls of the function are allowed. Other preconditions of the function are checked in either case.

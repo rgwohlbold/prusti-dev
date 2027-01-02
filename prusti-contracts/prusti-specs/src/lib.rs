@@ -27,7 +27,7 @@ use std::convert::TryInto;
 use syn::{spanned::Spanned, visit::Visit};
 
 use crate::{
-    common::{inherent_impl, merge_generics, RewritableReceiver, SelfTypeRewriter},
+    common::{inherent_impl, merge_generics, HasSignature, RewritableReceiver, SelfTypeRewriter},
     predicate::{is_predicate_macro, ParsedPredicate},
     specifications::preparser::{parse_prusti, parse_type_cond_spec, NestedSpec},
 };
@@ -97,7 +97,8 @@ fn extract_prusti_attributes(
         | SpecAttributeKind::Terminates
         | SpecAttributeKind::Pure
         | SpecAttributeKind::Trusted
-        | SpecAttributeKind::Verified => true,
+        | SpecAttributeKind::Verified
+        | SpecAttributeKind::Panics => true,
         SpecAttributeKind::Invariant
         | SpecAttributeKind::Model
         | SpecAttributeKind::PrintCounterexample => false,
@@ -121,7 +122,8 @@ fn extract_prusti_attributes_for_types(
         | SpecAttributeKind::RefineSpec
         | SpecAttributeKind::Pure
         | SpecAttributeKind::Verified
-        | SpecAttributeKind::Terminates => false,
+        | SpecAttributeKind::Terminates
+        | SpecAttributeKind::Panics => false,
     })
 }
 
@@ -234,6 +236,7 @@ fn generate_spec_and_assertions(
                 generate_marker_attribute("verified", attr_tokens, attr_span)
             }
             SpecAttributeKind::Terminates => generate_for_terminates(attr_tokens, attr_span, item),
+            SpecAttributeKind::Panics => generate_for_panics(attr_tokens, attr_span, item),
             SpecAttributeKind::Trusted => {
                 generate_marker_attribute("trusted", attr_tokens, attr_span)
             }
@@ -258,6 +261,42 @@ fn generate_for_requires(
 ) -> GeneratedResult {
     generate_spec_item("pre_spec_id_ref", span, |rewriter, spec_id| {
         rewriter.process_assertion(rewriter::SpecItemType::Precondition, spec_id, attr, item)
+    })
+}
+
+/// Generate spec items and attributes to typecheck and later retrieve "panics" annotations.
+///
+/// The annotation is the precondition `false`, whose spec item is marked `#[prusti::panics]` so
+/// that the encoder can leave it out when panics are not checked. The path of a call then only
+/// ends because the function returns `!`, so no other return type is allowed.
+fn generate_for_panics(
+    attr: TokenStream,
+    span: Span,
+    item: &untyped::AnyFnItem,
+) -> GeneratedResult {
+    reject_parameters("panics", &attr)?;
+    let never_returns = matches!(
+        &item.sig().output,
+        syn::ReturnType::Type(_, ty) if matches!(**ty, syn::Type::Never(_))
+    );
+    if !never_returns {
+        return Err(syn::Error::new(
+            span,
+            "the `#[panics]` attribute can only be applied to functions that return `!`",
+        ));
+    }
+    let precondition = quote_spanned! {span=> false };
+    generate_spec_item("pre_spec_id_ref", span, |rewriter, spec_id| {
+        let spec_item = rewriter.process_assertion(
+            rewriter::SpecItemType::Precondition,
+            spec_id,
+            precondition,
+            item,
+        )?;
+        Ok(parse_quote_spanned! {span=>
+            #[prusti::panics]
+            #spec_item
+        })
     })
 }
 
@@ -985,6 +1024,7 @@ fn applicable_items(kind: SpecAttributeKind) -> String {
         SpecAttributeKind::Pure => ("pure", "functions"),
         SpecAttributeKind::Verified => ("verified", "functions"),
         SpecAttributeKind::Terminates => ("terminates", "functions"),
+        SpecAttributeKind::Panics => ("panics", "functions"),
         SpecAttributeKind::Trusted => ("trusted", "functions, structs, enums and unions"),
         SpecAttributeKind::Invariant => ("invariant", "structs, enums and unions"),
         SpecAttributeKind::Model => ("model", "structs"),
@@ -1073,7 +1113,8 @@ pub fn rewrite_prusti_attributes_for_types(
             | SpecAttributeKind::RefineSpec
             | SpecAttributeKind::Pure
             | SpecAttributeKind::Verified
-            | SpecAttributeKind::Terminates => unreachable!("not a type attribute: {kind:?}"),
+            | SpecAttributeKind::Terminates
+            | SpecAttributeKind::Panics => unreachable!("not a type attribute: {kind:?}"),
         };
         if !applies {
             return not_applicable(*kind, *span).to_compile_error();
@@ -1174,6 +1215,7 @@ fn generate_spec_and_assertions_for_types(
             SpecAttributeKind::Invariant => generate_for_invariant(attr_tokens, attr_span, item),
             SpecAttributeKind::RefineSpec => unreachable!(),
             SpecAttributeKind::Terminates => unreachable!(),
+            SpecAttributeKind::Panics => unreachable!(),
             SpecAttributeKind::Trusted => generate_for_trusted_for_types(item),
             SpecAttributeKind::Model => generate_for_model(item),
             SpecAttributeKind::PrintCounterexample => {

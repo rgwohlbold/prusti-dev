@@ -36,6 +36,14 @@ fn invariant_on_function() -> bool { //~ERROR: the `#[invariant]` attribute can 
     true
 }
 
+#[panics] //~ERROR: the `#[panics]` attribute can only be applied to functions that return `!`
+fn panics_on_returning_function() {}
+
+#[panics(x)] //~ERROR: the `#[panics]` attribute does not take parameters
+fn panics_with_parameter() -> ! {
+    panic!()
+}
+
 #[trusted(x)] //~ERROR: the `#[trusted]` attribute does not take parameters
 #[invariant(true)]
 struct TrustedWithParameter;

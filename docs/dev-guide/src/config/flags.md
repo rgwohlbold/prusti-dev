@@ -125,7 +125,9 @@ When enabled, binary operations and numeric casts will be checked for overflows.
 
 ## `CHECK_PANICS`
 
-When enabled, Prusti will check for an absence of `panic!`s. When disabled, it assumes that calls that never return (such as `panic!`, `unimplemented!` or a failing `assert!`, but also `std::process::exit`) are unreachable, and that runtime checks such as index bounds pass.
+When enabled, Prusti will check for an absence of `panic!`s. When disabled, a call of a function marked `#[panics]` (such as the ones that `panic!`, `unimplemented!` or a failing `assert!` call) is allowed and ends the path, and the runtime checks for index bounds and for division by zero are assumed to pass. All other preconditions are still checked, and overflow checks only depend on [`CHECK_OVERFLOWS`](#check_overflows).
+
+> **Note:** When disabled, specifications are also assumed not to call a pure function with arguments for which it panics: everything verifies after an assertion that contains such a call, even though the function is never executed.
 
 ## `CHECK_TIMEOUT`
 

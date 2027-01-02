@@ -5,4 +5,8 @@ fn f(x: u32) {
     unimplemented!()
 }
 
+fn runtime_checks(a: &[u32], i: usize, x: u32) -> u32 {
+    a[i] / x + a[i] % x
+}
+
 fn main() {}

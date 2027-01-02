@@ -1,10 +1,14 @@
 use std::cell::RefCell;
 
-use prusti_interface::specs::{
-    specifications::SpecQuery,
-    typed::{self, DefSpecificationMap, Pledge, ProcedureSpecification, SpecificationItem},
+use prusti_interface::{
+    specs::{
+        specifications::SpecQuery,
+        typed::{self, DefSpecificationMap, Pledge, ProcedureSpecification, SpecificationItem},
+    },
+    utils::get_prusti_attr_of,
 };
 use prusti_rustc_interface::{middle::ty, span::def_id::DefId};
+use prusti_utils::config;
 use task_encoder::{EncodeFullResult, TaskEncoder, TaskEncoderDependencies};
 
 use crate::encoders::ty::generics::GArgs;
@@ -151,6 +155,12 @@ pub fn is_type_trusted(ty: ty::Ty) -> bool {
     }
 }
 
+/// Whether the precondition `pre` is the `false` that a `#[panics]` annotation
+/// stands for.
+fn is_panics_spec(tcx: ty::TyCtxt<'_>, pre: DefId) -> bool {
+    get_prusti_attr_of(tcx, pre, "panics").is_some()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SpecEncTask {
     pub def_id: DefId, // ID of the function
@@ -191,7 +201,16 @@ impl TaskEncoder for SpecEnc {
                 ),
                 |specs| {
                     // TODO: handle specs other than `empty_or_inherent`
-                    let pres = specs.pres.map(|items| vcx.alloc_slice(items));
+                    let pres = specs.pres.map(|items| {
+                        let checked = items
+                            .iter()
+                            .copied()
+                            .filter(|pre| {
+                                config::check_panics() || !is_panics_spec(vcx.tcx(), *pre)
+                            })
+                            .collect::<Vec<_>>();
+                        vcx.alloc_slice(&checked)
+                    });
                     let posts = specs.posts.map(|items| vcx.alloc_slice(items));
                     let pledges = specs.pledges.map(|items| vcx.alloc_slice(items));
                     (pres, posts, pledges)

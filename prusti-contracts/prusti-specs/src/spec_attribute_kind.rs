@@ -17,6 +17,7 @@ pub enum SpecAttributeKind {
     Terminates = 9,
     PrintCounterexample = 10,
     Verified = 11,
+    Panics = 12,
 }
 
 impl TryFrom<String> for SpecAttributeKind {
@@ -36,6 +37,7 @@ impl TryFrom<String> for SpecAttributeKind {
             "model" => Ok(SpecAttributeKind::Model),
             "print_counterexample" => Ok(SpecAttributeKind::PrintCounterexample),
             "verified" => Ok(SpecAttributeKind::Verified),
+            "panics" => Ok(SpecAttributeKind::Panics),
             _ => Err(name),
         }
     }

@@ -103,6 +103,9 @@ pub use prusti_contracts_proc_macros::print_counterexample;
 /// A macro to annotate termination of a function
 pub use prusti_contracts_proc_macros::terminates;
 
+/// A macro for marking a function returning `!` as one whose call is a panic.
+pub use prusti_contracts_proc_macros::panics;
+
 /// A macro to annotate body variant of a loop to prove termination
 pub use prusti_contracts_proc_macros::body_variant;
 
