@@ -290,6 +290,16 @@ impl<'vir> Program<'vir> {
         });
     }
 
+    /// Hoists the types in the bodies of all methods added so far into local
+    /// variables (see [`vir::hoist_types`]).
+    pub fn hoist_types(&mut self) {
+        for method in &mut self.methods {
+            if let Some(hoisted) = vir::hoist_types(method) {
+                *method = hoisted;
+            }
+        }
+    }
+
     /// Folds the items added so far with `f`, in the order of
     /// [`Self::mk_program`].
     fn fold(&mut self, f: &mut impl vir::Folder<'vir, (), !>) {
