@@ -195,6 +195,13 @@ pub(crate) fn run() -> TestsResult {
     pcg.comment_defaults.base().require_annotations = Spanned::dummy(false).into();
     pcg.comment_start = "\0";
     configs.push(pcg);
+    for path in &*PCG_KNOWN_FAILURES {
+        assert!(
+            path.is_file(),
+            "`pcg-known-failures.txt` lists `{}`, which does not exist",
+            path.display()
+        );
+    }
     for config in &mut configs {
         config.with_args(&args);
         // Only `ui` tests have expected output files; `--bless` would write empty ones next to
