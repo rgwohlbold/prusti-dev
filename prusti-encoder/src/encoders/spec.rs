@@ -155,8 +155,7 @@ pub fn is_type_trusted(ty: ty::Ty) -> bool {
     }
 }
 
-/// Whether the precondition `pre` is the `false` that a `#[panics]` annotation
-/// stands for.
+/// Whether the precondition `pre` comes from a `#[panics]` annotation.
 fn is_panics_spec(tcx: ty::TyCtxt<'_>, pre: DefId) -> bool {
     get_prusti_attr_of(tcx, pre, "panics").is_some()
 }
