@@ -12,5 +12,4 @@ The tests are organized into several categories under the `tests/` folder:
 * `verify` runs the verifier with overflow checks disabled.
 * `verify_overflow` runs the verifier with overflow checks enabled.
 * `verify_partial` runs the verifier with overflow checks enabled, while testing the verifier with test cases that only partially verify due to known open issues. These tests are always linked to a Github issue. The purpose of these tests is two-fold: (1) these tests help prevent potential further regressions, because the tests also test code paths not covered by other tests; and (2) a failing test without any errors notifies the developer when a proper fix is in place. In this case, these test can be moved to the `verify/pass/` or `verify_overflow/pass` folders.
-
-In addition, `pcg/test-files` at the root of the repository contains the PCG's test programs, which are run like `verify` tests. The ones that do not verify yet are listed in `tests/pcg-known-failures.txt`.
+* `pcg/test-files` (at the root of the repository) runs the PCG's test programs like `verify` tests. The ones that do not verify yet are listed in `tests/pcg-known-failures.txt`.
