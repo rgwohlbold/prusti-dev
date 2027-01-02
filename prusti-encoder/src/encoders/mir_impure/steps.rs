@@ -137,8 +137,9 @@ pub(super) struct PlanningCtxt<'vir> {
     /// The future nodes the phase makes current, with their current names.
     pub(super) currents: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
     /// The `FromBorrow` edges that the PCG made start at the reference stored
-    /// in the borrower: the borrower, the future node and the reference's node.
-    pub(super) stored_borrowers: Vec<(NodeLp<'vir>, NodeLp<'vir>, NodeLp<'vir>)>,
+    /// in the borrower: the names of the borrower and the future node at the
+    /// start of the phase, and the reference's node.
+    pub(super) stored_borrowers: Vec<(Vec<NodeLp<'vir>>, Vec<NodeLp<'vir>>, NodeLp<'vir>)>,
 }
 
 impl<'vir> PlanningCtxt<'vir> {
@@ -170,6 +171,21 @@ impl<'vir> PlanningCtxt<'vir> {
             .unwrap_or(borrower)
     }
 
+    /// The names at the start of the phase of the nodes that the actions before
+    /// the one being planned named `node`.
+    fn names_at_start(&self, node: NodeLp<'vir>) -> Vec<NodeLp<'vir>> {
+        let mut names = self
+            .renames
+            .iter()
+            .filter(|(_, name)| **name == node)
+            .map(|(start, _)| *start)
+            .collect::<Vec<_>>();
+        if !self.renames.contains_key(&node) {
+            names.push(node);
+        }
+        names
+    }
+
     /// The node of the reference stored in `borrower` that gives the future
     /// node `future` its contents back, if the PCG made the `FromBorrow` edge
     /// between them start there. Both are nodes at the start of the phase.
@@ -178,10 +194,9 @@ impl<'vir> PlanningCtxt<'vir> {
         borrower: NodeLp<'vir>,
         future: NodeLp<'vir>,
     ) -> Option<NodeLp<'vir>> {
-        let same = |a, b| self.borrower_name(a) == self.borrower_name(b);
         self.stored_borrowers
             .iter()
-            .find(|(from, to, _)| same(*from, borrower) && same(*to, future))
+            .find(|(from, to, _)| from.contains(&borrower) && to.contains(&future))
             .map(|(_, _, stored)| *stored)
     }
 }
@@ -226,7 +241,8 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     && old.short() == new.short()
                     && let (Some(from), Some(to)) = (local_node(old.long()), local_node(new.long()))
                 {
-                    cx.stored_borrowers.push((from, old.short(), to));
+                    let names = (cx.names_at_start(from), cx.names_at_start(old.short()));
+                    cx.stored_borrowers.push((names.0, names.1, to));
                 }
                 self.plan_borrow_action(action, edge_to_loop)?
             }
