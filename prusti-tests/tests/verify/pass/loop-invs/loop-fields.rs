@@ -35,3 +35,26 @@ fn test2(a: &H) -> u32 {
     }
     i
 }
+
+struct View<'a> {
+    h: &'a H,
+}
+
+fn view(a: &H) -> View<'_> {
+    View { h: a }
+}
+
+fn read(v: &View<'_>) -> u32 {
+    v.h.g.f
+}
+
+// The result of `view` borrows from `a` during the loop. As `a` is a shared
+// reference, there is nothing to give back when the borrow ends.
+fn test3(a: &H) {
+    let v = view(a);
+    let mut i = 0;
+    while i < 3 {
+        read(&v);
+        i += 1;
+    }
+}
