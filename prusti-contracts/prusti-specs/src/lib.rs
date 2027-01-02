@@ -264,11 +264,8 @@ fn generate_for_requires(
     })
 }
 
-/// Generate spec items and attributes to typecheck and later retrieve "panics" annotations.
-///
-/// The annotation is the precondition `false`, whose spec item is marked `#[prusti::panics]` so
-/// that the encoder can leave it out when panics are not checked. The path of a call then only
-/// ends because the function returns `!`, so no other return type is allowed.
+/// Generate the precondition `false` for a "panics" annotation, marked `#[prusti::panics]` so that
+/// the encoder can skip it when `check_panics` is disabled.
 fn generate_for_panics(
     attr: TokenStream,
     span: Span,
