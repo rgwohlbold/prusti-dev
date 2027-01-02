@@ -136,6 +136,10 @@ pub(super) struct PlanningCtxt<'vir> {
     pub(super) renames: Renames<'vir>,
     /// The future nodes the phase makes current, with their current names.
     pub(super) currents: FxHashMap<NodeLp<'vir>, NodeLp<'vir>>,
+    /// The `FromBorrow` edges that the PCG made start at the reference stored
+    /// in the borrower: the names of the borrower and the future node at the
+    /// start of the phase, and the reference's node.
+    pub(super) stored_borrowers: Vec<(Vec<NodeLp<'vir>>, Vec<NodeLp<'vir>>, NodeLp<'vir>)>,
 }
 
 impl<'vir> PlanningCtxt<'vir> {
@@ -165,6 +169,35 @@ impl<'vir> PlanningCtxt<'vir> {
             .or_else(|| self.renames.get(&borrower))
             .copied()
             .unwrap_or(borrower)
+    }
+
+    /// The names at the start of the phase of the nodes that the actions before
+    /// the one being planned named `node`.
+    fn names_at_start(&self, node: NodeLp<'vir>) -> Vec<NodeLp<'vir>> {
+        let mut names = self
+            .renames
+            .iter()
+            .filter(|(_, name)| **name == node)
+            .map(|(start, _)| *start)
+            .collect::<Vec<_>>();
+        if !self.renames.contains_key(&node) {
+            names.push(node);
+        }
+        names
+    }
+
+    /// The node of the reference stored in `borrower` that gives the future
+    /// node `future` its contents back, if the PCG made the `FromBorrow` edge
+    /// between them start there. Both are nodes at the start of the phase.
+    pub(super) fn stored_borrower(
+        &self,
+        borrower: NodeLp<'vir>,
+        future: NodeLp<'vir>,
+    ) -> Option<NodeLp<'vir>> {
+        self.stored_borrowers
+            .iter()
+            .find(|(from, to, _)| from.contains(&borrower) && to.contains(&future))
+            .map(|(_, _, stored)| *stored)
     }
 }
 
@@ -200,7 +233,19 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 self.plan_renames(cx, renamed, &mut steps)?;
                 Plan::unguarded(steps)
             }
-            PcgAction::Borrow(action) => self.plan_borrow_action(action, edge_to_loop)?,
+            PcgAction::Borrow(action) => {
+                if let BorrowPcgActionKind::ReplaceEdge { old, new } = action.kind()
+                    && let BorrowPcgEdgeKind::BorrowFlow(old) = old.kind()
+                    && let BorrowPcgEdgeKind::BorrowFlow(new) = new.kind()
+                    && old.kind().is_future_from_borrow()
+                    && old.short() == new.short()
+                    && let (Some(from), Some(to)) = (local_node(old.long()), local_node(new.long()))
+                {
+                    let names = (cx.names_at_start(from), cx.names_at_start(old.short()));
+                    cx.stored_borrowers.push((names.0, names.1, to));
+                }
+                self.plan_borrow_action(action, edge_to_loop)?
+            }
             PcgAction::Owned(action) => Plan::unguarded(self.plan_repack(action.kind())?),
         })
     }
@@ -316,12 +361,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                 node: current,
                 part: Part::Referent,
             };
-            let ty = borrower.base().place().ty(self.pcg_ctxt()).ty;
-            if !matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut))
-                && self.plan_hand_back_through_parts(cx, borrower, lender, steps)
-            {
-                continue;
-            }
             steps.push(Step::Node {
                 base: borrower,
                 children: vec![lender],
@@ -330,35 +369,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
             });
         }
         Ok(())
-    }
-
-    /// If `holder` (not a `&mut`) got its contents by an aggregate edge,
-    /// unfolds it into the operands, and each `&mut` part into `lender`,
-    /// recursing into nested aggregates. Returns whether it did.
-    fn plan_hand_back_through_parts(
-        &mut self,
-        cx: &PlanningCtxt<'vir>,
-        holder: NodeLp<'vir>,
-        lender: Child<'vir>,
-        steps: &mut Vec<Step<'_, 'vir>>,
-    ) -> bool {
-        let Some(aggregate) = self.holder_aggregate(cx, holder) else {
-            return false;
-        };
-        steps.push(Step::node(
-            holder,
-            self.aggregate_operand_nodes(&aggregate, holder),
-            FoldOrUnfold::Unfold,
-        ));
-        for part in self.aggregate_parts(&aggregate, holder) {
-            let ty = part.node.base().place().ty(self.pcg_ctxt()).ty;
-            if matches!(ty.kind(), ty::Ref(_, _, mir::Mutability::Mut)) {
-                steps.push(Step::node(part.node, vec![lender], FoldOrUnfold::Unfold));
-            } else {
-                self.plan_hand_back_through_parts(cx, part.node, lender, steps);
-            }
-        }
-        true
     }
 
     /// The parts of `aggregate` and the other nodes of their places, also

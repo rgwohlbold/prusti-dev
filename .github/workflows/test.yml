@@ -6,8 +6,8 @@ on:
     paths-ignore: 'docs/**'
   # Not filtered by path: a required check whose workflow is skipped never reports, which
   # blocks the pull request.
+  # Not filtered by base branch either, so that every pull request of a stack is tested.
   pull_request:
-    branches: [main, named-indirect-predicates, 'ip-*']
   # The merge queue requires `can-merge` on the queued changes as well.
   merge_group:
 

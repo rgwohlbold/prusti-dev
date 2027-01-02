@@ -8,7 +8,6 @@
 025_parse_str.rs
 026_ref_in_struct.rs
 028_ranged_slice.rs
-032_deflate64_inputbuffer_advance.rs
 035_miniz_oxide_new_output_buffer.rs
 037_demo_loop.rs
 039_cfi.rs
@@ -116,3 +115,4 @@
 275_loop_projection_of_shared_borrowed_holder.rs
 276_loop_after_reborrow_on_one_branch.rs
 282_expand_places_at_joins.rs
+286_end_value_held_on_some_paths.rs

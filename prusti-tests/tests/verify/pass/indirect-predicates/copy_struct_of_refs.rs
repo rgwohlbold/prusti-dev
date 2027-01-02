@@ -33,4 +33,15 @@ fn read_copies() {
     assert!(*d.r == 1 && e.t == 2);
 }
 
+// The contents of `p.0` are given back while those of `p.1` are still used.
+fn copy_fields_one_after_the_other() {
+    let a = 1;
+    let b = 2;
+    let p = (Q { r: &a, t: 3 }, Q { r: &b, t: 4 });
+    let c = p.0;
+    assert!(*c.r == 1);
+    let d = p.1;
+    assert!(*d.r == 2 && d.t == 4);
+}
+
 fn main() {}

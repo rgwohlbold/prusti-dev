@@ -451,10 +451,25 @@ fn names_node<'vir>(
     place: MaybeLabelledPlace<'vir>,
     ctxt: CompilerCtxt<'_, 'vir>,
 ) -> bool {
-    graph.frozen_graph().nodes(ctxt).iter().any(|node| {
-        matches!(node, PcgNode::LifetimeProjection(node)
-            if local_node(*node).is_some_and(|node| node.base() == place))
-    })
+    !nodes_of(graph, place, ctxt).is_empty()
+}
+
+/// The lifetime projections of `place` that are nodes of `graph`.
+fn nodes_of<'vir>(
+    graph: &BorrowsGraph<'vir>,
+    place: MaybeLabelledPlace<'vir>,
+    ctxt: CompilerCtxt<'_, 'vir>,
+) -> Vec<NodeLp<'vir>> {
+    graph
+        .frozen_graph()
+        .nodes(ctxt)
+        .iter()
+        .filter_map(|node| match node {
+            PcgNode::LifetimeProjection(node) => local_node(*node),
+            _ => None,
+        })
+        .filter(|node| node.base() == place)
+        .collect()
 }
 
 /// The place that `place` was moved into as the operand of an aggregate,
@@ -1032,6 +1047,7 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                         // referent: the referent's predicates are `node`'s.
                         sources.push(ReturnedBy::Referent(source));
                     } else {
+                        let source = cx.stored_borrower(source, target).unwrap_or(source);
                         sources.push(ReturnedBy::Borrower(source));
                     }
                 }
@@ -1886,7 +1902,23 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
                     for node in created_since {
                         excluded.extend(self.node_positions(node)?.2);
                     }
-                    TyUseIndirect::new(decomposition, self.deps)?.deep_snap_except(snap, &excluded)
+                    let nodes = TyUseIndirect::new(decomposition, self.deps)?;
+                    // Each lifetime projection of the place is given back on its
+                    // own, and is then not held either.
+                    let held = nodes_of(pcg.borrow_pcg().graph(), place, self.pcg_ctxt());
+                    if !held.is_empty() {
+                        let mut positions = Vec::new();
+                        for node in held {
+                            positions.extend(self.node_positions(node)?.2);
+                        }
+                        excluded.extend(
+                            nodes
+                                .positions()
+                                .into_iter()
+                                .filter(|p| !positions.contains(p)),
+                        );
+                    }
+                    nodes.deep_snap_except(snap, &excluded)
                 }
             }
             PlaceRead::Value(value) => value,
@@ -2623,30 +2655,6 @@ impl<'vir, 'enc, E: TaskEncoder> ImpureEncVisitor<'vir, 'enc, E> {
         self.phase.redirected.iter().any(|kind| {
             matches!(kind, BorrowPcgEdgeKind::Borrow(borrow) if borrow.blocking_place() == place)
         })
-    }
-
-    /// The aggregate edge into `holder` in the PCG state at the start of the
-    /// phase, also under a name that the phase renames to `holder` (see
-    /// `borrower_name`), e.g. the future node of a lent place, which an
-    /// aggregate edge leads into while the place is lent.
-    fn holder_aggregate(
-        &self,
-        cx: &PlanningCtxt<'vir>,
-        holder: NodeLp<'vir>,
-    ) -> Option<AggregateEdge<'vir>> {
-        let (pcg, _) = self.phase.start.as_ref()?;
-        pcg.borrow_pcg()
-            .graph()
-            .edges()
-            .find_map(|edge| match edge.kind() {
-                BorrowPcgEdgeKind::Aggregate(aggregate)
-                    if aggregate.target() == holder
-                        || cx.borrower_name(aggregate.target()) == holder =>
-                {
-                    Some(aggregate.clone())
-                }
-                _ => None,
-            })
     }
 
     /// Whether `node` is folded and unfolded by its own predicates: a node of
