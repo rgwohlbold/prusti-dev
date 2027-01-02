@@ -10,6 +10,7 @@ mod debug;
 mod debug_info;
 mod gendata;
 mod genrefs; // TODO: explain gen...
+mod hoist_types;
 pub mod macros;
 mod make;
 mod refs;
@@ -30,6 +31,7 @@ pub use data::*;
 pub use fold::*;
 pub use gendata::*;
 pub use genrefs::*;
+pub use hoist_types::hoist_types;
 pub use r#type::*;
 pub use refs::*;
 pub use reify::*;

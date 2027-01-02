@@ -342,7 +342,7 @@ When enabled, we emit various json data structures containing information about 
 
 ## `SIMPLIFY_ENCODING`
 
-When enabled, the encoded program is simplified before it is passed to the Viper backend.
+When enabled, the encoded program is simplified before it is passed to the Viper backend, and the types used in method bodies are hoisted into local variables.
 
 ## `SKIP_UNSUPPORTED_FEATURES`
 

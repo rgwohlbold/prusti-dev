@@ -157,6 +157,7 @@ pub fn test_entrypoint<'tcx>(
     program.inline_trigger_lets();
     if config::simplify_encoding() {
         program.simplify();
+        program.hoist_types();
     }
 
     if std::env::var("LOCAL_TESTING").is_ok() {
